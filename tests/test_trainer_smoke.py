@@ -1,7 +1,8 @@
-"""Stage 3 smoke tests for AMP bf16 training, gradient accumulation, TensorBoard, and resume."""
+"""Stage 3 smoke tests for AMP bf16/fp16, grad accum, resume parity, empty splits, and VRAM."""
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -11,7 +12,9 @@ import torch
 from dfg.config import load_config
 from dfg.data.prepare import generate_synthetic_dataset
 from dfg.engine import Trainer, train_from_config
+from dfg.losses.composite import CompositeLoss
 from dfg.mcp_server import list_experiment_runs
+from dfg.models import build_model
 
 
 @pytest.fixture(scope="module")
@@ -80,16 +83,18 @@ def test_smoke_train_all_architectures_and_k(
     assert matching[0]["has_tensorboard"] is True
 
 
-def test_resume_restores_scheduler_optimizer_and_metrics(
+def test_resume_exact_parity_cross_dir_and_guards(
     tmp_path: Path,
     synthetic_smoke_manifest: Path,
 ) -> None:
-    out_dir = tmp_path / "resume_run"
+    full_dir = tmp_path / "full_3ep"
+    part_dir = tmp_path / "part_3ep"
     base_overrides = {
-        "model.arch": "ifnet",
+        "model.arch": "flavr",
         "model.context_frames": 2,
         "data.manifest_path": str(synthetic_smoke_manifest),
         "data.patch_size": 128,
+        "data.augment": False,
         "data.num_workers": 0,
         "loss.perceptual_weight": 0.0,
         "train.batch_size": 2,
@@ -98,40 +103,156 @@ def test_resume_restores_scheduler_optimizer_and_metrics(
         "train.max_val_batches": 1,
         "train.warmup_epochs": 1,
         "train.epochs": 3,
-        "train.output_dir": str(out_dir),
+        "train.amp_dtype": "fp32",
     }
-    cfg = load_config("configs/smoke.yaml", overrides=base_overrides)
-    res1 = Trainer(cfg, eval_lpips=False).run(stop_after_epoch=1)
-    assert res1.epochs_completed == 1
-    assert res1.global_step == 2
-    ckpt_after_1 = torch.load(res1.last_checkpoint, map_location="cpu", weights_only=False)
-    assert ckpt_after_1["best_psnr"] == pytest.approx(res1.best_psnr)
 
-    # Resume epochs 2..3 and verify LR cosine decay, step counts, and metric continuity.
-    res2 = Trainer(cfg, eval_lpips=False).run(resume_from=res1.last_checkpoint)
-    assert res2.epochs_completed == 3
-    assert res2.global_step == 6
-    assert len(res2.history) == 3
-    assert res2.best_psnr >= res1.best_psnr
-    assert res2.history[2]["lr"] < res2.history[1]["lr"] < res2.history[0]["lr"]
-
-    # Incompatible arch / context_frames must fail fast on resume.
-    bad_cfg = load_config(
-        "configs/smoke.yaml",
-        overrides={**base_overrides, "model.arch": "flavr"},
+    cfg_full = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(full_dir)}
     )
-    bad_trainer = Trainer(bad_cfg, eval_lpips=False)
-    with pytest.raises(ValueError, match="Checkpoint arch"):
-        bad_trainer.load_checkpoint(res1.last_checkpoint)
+    res_full = Trainer(cfg_full, device=torch.device("cpu"), eval_lpips=True).run()
+
+    cfg_part = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(part_dir)}
+    )
+    res_ep1 = Trainer(cfg_part, device=torch.device("cpu"), eval_lpips=True).run(stop_after_epoch=1)
+    assert res_ep1.epochs_completed == 1
+    assert res_ep1.global_step == 2
+    ckpt_ep1 = torch.load(res_ep1.last_checkpoint, map_location="cpu", weights_only=False)
+    assert ckpt_ep1["best_psnr"] == pytest.approx(res_ep1.best_psnr)
+    assert ckpt_ep1["best_lpips"] == pytest.approx(res_ep1.best_lpips)
+
+    res_resumed = Trainer(cfg_part, device=torch.device("cpu"), eval_lpips=True).run(
+        resume_from=res_ep1.last_checkpoint
+    )
+    assert res_resumed.epochs_completed == 3
+    assert res_resumed.global_step == res_full.global_step == 6
+    assert (
+        res_resumed.history[2]["lr"] < res_resumed.history[1]["lr"] < res_resumed.history[0]["lr"]
+    )
+
+    state_full = torch.load(res_full.last_checkpoint, map_location="cpu", weights_only=False)[
+        "model_state"
+    ]
+    state_res = torch.load(res_resumed.last_checkpoint, map_location="cpu", weights_only=False)[
+        "model_state"
+    ]
+    for key in state_full:
+        assert torch.allclose(state_full[key], state_res[key], atol=1e-6), f"Mismatch in {key}"
+
+    # Verify cross-dir resume when epoch == epochs does not create empty TB events & keeps ckpts.
+    cross_dir = tmp_path / "cross_dir_finished"
+    cfg_cross = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(cross_dir)}
+    )
+    res_cross = Trainer(cfg_cross, device=torch.device("cpu"), eval_lpips=True).run(
+        resume_from=res_resumed.last_checkpoint
+    )
+    assert res_cross.last_checkpoint == cross_dir / "last.pt"
+    assert res_cross.last_checkpoint.is_file()
+    assert res_cross.best_psnr_checkpoint == cross_dir / "best_psnr.pt"
+    assert res_cross.best_psnr_checkpoint.is_file()
+    assert not any((cross_dir / "tb").glob("events.out.tfevents.*"))
+
+    # Incompatible arch / context_frames / base_channels must fail without overwriting config.yaml.
+    orig_config_text = (part_dir / "config.yaml").read_text(encoding="utf-8")
+    for key, bad_val in (
+        ("model.arch", "ifnet"),
+        ("model.context_frames", 4),
+        ("model.base_channels", 32),
+    ):
+        bad_cfg = load_config(
+            "configs/smoke.yaml",
+            overrides={**base_overrides, "train.output_dir": str(part_dir), key: bad_val},
+        )
+        with pytest.raises(ValueError, match="Checkpoint"):
+            Trainer(bad_cfg, device=torch.device("cpu"), eval_lpips=False).run(
+                resume_from=res_resumed.last_checkpoint
+            )
+    assert (part_dir / "config.yaml").read_text(encoding="utf-8") == orig_config_text
 
 
-def test_trainer_rejects_empty_split_and_non_finite_loss(
+def test_grad_accum_gradient_equivalence() -> None:
+    torch.manual_seed(0)
+    anchors = torch.rand(4, 2, 3, 64, 64)
+    targets = torch.rand(4, 3, 3, 64, 64)
+    cfg = load_config("configs/smoke.yaml", overrides={"loss.perceptual_weight": 0.0})
+    criterion = CompositeLoss(cfg.loss)
+
+    m_single = build_model("ifnet", context_frames=2)
+    m_accum = copy.deepcopy(m_single)
+
+    out_s = m_single.predict_interval(anchors)
+    loss_s, _ = criterion(out_s.frames, targets)
+    loss_s.backward()
+
+    for micro in range(2):
+        sl = slice(micro * 2, (micro + 1) * 2)
+        out_a = m_accum.predict_interval(anchors[sl])
+        loss_a, _ = criterion(out_a.frames, targets[sl])
+        (loss_a / 2.0).backward()
+
+    for (name, p_s), (_, p_a) in zip(
+        m_single.named_parameters(), m_accum.named_parameters(), strict=True
+    ):
+        assert p_s.grad is not None and p_a.grad is not None, f"Missing grad on {name}"
+        assert torch.allclose(p_s.grad, p_a.grad, atol=1e-5), f"Accum grad mismatch on {name}"
+
+
+def test_empty_splits_workers_fp16_all_t_and_guards(
     tmp_path: Path,
     synthetic_smoke_manifest: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    out_dir = tmp_path / "nan_run"
-    cfg = load_config(
+    manifest_payload = json.loads(synthetic_smoke_manifest.read_text(encoding="utf-8"))
+
+    # Empty train split must raise ValueError.
+    empty_train_manifest = tmp_path / "empty_train_manifest.json"
+    bad_payload = copy.deepcopy(manifest_payload)
+    bad_payload["root_dir"] = str(synthetic_smoke_manifest.parent)
+    bad_payload["splits"]["train"] = []
+    empty_train_manifest.write_text(json.dumps(bad_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="No valid 4x samples found for split='train'"):
+        load_cfg = load_config(
+            "configs/smoke.yaml",
+            overrides={
+                "data.manifest_path": str(empty_train_manifest),
+                "train.output_dir": str(tmp_path / "fail_train"),
+            },
+        )
+        Trainer(load_cfg, eval_lpips=False)
+
+    # Empty val split must cleanly set val_loader = None and train successfully with num_workers=2 + fp16.
+    empty_val_manifest = tmp_path / "empty_val_manifest.json"
+    val_empty_payload = copy.deepcopy(manifest_payload)
+    val_empty_payload["root_dir"] = str(synthetic_smoke_manifest.parent)
+    val_empty_payload["splits"]["val"] = []
+    empty_val_manifest.write_text(json.dumps(val_empty_payload), encoding="utf-8")
+
+    ok_dir = tmp_path / "empty_val_ok"
+    res = train_from_config(
+        "configs/smoke.yaml",
+        overrides={
+            "model.arch": "ifnet",
+            "model.context_frames": 2,
+            "data.manifest_path": str(empty_val_manifest),
+            "data.patch_size": 128,
+            "data.num_workers": 2,
+            "loss.perceptual_weight": 0.0,
+            "train.amp_dtype": "fp16",
+            "train.train_all_timesteps": True,
+            "train.epochs": 3,
+            "train.batch_size": 2,
+            "train.max_train_batches": 2,
+            "train.output_dir": str(ok_dir),
+        },
+        eval_lpips=True,
+    )
+    assert res.epochs_completed == 3
+    assert res.best_psnr_checkpoint is None
+    assert res.best_lpips_checkpoint is None
+
+    # Non-finite training loss raises RuntimeError immediately.
+    nan_cfg = load_config(
         "configs/smoke.yaml",
         overrides={
             "model.arch": "ifnet",
@@ -143,15 +264,51 @@ def test_trainer_rejects_empty_split_and_non_finite_loss(
             "train.batch_size": 2,
             "train.epochs": 1,
             "train.max_train_batches": 1,
-            "train.output_dir": str(out_dir),
+            "train.output_dir": str(tmp_path / "nan_run"),
         },
     )
-    trainer = Trainer(cfg, eval_lpips=False)
+    trainer_nan = Trainer(nan_cfg, eval_lpips=False)
 
     def _nan_criterion(_pred: torch.Tensor, _gt: torch.Tensor):
-        nan_val = torch.tensor(float("nan"), device=trainer.device, requires_grad=True)
+        nan_val = torch.tensor(float("nan"), device=trainer_nan.device, requires_grad=True)
         return nan_val, {"loss/total": float("nan")}
 
-    monkeypatch.setattr(trainer, "criterion", _nan_criterion)
+    monkeypatch.setattr(trainer_nan, "criterion", _nan_criterion)
     with pytest.raises(RuntimeError, match="Non-finite training loss"):
-        trainer.run()
+        trainer_nan.run()
+
+
+def test_rtx4080_emavfi_k4_full_patch_train_vram(tmp_path: Path) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for RTX 4080 256x256 VRAM check")
+    manifest_256 = generate_synthetic_dataset(
+        out_dir=tmp_path / "synth_256",
+        num_train=2,
+        num_val=1,
+        num_test=1,
+        num_frames=17,
+        height=256,
+        width=256,
+        seed=99,
+    )
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    res = train_from_config(
+        "configs/experiments/emavfi_k4.yaml",
+        overrides={
+            "data.manifest_path": str(manifest_256),
+            "data.patch_size": 256,
+            "data.num_workers": 0,
+            "train.epochs": 1,
+            "train.batch_size": 4,
+            "train.grad_accum_steps": 1,
+            "train.max_train_batches": 2,
+            "train.max_val_batches": 1,
+            "train.warmup_epochs": 0,
+            "train.output_dir": str(tmp_path / "vram_emavfi_k4"),
+        },
+        eval_lpips=True,
+    )
+    peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    assert res.epochs_completed == 1
+    assert peak_mb < 5500.0, f"Peak VRAM {peak_mb:.1f} MB exceeded 5500 MB budget"

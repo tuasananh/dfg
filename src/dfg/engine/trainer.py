@@ -5,7 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import random
+import shutil
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,11 +21,21 @@ import yaml
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-from dfg.config import ExperimentConfig, load_config
+from dfg.config import ExperimentConfig, is_strict_int, load_config
 from dfg.data.dataset import HighFPSSequenceDataset
-from dfg.losses.composite import CompositeLoss, PerceptualLoss
+from dfg.losses.composite import CompositeLoss, PerceptualLoss, _prepare_frame_pair
 from dfg.models import build_model, count_parameters
 from dfg.models.base import BaseFrameGenerator
+
+_LOSS_KEYS: tuple[str, ...] = (
+    "loss/total",
+    "loss/charbonnier",
+    "loss/laplacian",
+    "loss/perceptual",
+)
+_REQUIRED_CKPT_KEYS: frozenset[str] = frozenset(
+    {"epoch", "global_step", "model_state", "optimizer_state", "scheduler_state", "config"}
+)
 
 
 @dataclass
@@ -49,21 +62,40 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _seed_worker(_worker_id: int) -> None:
+    """Seed NumPy and Python stdlib RNG cleanly inside DataLoader worker subprocesses."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def _shutdown_dataloader_workers(loader: DataLoader[Any] | None) -> None:
+    """Shut down persistent DataLoader worker subprocesses cleanly if active."""
+    if loader is None:
+        return
+    iterator = getattr(loader, "_iterator", None)
+    if iterator is not None:
+        shutdown = getattr(iterator, "_shutdown_workers", None)
+        if callable(shutdown):
+            shutdown()
+        loader._iterator = None
+
+
 def compute_batch_psnr(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, int]:
     """Compute summed per-frame PSNR (dB) and frame count over clamped [0, 1] tensors."""
-    pred_f = pred.float().clamp(0.0, 1.0)
-    target_f = target.float().clamp(0.0, 1.0)
-    if pred_f.ndim == 5:
-        b, n, c, h, w = pred_f.shape
-        pred_f = pred_f.reshape(b * n, c, h, w)
-        target_f = target_f.reshape(b * n, c, h, w)
-    mse = (pred_f - target_f).square().mean(dim=(-3, -2, -1)).clamp_min(1e-10)
+    pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
+    mse = (
+        (pred_4d.float().clamp(0.0, 1.0) - target_4d.float().clamp(0.0, 1.0))
+        .square()
+        .mean(dim=(-3, -2, -1))
+        .clamp_min(1e-10)
+    )
     psnr = -10.0 * torch.log10(mse)
     return float(psnr.sum().item()), int(psnr.numel())
 
 
 def _build_adamw(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
-    """Create AdamW splitting 2D+ weight tensors from biases/norms/1D embeddings."""
+    """Create AdamW splitting 2D+ weight tensors from biases/norms/embeddings."""
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
     for name, param in model.named_parameters():
@@ -104,31 +136,51 @@ def _build_warmup_cosine_scheduler(
             return min_factor + (1.0 - min_factor) * alpha
         if step >= total:
             return min_factor
-        decay_span = max(1, total - warmup)
-        progress = float(step - warmup) / float(decay_span)
+        if warmup > 0:
+            decay_span = max(1, total - warmup)
+            progress = min(1.0, float(step - warmup + 1) / float(decay_span))
+        else:
+            progress = min(1.0, float(step) / float(max(1, total - 1))) if total > 1 else 0.0
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return min_factor + (1.0 - min_factor) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
 
-def _seed_worker(worker_id: int) -> None:
-    """Seed NumPy and Python stdlib RNG cleanly inside DataLoader worker subprocesses."""
-    worker_seed = torch.initial_seed() % (2**32)
-    np.random.seed(worker_seed)
-    random.seed(worker_seed)
-
-
 def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
-    """Save checkpoint via temporary file + atomic rename to prevent corruption."""
+    """Save PyTorch checkpoint via unique temporary file + atomic rename."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".pt.tmp")
-    torch.save(payload, tmp_path)
-    tmp_path.replace(target_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent, prefix=f".{target_path.stem}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(payload, tmp_path)
+        tmp_path.replace(target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(text: str, target_path: Path) -> None:
+    """Write text file via unique temporary file + atomic rename."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent, prefix=f".{target_path.stem}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        tmp_path.replace(target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class Trainer:
-    """End-to-end trainer managing AMP bf16/fp16, accum steps, validation, TB, and checkpoints."""
+    """End-to-end trainer managing AMP bf16/fp16, accum steps, validation, TB, and resume."""
 
     def __init__(
         self,
@@ -144,12 +196,10 @@ class Trainer:
 
         self.output_dir = Path(cfg.train.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        (self.output_dir / "config.yaml").write_text(
-            yaml.safe_dump(cfg.to_dict(), sort_keys=False),
-            encoding="utf-8",
-        )
 
+        self._train_generator = torch.Generator().manual_seed(cfg.train.seed)
         self.train_loader, self.val_loader = self._build_dataloaders()
+
         self.model: BaseFrameGenerator = build_model(
             arch=cfg.model.arch,
             context_frames=cfg.model.context_frames,
@@ -157,12 +207,10 @@ class Trainer:
         ).to(self.device)
         self.criterion = CompositeLoss(cfg.loss).to(self.device)
 
-        self._val_lpips: PerceptualLoss | None = None
-        if self.eval_lpips:
-            if self.criterion.perceptual is not None:
-                self._val_lpips = self.criterion.perceptual
-            else:
-                self._val_lpips = PerceptualLoss(net=cfg.loss.perceptual_net).to(self.device)
+        # Avoid pinning standalone VGG16 on CUDA during training if perceptual_weight == 0.
+        self._standalone_val_lpips: PerceptualLoss | None = None
+        if self.eval_lpips and self.val_loader is not None and self.criterion.perceptual is None:
+            self._standalone_val_lpips = PerceptualLoss(net=cfg.loss.perceptual_net)
 
         self.amp_enabled, self.amp_dtype, self.scaler = self._configure_amp()
         self.optimizer = _build_adamw(
@@ -193,6 +241,7 @@ class Trainer:
         self.best_lpips = float("inf")
         self.last_lr = float(cfg.train.lr)
         self.history: list[dict[str, float]] = []
+        self._resumed_from: Path | None = None
 
     def _build_dataloaders(self) -> tuple[DataLoader[Any], DataLoader[Any] | None]:
         cfg = self.cfg
@@ -204,23 +253,21 @@ class Trainer:
             patch_size=cfg.data.patch_size,
             augment=cfg.data.augment,
             align_bounds_to_k4=True,
+            allow_empty=False,
         )
-        if len(train_ds) == 0:
-            raise ValueError(f"Training split is empty for manifest {cfg.data.manifest_path}")
-
         pin = self.device.type == "cuda"
         num_workers = cfg.data.num_workers
-        persist = num_workers > 0 and cfg.train.epochs > 2
+        persist_train = num_workers > 0 and cfg.train.epochs > 2
         train_loader = DataLoader(
             train_ds,
             batch_size=cfg.train.batch_size,
             shuffle=True,
             num_workers=num_workers,
             pin_memory=pin,
-            persistent_workers=persist,
+            persistent_workers=persist_train,
             worker_init_fn=_seed_worker if num_workers > 0 else None,
             drop_last=len(train_ds) >= cfg.train.batch_size,
-            generator=torch.Generator().manual_seed(cfg.train.seed),
+            generator=self._train_generator,
         )
 
         val_ds = HighFPSSequenceDataset(
@@ -231,7 +278,9 @@ class Trainer:
             patch_size=cfg.data.patch_size,
             augment=False,
             align_bounds_to_k4=True,
+            allow_empty=True,
         )
+        persist_val = num_workers > 0 and cfg.train.epochs > 2 and cfg.train.val_every == 1
         val_loader = (
             DataLoader(
                 val_ds,
@@ -239,7 +288,7 @@ class Trainer:
                 shuffle=False,
                 num_workers=num_workers,
                 pin_memory=pin,
-                persistent_workers=persist,
+                persistent_workers=persist_val,
                 worker_init_fn=_seed_worker if num_workers > 0 else None,
                 drop_last=False,
             )
@@ -266,35 +315,62 @@ class Trainer:
         return contextlib.nullcontext()
 
     def load_checkpoint(self, resume_path: str | Path) -> None:
-        """Restore model, optimizer, scheduler, GradScaler, metrics, and RNG states."""
+        """Validate schema/model compatibility and restore full training & RNG state."""
         ckpt_path = Path(resume_path)
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
 
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        ckpt_cfg = ckpt.get("config", {})
-        ckpt_model = ckpt_cfg.get("model", {})
-        if ckpt_model:
-            if ckpt_model.get("arch") != self.cfg.model.arch:
-                raise ValueError(
-                    f"Checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}"
-                )
-            if ckpt_model.get("context_frames") != self.cfg.model.context_frames:
-                raise ValueError(
-                    f"Checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}"
-                )
+        if not isinstance(ckpt, dict) or not _REQUIRED_CKPT_KEYS.issubset(ckpt.keys()):
+            missing = (
+                sorted(_REQUIRED_CKPT_KEYS - set(ckpt.keys())) if isinstance(ckpt, dict) else []
+            )
+            raise ValueError(
+                f"Invalid checkpoint structure in {ckpt_path}; missing keys: {missing}"
+            )
+
+        ckpt_cfg = ckpt["config"]
+        ckpt_model = ckpt_cfg.get("model") if isinstance(ckpt_cfg, dict) else None
+        if not isinstance(ckpt_model, dict) or not ckpt_model:
+            raise ValueError(f"Checkpoint {ckpt_path} is missing config.model metadata")
+
+        if ckpt_model.get("arch") != self.cfg.model.arch:
+            raise ValueError(
+                f"Checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}"
+            )
+        if ckpt_model.get("context_frames") != self.cfg.model.context_frames:
+            raise ValueError(
+                f"Checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}"
+            )
+        if ckpt_model.get("base_channels") != self.cfg.model.base_channels:
+            raise ValueError(
+                f"Checkpoint base_channels={ckpt_model.get('base_channels')!r} "
+                f"!= config {self.cfg.model.base_channels!r}"
+            )
+
+        ckpt_epoch = int(ckpt["epoch"])
+        if ckpt_epoch > self.cfg.train.epochs:
+            raise ValueError(
+                f"Checkpoint epoch {ckpt_epoch} exceeds configured train.epochs={self.cfg.train.epochs}"
+            )
 
         self.model.load_state_dict(ckpt["model_state"])
         self.optimizer.load_state_dict(ckpt["optimizer_state"])
         self.scheduler.load_state_dict(ckpt["scheduler_state"])
-        if self.scaler.is_enabled() and "scaler_state" in ckpt:
+        if self.scaler.is_enabled() and ckpt.get("scaler_state"):
             self.scaler.load_state_dict(ckpt["scaler_state"])
 
-        self.start_epoch = int(ckpt["epoch"]) + 1
+        self.start_epoch = ckpt_epoch + 1
         self.global_step = int(ckpt["global_step"])
         self.best_psnr = float(ckpt.get("best_psnr", float("-inf")))
         self.best_lpips = float(ckpt.get("best_lpips", float("inf")))
         self.history = list(ckpt.get("history", []))
+        if "last_lr" in ckpt:
+            self.last_lr = float(ckpt["last_lr"])
+        elif self.history:
+            self.last_lr = float(self.history[-1].get("lr", self.cfg.train.lr))
+        else:
+            self.last_lr = float(self.optimizer.param_groups[0]["lr"])
 
         rng = ckpt.get("rng_state")
         if isinstance(rng, dict):
@@ -304,6 +380,8 @@ class Trainer:
                 np.random.set_state(rng["numpy"])
             if "torch_cpu" in rng and isinstance(rng["torch_cpu"], torch.Tensor):
                 torch.set_rng_state(rng["torch_cpu"])
+            if "train_loader" in rng and isinstance(rng["train_loader"], torch.Tensor):
+                self._train_generator.set_state(rng["train_loader"])
             cuda_rng = rng.get("torch_cuda")
             if (
                 torch.cuda.is_available()
@@ -311,6 +389,8 @@ class Trainer:
                 and len(cuda_rng) == torch.cuda.device_count()
             ):
                 torch.cuda.set_rng_state_all(cuda_rng)
+
+        self._resumed_from = ckpt_path.resolve()
 
     def _build_checkpoint_payload(self, epoch: int) -> dict[str, Any]:
         return {
@@ -322,11 +402,13 @@ class Trainer:
             "scaler_state": self.scaler.state_dict(),
             "best_psnr": self.best_psnr,
             "best_lpips": self.best_lpips,
+            "last_lr": self.last_lr,
             "history": self.history,
             "rng_state": {
                 "python": random.getstate(),
                 "numpy": np.random.get_state(),
                 "torch_cpu": torch.get_rng_state(),
+                "train_loader": self._train_generator.get_state(),
                 "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
             },
             "config": self.cfg.to_dict(),
@@ -346,17 +428,43 @@ class Trainer:
         out = self.model.predict_interval(anchors, timesteps=(0.25, 0.5, 0.75))
         return out.frames, targets
 
+    def _optimizer_step(
+        self, window_totals: dict[str, float], window_count: int, writer: SummaryWriter
+    ) -> None:
+        if self.cfg.train.grad_clip_norm > 0.0:
+            self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.train.grad_clip_norm)
+
+        step_lr = float(self.optimizer.param_groups[0]["lr"])
+        prev_scale = self.scaler.get_scale() if self.scaler.is_enabled() else 1.0
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        optimizer_stepped = not self.scaler.is_enabled() or self.scaler.get_scale() >= prev_scale
+        self.optimizer.zero_grad(set_to_none=True)
+
+        if not optimizer_stepped:
+            return
+
+        self.scheduler.step()
+        self.global_step += 1
+        self.last_lr = step_lr
+
+        if self.global_step == 1 or self.global_step % max(1, self.cfg.train.log_every) == 0:
+            denom = float(max(1, window_count))
+            for key, total in window_totals.items():
+                writer.add_scalar(
+                    f"train/{key.replace('loss/', '')}", float(total) / denom, self.global_step
+                )
+            writer.add_scalar("train/lr", step_lr, self.global_step)
+
     def _train_epoch(self, epoch: int, writer: SummaryWriter) -> dict[str, float]:
         self.model.train()
         accum = self.cfg.train.grad_accum_steps
         max_batches = self.batches_per_epoch
 
-        running_totals: dict[str, float] = {
-            "loss/total": 0.0,
-            "loss/charbonnier": 0.0,
-            "loss/laplacian": 0.0,
-            "loss/perceptual": 0.0,
-        }
+        running_totals = dict.fromkeys(_LOSS_KEYS, 0.0)
+        window_totals = dict.fromkeys(_LOSS_KEYS, 0.0)
+        window_count = 0
         processed_batches = 0
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -367,7 +475,6 @@ class Trainer:
             anchors = batch["anchors"].to(self.device, non_blocking=True)
             targets = batch["targets"].to(self.device, non_blocking=True)
 
-            # Determine exact micro-batch divisor for current accumulation window (tail-safe).
             window_start = (batch_idx // accum) * accum
             window_size = min(accum, max_batches - window_start)
 
@@ -375,49 +482,42 @@ class Trainer:
                 pred, gt = self._compute_batch_prediction(anchors, targets)
                 loss, components = self.criterion(pred, gt)
 
-            if not torch.isfinite(loss):
+            loss_val = float(loss.detach().item())
+            if not math.isfinite(loss_val):
                 raise RuntimeError(
-                    f"Non-finite training loss at epoch={epoch} step={self.global_step}: {loss.item()}"
+                    f"Non-finite training loss at epoch={epoch} step={self.global_step}: {loss_val}"
                 )
 
             scaled_loss = loss / float(window_size)
             self.scaler.scale(scaled_loss).backward()
+            del anchors, targets, pred, gt, loss, scaled_loss
 
-            for k in running_totals:
-                running_totals[k] += float(components.get(k, 0.0))
+            for key in _LOSS_KEYS:
+                val = float(components.get(key, 0.0))
+                running_totals[key] += val
+                window_totals[key] += val
+            window_count += 1
             processed_batches += 1
 
             is_step_boundary = ((batch_idx + 1) % accum == 0) or ((batch_idx + 1) == max_batches)
             if is_step_boundary:
-                if self.cfg.train.grad_clip_norm > 0.0:
-                    self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(), self.cfg.train.grad_clip_norm
-                    )
+                self._optimizer_step(window_totals, window_count, writer)
+                window_totals = dict.fromkeys(_LOSS_KEYS, 0.0)
+                window_count = 0
 
-                step_lr = float(self.optimizer.param_groups[0]["lr"])
-                prev_scale = self.scaler.get_scale() if self.scaler.is_enabled() else 1.0
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-                optimizer_stepped = (
-                    not self.scaler.is_enabled() or self.scaler.get_scale() >= prev_scale
-                )
-                if optimizer_stepped:
-                    self.scheduler.step()
-                self.optimizer.zero_grad(set_to_none=True)
-                self.global_step += 1
-                self.last_lr = step_lr
+        denom = float(max(1, processed_batches))
+        return {k: v / denom for k, v in running_totals.items()}
 
-                if (
-                    self.global_step == 1
-                    or self.global_step % max(1, self.cfg.train.log_every) == 0
-                ):
-                    for k, val in components.items():
-                        writer.add_scalar(f"train/{k.replace('loss/', '')}", val, self.global_step)
-                    writer.add_scalar("train/lr", step_lr, self.global_step)
-
-        denom = max(1, processed_batches)
-        return {k: v / float(denom) for k, v in running_totals.items()}
+    def _eval_lpips_chunked(
+        self, lpips_mod: PerceptualLoss, frames: torch.Tensor, targets: torch.Tensor
+    ) -> float:
+        """Compute LPIPS per timestep slice to limit float32 VGG16 peak VRAM."""
+        n_steps = frames.shape[1]
+        step_sum = 0.0
+        for idx in range(n_steps):
+            val = lpips_mod(frames[:, idx], targets[:, idx])
+            step_sum += float(val.detach().item())
+        return step_sum / float(max(1, n_steps))
 
     @torch.no_grad()
     def _validate_epoch(self, epoch: int, writer: SummaryWriter) -> dict[str, float]:
@@ -429,40 +529,62 @@ class Trainer:
         total_psnr = 0.0
         total_frames = 0
         total_lpips = 0.0
-        lpips_batches = 0
+        lpips_frames = 0
         sample_grid: torch.Tensor | None = None
 
-        max_val = self.cfg.train.max_val_batches
-        for val_idx, batch in enumerate(self.val_loader):
-            if max_val is not None and val_idx >= max_val:
-                break
+        lpips_moved = False
+        if self._standalone_val_lpips is not None:
+            self._standalone_val_lpips.to(self.device)
+            lpips_moved = True
 
-            anchors = batch["anchors"].to(self.device, non_blocking=True)
-            targets = batch["targets"].to(self.device, non_blocking=True)
+        try:
+            max_val = self.cfg.train.max_val_batches
+            for val_idx, batch in enumerate(self.val_loader):
+                if max_val is not None and val_idx >= max_val:
+                    break
 
-            with self._autocast_ctx():
-                out = self.model.predict_interval(anchors, timesteps=(0.25, 0.5, 0.75))
-                val_loss, _ = self.criterion(out.frames, targets)
+                anchors = batch["anchors"].to(self.device, non_blocking=True)
+                targets = batch["targets"].to(self.device, non_blocking=True)
 
-            if not torch.isfinite(out.frames).all() or not torch.isfinite(val_loss):
-                raise RuntimeError(f"Non-finite validation output/loss at epoch={epoch}")
+                with self._autocast_ctx():
+                    out = self.model.predict_interval(anchors, timesteps=(0.25, 0.5, 0.75))
+                    frames = out.frames
+                    del out, anchors
+                    val_loss, val_components = self.criterion(frames, targets)
 
-            batch_psnr_sum, batch_frame_cnt = compute_batch_psnr(out.frames, targets)
-            total_psnr += batch_psnr_sum
-            total_frames += batch_frame_cnt
-            total_loss += float(val_loss.detach().item()) * float(batch_frame_cnt)
+                if not torch.isfinite(frames).all() or not torch.isfinite(val_loss):
+                    raise RuntimeError(f"Non-finite validation output/loss at epoch={epoch}")
 
-            if self._val_lpips is not None:
-                lpips_val = self._val_lpips(out.frames, targets)
-                total_lpips += float(lpips_val.detach().item()) * float(batch_frame_cnt)
-                lpips_batches += batch_frame_cnt
+                batch_psnr_sum, batch_frame_cnt = compute_batch_psnr(frames, targets)
+                total_psnr += batch_psnr_sum
+                total_frames += batch_frame_cnt
+                total_loss += float(val_loss.detach().item()) * float(batch_frame_cnt)
 
-            if sample_grid is None:
-                gt_row = torch.cat(list(targets[0].detach().float().clamp(0.0, 1.0).cpu()), dim=-1)
-                pr_row = torch.cat(
-                    list(out.frames[0].detach().float().clamp(0.0, 1.0).cpu()), dim=-1
-                )
-                sample_grid = torch.cat((gt_row, pr_row), dim=-2)
+                if self.criterion.perceptual is not None:
+                    total_lpips += float(val_components["loss/perceptual"]) * float(batch_frame_cnt)
+                    lpips_frames += batch_frame_cnt
+                elif self._standalone_val_lpips is not None:
+                    lpips_val = self._eval_lpips_chunked(
+                        self._standalone_val_lpips, frames, targets
+                    )
+                    total_lpips += lpips_val * float(batch_frame_cnt)
+                    lpips_frames += batch_frame_cnt
+
+                if sample_grid is None:
+                    gt_row = torch.cat(
+                        list(targets[0].detach().float().clamp(0.0, 1.0).cpu()), dim=-1
+                    )
+                    pr_row = torch.cat(
+                        list(frames[0].detach().float().clamp(0.0, 1.0).cpu()), dim=-1
+                    )
+                    sample_grid = torch.cat((gt_row, pr_row), dim=-2)
+
+                del frames, targets, val_loss
+        finally:
+            if lpips_moved and self._standalone_val_lpips is not None:
+                self._standalone_val_lpips.to("cpu")
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
 
         if total_frames == 0:
             return {}
@@ -473,8 +595,8 @@ class Trainer:
         writer.add_scalar("val/psnr", avg_psnr, epoch)
         writer.add_scalar("val/loss", avg_loss, epoch)
 
-        if self._val_lpips is not None and lpips_batches > 0:
-            avg_lpips = total_lpips / float(lpips_batches)
+        if lpips_frames > 0:
+            avg_lpips = total_lpips / float(lpips_frames)
             metrics["val/lpips"] = avg_lpips
             writer.add_scalar("val/lpips", avg_lpips, epoch)
 
@@ -483,74 +605,53 @@ class Trainer:
 
         return metrics
 
-    def run(
+    def _save_epoch_checkpoints(
         self,
-        resume_from: str | Path | None = None,
-        stop_after_epoch: int | None = None,
-    ) -> TrainResult:
-        """Execute training loop up to `stop_after_epoch` or `cfg.train.epochs`."""
-        if resume_from is not None:
-            self.load_checkpoint(resume_from)
-
-        target_epoch = (
-            min(self.cfg.train.epochs, stop_after_epoch)
-            if stop_after_epoch is not None
-            else self.cfg.train.epochs
+        epoch: int,
+        val_metrics: dict[str, float],
+        last_ckpt: Path,
+        best_psnr_ckpt: Path,
+        best_lpips_ckpt: Path,
+    ) -> None:
+        val_psnr = val_metrics.get("val/psnr")
+        improved_psnr = (
+            val_psnr is not None and math.isfinite(val_psnr) and val_psnr > self.best_psnr
         )
-        last_ckpt = self.output_dir / "last.pt"
-        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
-        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
+        if improved_psnr and val_psnr is not None:
+            self.best_psnr = float(val_psnr)
 
-        tb_dir = self.output_dir / "tb"
-        writer = SummaryWriter(log_dir=str(tb_dir))
-        try:
-            for epoch in range(self.start_epoch, target_epoch + 1):
-                t0 = time.perf_counter()
-                train_metrics = self._train_epoch(epoch, writer)
+        val_lpips = val_metrics.get("val/lpips")
+        improved_lpips = (
+            val_lpips is not None and math.isfinite(val_lpips) and val_lpips < self.best_lpips
+        )
+        if improved_lpips and val_lpips is not None:
+            self.best_lpips = float(val_lpips)
 
-                val_metrics: dict[str, float] = {}
-                should_val = self.val_loader is not None and (
-                    epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
-                )
-                if should_val:
-                    val_metrics = self._validate_epoch(epoch, writer)
+        payload = self._build_checkpoint_payload(epoch)
+        _atomic_torch_save(payload, last_ckpt)
+        if improved_psnr:
+            _atomic_torch_save(payload, best_psnr_ckpt)
+        if improved_lpips:
+            _atomic_torch_save(payload, best_lpips_ckpt)
 
-                elapsed = time.perf_counter() - t0
-                epoch_record: dict[str, float] = {
-                    "epoch": float(epoch),
-                    "global_step": float(self.global_step),
-                    "lr": self.last_lr,
-                    "epoch_sec": elapsed,
-                    **train_metrics,
-                    **val_metrics,
-                }
-                self.history.append(epoch_record)
+    def _materialize_resumed_artifacts(
+        self, last_ckpt: Path, best_psnr_ckpt: Path, best_lpips_ckpt: Path
+    ) -> None:
+        """Ensure resumed output_dir holds self-contained checkpoints even across directories."""
+        if self._resumed_from is None:
+            return
+        if not last_ckpt.is_file() and self._resumed_from.is_file():
+            shutil.copy2(self._resumed_from, last_ckpt)
+        src_dir = self._resumed_from.parent
+        for src_name, dst_path in (
+            ("best_psnr.pt", best_psnr_ckpt),
+            ("best_lpips.pt", best_lpips_ckpt),
+        ):
+            src_candidate = src_dir / src_name
+            if not dst_path.is_file() and src_candidate.is_file():
+                shutil.copy2(src_candidate, dst_path)
 
-                val_psnr = val_metrics.get("val/psnr")
-                improved_psnr = val_psnr is not None and val_psnr > self.best_psnr
-                if improved_psnr:
-                    self.best_psnr = float(val_psnr)
-
-                val_lpips = val_metrics.get("val/lpips")
-                improved_lpips = val_lpips is not None and val_lpips < self.best_lpips
-                if improved_lpips:
-                    self.best_lpips = float(val_lpips)
-
-                payload = self._build_checkpoint_payload(epoch)
-                _atomic_torch_save(payload, last_ckpt)
-                if improved_psnr:
-                    _atomic_torch_save(payload, best_psnr_ckpt)
-                if improved_lpips:
-                    _atomic_torch_save(payload, best_lpips_ckpt)
-
-                writer.flush()
-        finally:
-            writer.close()
-
-        effective_last = last_ckpt
-        if not effective_last.is_file() and resume_from is not None:
-            effective_last = Path(resume_from)
-
+    def _write_summary(self) -> None:
         summary = {
             "name": self.cfg.name,
             "arch": self.cfg.model.arch,
@@ -562,17 +663,88 @@ class Trainer:
             "best_lpips": self.best_lpips if math.isfinite(self.best_lpips) else None,
             "history": self.history,
         }
-        (self.output_dir / "train_summary.json").write_text(
-            json.dumps(summary, indent=2), encoding="utf-8"
+        _atomic_write_text(json.dumps(summary, indent=2), self.output_dir / "train_summary.json")
+
+    def run(
+        self,
+        resume_from: str | Path | None = None,
+        stop_after_epoch: int | None = None,
+    ) -> TrainResult:
+        """Execute training loop up to `stop_after_epoch` or `cfg.train.epochs`."""
+        if stop_after_epoch is not None and (
+            not is_strict_int(stop_after_epoch) or stop_after_epoch < 1
+        ):
+            raise ValueError(
+                f"stop_after_epoch must be a positive int or None, got {stop_after_epoch!r}"
+            )
+
+        if resume_from is not None:
+            self.load_checkpoint(resume_from)
+
+        target_epoch = (
+            min(self.cfg.train.epochs, stop_after_epoch)
+            if stop_after_epoch is not None
+            else self.cfg.train.epochs
+        )
+        if stop_after_epoch is not None and target_epoch < (self.start_epoch - 1):
+            raise ValueError(
+                f"stop_after_epoch={stop_after_epoch} is behind resumed epoch {self.start_epoch - 1}"
+            )
+
+        _atomic_write_text(
+            yaml.safe_dump(self.cfg.to_dict(), sort_keys=False),
+            self.output_dir / "config.yaml",
         )
 
+        last_ckpt = self.output_dir / "last.pt"
+        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
+        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
+
+        writer: SummaryWriter | None = None
+        try:
+            self._materialize_resumed_artifacts(last_ckpt, best_psnr_ckpt, best_lpips_ckpt)
+            if self.start_epoch <= target_epoch:
+                writer = SummaryWriter(log_dir=str(self.output_dir / "tb"))
+                for epoch in range(self.start_epoch, target_epoch + 1):
+                    t0 = time.perf_counter()
+                    train_metrics = self._train_epoch(epoch, writer)
+
+                    val_metrics: dict[str, float] = {}
+                    should_val = self.val_loader is not None and (
+                        epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
+                    )
+                    if should_val:
+                        val_metrics = self._validate_epoch(epoch, writer)
+
+                    elapsed = time.perf_counter() - t0
+                    self.history.append(
+                        {
+                            "epoch": float(epoch),
+                            "global_step": float(self.global_step),
+                            "lr": self.last_lr,
+                            "epoch_sec": elapsed,
+                            **train_metrics,
+                            **val_metrics,
+                        }
+                    )
+                    self._save_epoch_checkpoints(
+                        epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
+                    )
+                    writer.flush()
+        finally:
+            if writer is not None:
+                writer.close()
+            _shutdown_dataloader_workers(self.train_loader)
+            _shutdown_dataloader_workers(self.val_loader)
+
+        self._write_summary()
         return TrainResult(
             output_dir=self.output_dir,
             epochs_completed=len(self.history),
             global_step=self.global_step,
             best_psnr=self.best_psnr,
             best_lpips=self.best_lpips,
-            last_checkpoint=effective_last,
+            last_checkpoint=last_ckpt,
             best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
             best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
             history=self.history,

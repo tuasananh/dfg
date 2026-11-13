@@ -110,12 +110,8 @@ class LossConfig:
             raise ValueError(
                 f"2**laplacian_levels + 1 ({2**self.laplacian_levels + 1}) exceeds patch_size ({patch_size})"
             )
-        if self.perceptual_weight > 0.0 and (
-            not isinstance(self.perceptual_net, str) or self.perceptual_net not in {"vgg", "alex"}
-        ):
-            raise ValueError(
-                f"perceptual_net must be 'vgg' or 'alex' when perceptual_weight > 0, got {self.perceptual_net!r}"
-            )
+        if not isinstance(self.perceptual_net, str) or self.perceptual_net not in {"vgg", "alex"}:
+            raise ValueError(f"perceptual_net must be 'vgg' or 'alex', got {self.perceptual_net!r}")
 
 
 @dataclass

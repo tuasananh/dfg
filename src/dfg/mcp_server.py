@@ -176,8 +176,8 @@ def list_experiment_runs(
         try:
             for entry in sorted(runs_root.iterdir()):
                 if entry.is_dir():
-                    checkpoints = sorted(p.name for p in entry.glob("*.pt"))
-                    has_tb = any(entry.rglob("events.out.tfevents.*"))
+                    checkpoints = sorted(p.name for p in entry.glob("*.pt") if p.is_file())
+                    has_tb = any(p.is_file() for p in entry.rglob("events.out.tfevents.*"))
                     run_summaries.append(
                         {
                             "name": entry.name,
@@ -210,7 +210,7 @@ def list_experiment_runs(
 @mcp.tool()
 def probe_video_clip(video_path: str) -> dict[str, Any]:
     """Probe a video file using ffprobe and return resolution, FPS, frame count, and audio status."""
-    path = Path(video_path)
+    path = _resolve_dir_arg(video_path)
     if not path.is_file():
         return {"status": "error", "message": f"File not found: {video_path}"}
 

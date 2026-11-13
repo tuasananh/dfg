@@ -50,6 +50,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
         patch_size: int | None = 256,
         augment: bool = True,
         align_bounds_to_k4: bool = True,
+        allow_empty: bool = False,
     ) -> None:
         if split not in {"train", "val", "test"}:
             raise ValueError(f"split must be 'train', 'val', or 'test'; got {split!r}")
@@ -64,22 +65,52 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
 
         self.manifest_path = Path(manifest_path).resolve()
         payload = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or "root_dir" not in payload or "splits" not in payload:
+            raise ValueError(f"Invalid manifest schema in {self.manifest_path}")
         raw_root = Path(payload["root_dir"])
         self.root_dir = (
             raw_root if raw_root.is_absolute() else (self.manifest_path.parent / raw_root)
         ).resolve()
         splits_map = payload["splits"]
+        if not isinstance(splits_map, dict):
+            raise ValueError(f"Invalid manifest 'splits' mapping in {self.manifest_path}")
 
-        # Verify strict zero clip overlap across all splits on both clip_id and resolved clip_dir.
+        resolved_entries = self._validate_and_resolve_splits(splits_map)
+
+        self.split = split
+        self.context_frames = context_frames
+        self.temporal_stride = temporal_stride
+        self.patch_size = patch_size
+        self.augment = augment and (split == "train")
+
+        self.samples = self._build_window_samples(resolved_entries, align_bounds_to_k4)
+        if not self.samples and not allow_empty:
+            raise ValueError(
+                f"No valid 4x samples found for split={split!r} "
+                f"(context_frames={context_frames}, temporal_stride={temporal_stride}) "
+                f"in {self.manifest_path}"
+            )
+
+    def _validate_and_resolve_splits(
+        self, splits_map: dict[str, Any]
+    ) -> dict[str, list[tuple[dict[str, Any], Path]]]:
+        """Validate strict clip_id & resolved clip_dir disjointness and guard against path traversal."""
         seen_ids: dict[str, str] = {}
         seen_dirs: dict[Path, str] = {}
+        resolved_by_split: dict[str, list[tuple[dict[str, Any], Path]]] = {}
+
         for s_name in ("train", "val", "test"):
+            resolved_by_split[s_name] = []
             for entry in splits_map.get(s_name, []):
                 cid = entry["clip_id"]
                 raw_clip = Path(entry["clip_dir"])
                 if raw_clip.is_absolute():
                     raise ValueError(f"clip_dir in manifest must be relative, got {raw_clip!r}")
                 resolved_clip = (self.root_dir / raw_clip).resolve()
+                if not resolved_clip.is_relative_to(self.root_dir):
+                    raise ValueError(
+                        f"clip_dir escapes root_dir {self.root_dir}: {entry['clip_dir']!r}"
+                    )
 
                 if cid in seen_ids:
                     raise ValueError(
@@ -94,28 +125,28 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
                     )
                 seen_ids[cid] = s_name
                 seen_dirs[resolved_clip] = s_name
+                resolved_by_split[s_name].append((entry, resolved_clip))
 
-        self.split = split
-        self.context_frames = context_frames
-        self.temporal_stride = temporal_stride
-        self.patch_size = patch_size
-        self.augment = augment and (split == "train")
+        return resolved_by_split
 
+    def _build_window_samples(
+        self,
+        resolved_entries: dict[str, list[tuple[dict[str, Any], Path]]],
+        align_bounds_to_k4: bool,
+    ) -> list[WindowSample]:
         stride = self.temporal_stride
         q1, q2, q3 = stride // 4, stride // 2, (3 * stride) // 4
+        use_k4_bounds = align_bounds_to_k4 or self.context_frames == 4
 
-        self.samples: list[WindowSample] = []
-        for entry in splits_map.get(split, []):
-            clip_dir = (self.root_dir / entry["clip_dir"]).resolve()
+        samples: list[WindowSample] = []
+        for entry, clip_dir in resolved_entries.get(self.split, []):
             frames: list[str] = entry["frames"]
             n_frames = len(frames)
-
-            use_k4_bounds = align_bounds_to_k4 or context_frames == 4
             start_min = stride if use_k4_bounds else 0
             start_max = n_frames - (2 * stride) if use_k4_bounds else n_frames - stride
             for i in range(start_min, start_max):
-                if context_frames == 2:
-                    anchors = (frames[i], frames[i + stride])
+                if self.context_frames == 2:
+                    anchors: tuple[str, ...] = (frames[i], frames[i + stride])
                 else:
                     anchors = (
                         frames[i - stride],
@@ -124,7 +155,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
                         frames[i + 2 * stride],
                     )
                 targets = (frames[i + q1], frames[i + q2], frames[i + q3])
-                self.samples.append(
+                samples.append(
                     WindowSample(
                         clip_id=entry["clip_id"],
                         clip_dir=clip_dir,
@@ -133,13 +164,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
                         anchor_idx=i,
                     )
                 )
-
-        if not self.samples:
-            raise ValueError(
-                f"No valid 4x samples found for split={split!r} "
-                f"(context_frames={context_frames}, temporal_stride={temporal_stride}) "
-                f"in {self.manifest_path}"
-            )
+        return samples
 
     def __len__(self) -> int:
         return len(self.samples)
