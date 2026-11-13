@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import json
-import math
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +11,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES, is_strict_int
+from dfg.video.ffmpeg_io import run_ffprobe_raw
 
 mcp = MCPServer("dfg-lab")
 
@@ -211,60 +209,14 @@ def list_experiment_runs(
 def probe_video_clip(video_path: str) -> dict[str, Any]:
     """Probe a video file using ffprobe and return resolution, FPS, frame count, and audio status."""
     path = _resolve_dir_arg(video_path)
-    if not path.is_file():
-        return {"status": "error", "message": f"File not found: {video_path}"}
-
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_type,codec_name,pix_fmt,width,height,r_frame_rate,nb_frames",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "json",
-        str(path),
-    ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
-    except FileNotFoundError:
-        return {"status": "error", "message": "ffprobe binary not found in PATH"}
-    except subprocess.TimeoutExpired:
-        return {"status": "error", "message": f"ffprobe timed out probing {video_path}"}
-
-    if proc.returncode != 0:
-        return {"status": "error", "message": proc.stderr.strip() or "ffprobe failed"}
-
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        return {"status": "error", "message": f"Invalid JSON from ffprobe: {exc}"}
-
-    streams = payload.get("streams") or []
-    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    if video_stream is None:
-        return {"status": "error", "message": f"No video stream found in {video_path}"}
-
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
-    fmt = payload.get("format") or {}
-    raw_duration = fmt.get("duration") if isinstance(fmt, dict) else None
-    duration_sec: float | None = None
-    if isinstance(raw_duration, (int, float)):
-        val = float(raw_duration)
-        if math.isfinite(val):
-            duration_sec = val
-    elif isinstance(raw_duration, str) and raw_duration.strip():
-        try:
-            val = float(raw_duration)
-            if math.isfinite(val):
-                duration_sec = val
-        except ValueError:
-            duration_sec = None
+        resolved, video_stream, has_audio, duration_sec = run_ffprobe_raw(path)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        return {"status": "error", "message": str(exc)}
 
     return {
         "status": "ok",
-        "path": str(path),
+        "path": str(resolved),
         "video": video_stream,
         "has_audio": has_audio,
         "duration_sec": duration_sec,
