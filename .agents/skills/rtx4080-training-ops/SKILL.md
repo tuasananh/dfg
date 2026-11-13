@@ -1,6 +1,7 @@
 ---
 name: rtx4080-training-ops
 description: >-
+  Provides AMP bf16 sizing, memory safety, and smoke-validation runbooks for 12 GB VRAM training.
   Use when configuring, launching, profiling, or debugging training runs on the local
   NVIDIA RTX 4080 Laptop GPU (12 GB VRAM) or inspecting TensorBoard outputs.
 ---

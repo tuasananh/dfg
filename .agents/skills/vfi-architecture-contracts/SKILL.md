@@ -1,6 +1,7 @@
 ---
 name: vfi-architecture-contracts
 description: >-
+  Enforces standardized VFI model interfaces, coordinate warping math, and tensor shape contracts.
   Use when implementing, modifying, or reviewing VFI models (FLAVRNet, IFNet, EMAVFINet),
   warping grids, timestep embeddings, or tensor shape contracts in dfg.
 ---

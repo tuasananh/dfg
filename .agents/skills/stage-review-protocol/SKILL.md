@@ -1,6 +1,7 @@
 ---
 name: stage-review-protocol
 description: >-
+  Defines the multi-agent diff audit, severity classification, and fix-verify gate between project stages.
   Use after implementing and committing a project stage to conduct a multi-agent
   code, math, and verification review and drive fixes to completion.
 ---

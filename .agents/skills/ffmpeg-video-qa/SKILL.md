@@ -1,6 +1,7 @@
 ---
 name: ffmpeg-video-qa
 description: >-
+  Validates 4x frame counts, ffprobe stream metadata, tiling blending, and scene-cut handling.
   Use when implementing, testing, or reviewing ffmpeg/ffprobe video I/O, 4x slow-mo
   frame counting, spatial tiling seams, or scene-cut handling.
 ---

@@ -1,4 +1,7 @@
 {
   "name": "dfg-dev",
+  "displayName": "DFG Development Toolkit",
+  "version": "0.1.0",
+  "description": "Domain rules, GPU/VFI/FFmpeg skills, and the dfg-lab MCP server for Deep Frame Generation.",
   "author": "dfg-capstone"
 }

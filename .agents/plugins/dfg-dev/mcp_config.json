@@ -3,8 +3,8 @@
     "dfg-lab": {
       "command": "bash",
       "args": [
-        "-lc",
-        "root=$(git rev-parse --show-toplevel 2>/dev/null || pwd); if [ -x \"$root/.venv/bin/dfg-mcp\" ]; then exec \"$root/.venv/bin/dfg-mcp\"; else exec uv run --quiet --project \"$root\" dfg-mcp; fi"
+        "-c",
+        "root=$(git rev-parse --show-toplevel 2>/dev/null || pwd); exec \"$root/.agents/plugins/dfg-dev/scripts/run_dfg_mcp.sh\""
       ]
     }
   }

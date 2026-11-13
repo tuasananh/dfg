@@ -8,7 +8,8 @@ These rules apply to every coding and review agent operating inside `/home/tuasa
      - `K=2`: `[I_0, I_1]`
      - `K=4`: `[I_{-1}, I_0, I_1, I_2]`
    - Target / 4x Output `frames`: `torch.Tensor` of shape `(B, 3, 3, H, W)` representing `[I_{0.25}, I_{0.50}, I_{0.75}]` inside `[I_0, I_1]`.
-   - When `predict_at_t(anchors, t)` is called for scalar/batch `t`, return `ModelOutput.frames` of shape `(B, 1, 3, H, W)`.
+   - `predict_interval(anchors, timesteps=(0.25, 0.50, 0.75))` returns `ModelOutput.frames` of shape `(B, 3, 3, H, W)`.
+   - `predict_at_t(anchors, t)` returns `ModelOutput.frames` of shape `(B, 1, 3, H, W)` for scalar/batch `t`.
 2. **Global Alignment Multiple (`64`)**:
    - Always pad arbitrary spatial inputs with `pad_to_multiple(x, multiple=64)` before passing through `FLAVRNet`, `IFNet`, or `EMAVFINet`, and crop back with `unpad(out, orig_hw)`. This guarantees compatibility across 4 U-Net downsampling stages (`H/16`) and `8×8` Transformer windows at `H/8`.
 3. **Capacity Parity & Hardware Budget (RTX 4080 12 GB)**:

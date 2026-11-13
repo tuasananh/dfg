@@ -26,10 +26,19 @@ results/
 *.mkv
 *.png
 *.jpg
+*.jpeg
+*.webp
+*.webm
+*.gif
+*.safetensors
 !docs/**/*.png
 !assets/**/*.png
 
-# Editor / OS
+# Env / Coverage / Editor / OS
+.env
+.env.*
+.coverage
+htmlcov/
 .DS_Store
 *.swp
 *.swo
