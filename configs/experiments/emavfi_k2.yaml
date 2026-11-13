@@ -1,0 +1,11 @@
+_base_: ../base.yaml
+name: emavfi_k2
+
+model:
+  arch: emavfi
+  context_frames: 2
+
+train:
+  batch_size: 4
+  grad_accum_steps: 2
+  output_dir: runs/emavfi_k2

@@ -1,0 +1,39 @@
+name: dfg_base
+
+model:
+  arch: ifnet
+  context_frames: 4
+  base_channels: null
+
+data:
+  manifest_path: data/gopro/manifest.json
+  patch_size: 256
+  temporal_stride: 4
+  num_workers: 4
+  augment: true
+
+loss:
+  charbonnier_weight: 1.0
+  laplacian_weight: 0.5
+  perceptual_weight: 0.05
+  charbonnier_eps: 0.001
+  laplacian_levels: 4
+  perceptual_net: vgg
+
+train:
+  seed: 42
+  epochs: 40
+  batch_size: 4
+  grad_accum_steps: 2
+  lr: 0.0002
+  min_lr: 0.000001
+  warmup_epochs: 2
+  weight_decay: 0.0001
+  grad_clip_norm: 1.0
+  amp_dtype: bf16
+  train_all_timesteps: false
+  val_every: 1
+  log_every: 25
+  output_dir: runs/default
+  max_train_batches: null
+  max_val_batches: null

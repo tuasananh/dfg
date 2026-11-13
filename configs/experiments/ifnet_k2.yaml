@@ -1,0 +1,11 @@
+_base_: ../base.yaml
+name: ifnet_k2
+
+model:
+  arch: ifnet
+  context_frames: 2
+
+train:
+  batch_size: 8
+  grad_accum_steps: 1
+  output_dir: runs/ifnet_k2

@@ -1,0 +1,11 @@
+_base_: ../base.yaml
+name: flavr_k4
+
+model:
+  arch: flavr
+  context_frames: 4
+
+train:
+  batch_size: 4
+  grad_accum_steps: 2
+  output_dir: runs/flavr_k4
