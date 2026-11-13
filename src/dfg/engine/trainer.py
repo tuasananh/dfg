@@ -23,8 +23,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from dfg.config import ExperimentConfig, is_strict_int, load_config
 from dfg.data.dataset import HighFPSSequenceDataset
-from dfg.eval.metrics import compute_batch_psnr
-from dfg.losses.composite import CompositeLoss, PerceptualLoss
+from dfg.losses.composite import CompositeLoss, PerceptualLoss, compute_batch_psnr
 from dfg.models import build_model, count_parameters
 from dfg.models.base import BaseFrameGenerator
 

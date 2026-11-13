@@ -14,9 +14,15 @@ from torch.utils.data import DataLoader
 
 from dfg.data.dataset import HighFPSSequenceDataset
 from dfg.engine.inferencer import load_model_from_checkpoint, resolve_amp_dtype, resolve_device
-from dfg.losses.composite import PerceptualLoss, _prepare_frame_pair
-from dfg.models import count_parameters, estimate_macs
-from dfg.models.base import BaseFrameGenerator, extract_central_pair, pad_to_multiple, unpad
+from dfg.losses.composite import PerceptualLoss, _prepare_frame_pair, compute_batch_psnr
+from dfg.models.base import (
+    BaseFrameGenerator,
+    count_parameters,
+    estimate_macs,
+    extract_central_pair,
+    pad_to_multiple,
+    unpad,
+)
 
 
 @dataclass(frozen=True)
@@ -66,19 +72,6 @@ class EvalMetrics:
         data = asdict(self)
         data["checkpoint_path"] = str(self.checkpoint_path)
         return data
-
-
-def compute_batch_psnr(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, int]:
-    """Compute summed per-frame PSNR (dB) and frame count over clamped [0, 1] tensors."""
-    pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
-    mse = (
-        (pred_4d.float().clamp(0.0, 1.0) - target_4d.float().clamp(0.0, 1.0))
-        .square()
-        .mean(dim=(-3, -2, -1))
-        .clamp_min(1e-10)
-    )
-    psnr = -10.0 * torch.log10(mse)
-    return float(psnr.sum().item()), int(psnr.numel())
 
 
 def compute_psnr(pred: torch.Tensor, target: torch.Tensor) -> float:

@@ -202,6 +202,41 @@ class ExperimentConfig:
         """Serialize configuration to a plain dictionary."""
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, source: str = "<dict>") -> ExperimentConfig:
+        """Construct and validate an ExperimentConfig from a raw nested dictionary."""
+        if not isinstance(raw, dict):
+            raise ValueError(f"Expected config mapping in {source}, got {type(raw).__name__}")
+        unknown_keys = sorted(set(raw.keys()) - _ALLOWED_TOP_LEVEL_KEYS)
+        if unknown_keys:
+            raise ValueError(f"Unknown top-level config key(s): {unknown_keys}")
+
+        sections: dict[str, dict[str, Any]] = {}
+        for section in ("model", "data", "loss", "train"):
+            if section not in raw:
+                sections[section] = {}
+            else:
+                sec_val = raw[section]
+                if not isinstance(sec_val, dict):
+                    raise ValueError(
+                        f"Config section {section!r} must be a mapping, got {type(sec_val).__name__}"
+                    )
+                sections[section] = sec_val
+
+        try:
+            cfg = cls(
+                name=raw.get("name", "dfg_experiment"),
+                model=ModelConfig(**sections["model"]),
+                data=DataConfig(**sections["data"]),
+                loss=LossConfig(**sections["loss"]),
+                train=TrainConfig(**sections["train"]),
+            )
+        except TypeError as exc:
+            raise ValueError(f"Invalid config field in {source}: {exc}") from exc
+
+        cfg.validate()
+        return cfg
+
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge override mapping into a copy of base mapping."""
@@ -306,33 +341,4 @@ def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> Ex
     if overrides:
         expanded_overrides = _expand_dot_overrides(overrides)
         raw = _deep_merge(raw, expanded_overrides)
-
-    unknown_keys = sorted(set(raw.keys()) - _ALLOWED_TOP_LEVEL_KEYS)
-    if unknown_keys:
-        raise ValueError(f"Unknown top-level config key(s): {unknown_keys}")
-
-    sections: dict[str, dict[str, Any]] = {}
-    for section in ("model", "data", "loss", "train"):
-        if section not in raw:
-            sections[section] = {}
-        else:
-            sec_val = raw[section]
-            if not isinstance(sec_val, dict):
-                raise ValueError(
-                    f"Config section {section!r} must be a mapping, got {type(sec_val).__name__}"
-                )
-            sections[section] = sec_val
-
-    try:
-        cfg = ExperimentConfig(
-            name=raw.get("name", "dfg_experiment"),
-            model=ModelConfig(**sections["model"]),
-            data=DataConfig(**sections["data"]),
-            loss=LossConfig(**sections["loss"]),
-            train=TrainConfig(**sections["train"]),
-        )
-    except TypeError as exc:
-        raise ValueError(f"Invalid config field in {path}: {exc}") from exc
-
-    cfg.validate()
-    return cfg
+    return ExperimentConfig.from_dict(raw, source=str(path))

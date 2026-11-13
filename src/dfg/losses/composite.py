@@ -182,3 +182,16 @@ class CompositeLoss(nn.Module):
 
         metrics["loss/total"] = total.detach().item()
         return total, metrics
+
+
+def compute_batch_psnr(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, int]:
+    """Compute summed per-frame PSNR (dB) and frame count over clamped [0, 1] tensors."""
+    pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
+    mse = (
+        (pred_4d.float().clamp(0.0, 1.0) - target_4d.float().clamp(0.0, 1.0))
+        .square()
+        .mean(dim=(-3, -2, -1))
+        .clamp_min(1e-10)
+    )
+    psnr = -10.0 * torch.log10(mse)
+    return float(psnr.sum().item()), int(psnr.numel())

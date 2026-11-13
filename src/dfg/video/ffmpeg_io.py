@@ -442,8 +442,6 @@ class VideoFrameWriter:
             [
                 "-fps_mode",
                 "passthrough",
-                "-r",
-                fps_str,
                 "-c:v",
                 self.codec,
                 quality_flag,
@@ -457,7 +455,7 @@ class VideoFrameWriter:
 
         if attach_audio and self.audio_tempo is not None:
             atempo_filter = _build_atempo_filter(self.audio_tempo)
-            cmd.extend(["-filter:a", atempo_filter, "-c:a", "aac", "-shortest"])
+            cmd.extend(["-filter:a", f"{atempo_filter},apad", "-c:a", "aac", "-shortest"])
 
         cmd.extend(["-movflags", "+faststart", str(self.output_path)])
 

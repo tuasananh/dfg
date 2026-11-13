@@ -184,7 +184,7 @@ def build_tile_weight_2d(
 
 
 def compute_scene_cut_score(frame_a: torch.Tensor, frame_b: torch.Tensor, bins: int = 16) -> float:
-    """Compute a [0, 1] dissimilarity score mixing pixel MAD and normalized RGB histograms."""
+    """Compute a [0, 1] dissimilarity score mixing pixel MAD and 1D CDF histogram EMD."""
     if frame_a.shape != frame_b.shape or frame_a.ndim != 3 or frame_a.shape[0] != 3:
         raise ValueError(
             f"Expected two (3, H, W) frames with matching shapes; got {tuple(frame_a.shape)} vs {tuple(frame_b.shape)}"
@@ -196,12 +196,14 @@ def compute_scene_cut_score(frame_a: torch.Tensor, frame_b: torch.Tensor, bins: 
     idx_a = torch.clamp((a * float(bins)).long(), 0, bins - 1)
     idx_b = torch.clamp((b * float(bins)).long(), 0, bins - 1)
     n_pix = float(a.shape[-2] * a.shape[-1])
-    hist_l1 = 0.0
+    emd_sum = 0.0
     for c in range(3):
         ha = torch.bincount(idx_a[c].reshape(-1), minlength=bins).float() / n_pix
         hb = torch.bincount(idx_b[c].reshape(-1), minlength=bins).float() / n_pix
-        hist_l1 += float((ha - hb).abs().sum().item())
-    hist_dist = 0.5 * (hist_l1 / 3.0)
+        cdf_a = torch.cumsum(ha, dim=0)
+        cdf_b = torch.cumsum(hb, dim=0)
+        emd_sum += float((cdf_a - cdf_b).abs().mean().item())
+    hist_dist = emd_sum / 3.0
     return 0.5 * mad + 0.5 * hist_dist
 
 
