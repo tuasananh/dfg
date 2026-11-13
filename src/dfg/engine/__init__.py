@@ -9,6 +9,7 @@ from dfg.engine.inferencer import (
     compute_scene_cut_score,
     compute_tile_grid,
     is_scene_cut,
+    iter_context_windows,
     load_model_from_checkpoint,
 )
 from dfg.engine.trainer import Trainer, TrainResult, train_from_config
@@ -22,6 +23,7 @@ __all__ = [
     "compute_scene_cut_score",
     "compute_tile_grid",
     "is_scene_cut",
+    "iter_context_windows",
     "load_model_from_checkpoint",
     "train_from_config",
 ]

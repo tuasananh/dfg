@@ -1,0 +1,468 @@
+"""Capstone visualizations: HSV flow wheels, error heatmaps, MP4 comparison grids, and Pareto plots."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import cv2
+import matplotlib
+import numpy as np
+import torch
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+
+from dfg.engine.inferencer import (
+    iter_context_windows,
+    resolve_amp_dtype,
+    resolve_device,
+)
+from dfg.eval.metrics import EvalMetrics
+from dfg.models.base import BaseFrameGenerator, pad_to_multiple, unpad
+from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter
+
+
+def _to_hwc_float01(frame: np.ndarray | torch.Tensor) -> np.ndarray:
+    """Normalize (3,H,W) or (H,W,3) numpy/torch image into float32 (H,W,3) in [0, 1]."""
+    if isinstance(frame, torch.Tensor):
+        t = frame.detach().cpu()
+        if t.ndim == 3 and t.shape[0] == 3:
+            t = t.permute(1, 2, 0)
+        elif t.ndim != 3 or t.shape[2] != 3:
+            raise ValueError(f"Expected 3-channel image tensor; got shape {tuple(t.shape)}")
+        arr = t.float().numpy()
+        if frame.dtype == torch.uint8:
+            arr = arr / 255.0
+        return np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False)
+
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected HWC RGB array; got shape {arr.shape}")
+    if arr.dtype == np.uint8:
+        return (arr.astype(np.float32) / 255.0).clip(0.0, 1.0)
+    return np.clip(arr.astype(np.float32, copy=False), 0.0, 1.0)
+
+
+def flow_to_rgb(flow: np.ndarray | torch.Tensor, *, max_flow: float | None = None) -> np.ndarray:
+    """Colorize 2D optical flow (2,H,W) or (H,W,2) via an HSV direction-magnitude wheel."""
+    if isinstance(flow, torch.Tensor):
+        arr = flow.detach().cpu().float().numpy()
+    else:
+        arr = np.asarray(flow, dtype=np.float32)
+
+    if arr.ndim == 3 and arr.shape[0] == 2 and arr.shape[2] != 2:
+        arr = np.transpose(arr, (1, 2, 0))
+    elif arr.ndim != 3 or arr.shape[2] != 2:
+        raise ValueError(f"Expected flow shape (2, H, W) or (H, W, 2); got {arr.shape}")
+
+    dx = arr[..., 0]
+    dy = arr[..., 1]
+    mag = np.hypot(dx, dy)
+    peak = float(mag.max()) if mag.size > 0 else 0.0
+    if max_flow is not None and max_flow > 0.0:
+        scale = float(max_flow)
+    elif peak > 1e-6:
+        scale = peak
+    else:
+        return np.zeros((arr.shape[0], arr.shape[1], 3), dtype=np.uint8)
+
+    angle = np.mod(np.arctan2(dy, dx), 2.0 * math.pi)
+    hsv = np.empty((arr.shape[0], arr.shape[1], 3), dtype=np.uint8)
+    hsv[..., 0] = np.clip((angle / (2.0 * math.pi)) * 180.0, 0.0, 179.0).astype(np.uint8)
+    hsv[..., 1] = 255
+    hsv[..., 2] = np.clip((mag / scale) * 255.0, 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+
+
+def render_error_heatmap(
+    pred: np.ndarray | torch.Tensor,
+    target: np.ndarray | torch.Tensor,
+    *,
+    amplify: float = 5.0,
+) -> np.ndarray:
+    """Render amplified |pred - target| L1 error map with Matplotlib's inferno colormap."""
+    p = _to_hwc_float01(pred)
+    g = _to_hwc_float01(target)
+    if p.shape != g.shape:
+        raise ValueError(f"Frame shape mismatch for error heatmap: {p.shape} vs {g.shape}")
+    err = np.clip(np.abs(p - g).mean(axis=-1) * float(amplify), 0.0, 1.0)
+    cmap = matplotlib.colormaps["inferno"]
+    rgb_f = cmap(err)[..., :3]
+    return np.ascontiguousarray(np.rint(rgb_f * 255.0).clip(0.0, 255.0).astype(np.uint8))
+
+
+def draw_panel_banner(
+    frame_rgb: np.ndarray,
+    label: str,
+    *,
+    banner_height: int = 28,
+) -> np.ndarray:
+    """Attach a crisp dark header banner above an RGB frame without occluding video content."""
+    if frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
+        raise ValueError(f"Expected HWC RGB uint8 frame; got shape {frame_rgb.shape}")
+    h, w, _ = frame_rgb.shape
+    bar = np.full((banner_height, w, 3), fill_value=(24, 28, 36), dtype=np.uint8)
+    cv2.putText(
+        bar,
+        label,
+        (8, max(16, banner_height - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.52,
+        (240, 244, 248),
+        1,
+        cv2.LINE_AA,
+    )
+    return np.vstack([bar, frame_rgb])
+
+
+def _grid_dimensions(num_panels: int) -> tuple[int, int]:
+    if num_panels <= 0 or num_panels > 6:
+        raise ValueError(f"Comparison grid supports 1..6 panels; got {num_panels}")
+    if num_panels <= 3:
+        return 1, num_panels
+    if num_panels == 4:
+        return 2, 2
+    return 2, 3
+
+
+def render_comparison_grid_video(
+    panel_videos: dict[str, str | Path],
+    output_path: str | Path,
+    *,
+    fps: float | None = None,
+    crf: int = 18,
+    banner_height: int = 28,
+) -> Path:
+    """Render 1..6 synchronized labeled MP4 videos into a multi-panel comparison grid MP4."""
+    if not panel_videos:
+        raise ValueError("panel_videos mapping must not be empty")
+
+    labels = list(panel_videos.keys())
+    paths = [Path(p) for p in panel_videos.values()]
+    nrows, ncols = _grid_dimensions(len(labels))
+
+    with contextlib.ExitStack() as stack:
+        readers = [stack.enter_context(VideoFrameReader(p, as_float=False)) for p in paths]
+        base_meta = readers[0].meta
+        cell_h = base_meta.height + banner_height
+        cell_w = base_meta.width
+        grid_h = nrows * cell_h
+        grid_w = ncols * cell_w
+        out_fps = float(fps) if fps is not None else float(base_meta.fps)
+
+        writer = stack.enter_context(
+            VideoFrameWriter(
+                output_path,
+                width=grid_w,
+                height=grid_h,
+                fps=out_fps,
+                crf=crf,
+            )
+        )
+
+        for frames_tuple in zip(*readers, strict=False):
+            canvas = np.full((grid_h, grid_w, 3), fill_value=(18, 20, 26), dtype=np.uint8)
+            for idx, (label, frame) in enumerate(zip(labels, frames_tuple, strict=True)):
+                if frame.shape[0] != base_meta.height or frame.shape[1] != base_meta.width:
+                    frame = cv2.resize(
+                        frame,
+                        (base_meta.width, base_meta.height),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                panel = draw_panel_banner(frame, label, banner_height=banner_height)
+                r, c = divmod(idx, ncols)
+                y0, x0 = r * cell_h, c * cell_w
+                canvas[y0 : y0 + cell_h, x0 : x0 + cell_w] = panel
+            writer.write_frame(canvas)
+
+        if writer.frames_written <= 0:
+            raise ValueError("No overlapping frames found across comparison videos")
+
+    return Path(output_path)
+
+
+def render_error_heatmap_video(
+    pred_video: str | Path,
+    gt_video: str | Path,
+    output_path: str | Path,
+    *,
+    amplify: float = 5.0,
+    side_by_side: bool = True,
+    fps: float | None = None,
+    crf: int = 18,
+    banner_height: int = 28,
+) -> Path:
+    """Render an amplified residual error heatmap MP4 (optionally side-by-side with Pred & GT)."""
+    with contextlib.ExitStack() as stack:
+        pred_reader = stack.enter_context(VideoFrameReader(pred_video, as_float=False))
+        gt_reader = stack.enter_context(VideoFrameReader(gt_video, as_float=False))
+        meta = pred_reader.meta
+        if gt_reader.meta.width != meta.width or gt_reader.meta.height != meta.height:
+            raise ValueError(
+                f"Resolution mismatch: pred ({meta.width}x{meta.height}) vs "
+                f"gt ({gt_reader.meta.width}x{gt_reader.meta.height})"
+            )
+
+        out_fps = float(fps) if fps is not None else float(meta.fps)
+        out_w = meta.width * 3 if side_by_side else meta.width
+        out_h = (meta.height + banner_height) if side_by_side else meta.height
+        writer = stack.enter_context(
+            VideoFrameWriter(output_path, width=out_w, height=out_h, fps=out_fps, crf=crf)
+        )
+
+        for pf, gf in zip(pred_reader, gt_reader, strict=False):
+            heat = render_error_heatmap(pf, gf, amplify=amplify)
+            if side_by_side:
+                frame_out = np.hstack(
+                    [
+                        draw_panel_banner(pf, "Predicted", banner_height=banner_height),
+                        draw_panel_banner(gf, "Ground Truth", banner_height=banner_height),
+                        draw_panel_banner(
+                            heat, f"|Pred - GT| x{amplify:g}", banner_height=banner_height
+                        ),
+                    ]
+                )
+            else:
+                frame_out = heat
+            writer.write_frame(frame_out)
+
+        if writer.frames_written <= 0:
+            raise ValueError("No overlapping frames found between predicted and GT videos")
+
+    return Path(output_path)
+
+
+def render_flow_video(
+    model: BaseFrameGenerator,
+    input_video: str | Path,
+    out_flow_path: str | Path,
+    *,
+    out_mask_path: str | Path | None = None,
+    device: torch.device | str | None = None,
+    amp_dtype: torch.dtype | str = "bf16",
+    max_flow: float | None = 20.0,
+    sync_4x: bool = True,
+    crf: int = 18,
+) -> tuple[Path, Path | None]:
+    """Visualize bidirectional flow (and optional occlusion mask) predicted on each interval."""
+    dev = resolve_device(device)
+    model = model.to(dev).eval()
+    dtype = resolve_amp_dtype(amp_dtype, dev)
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=dtype)
+        if dev.type == "cuda" and dtype != torch.float32
+        else contextlib.nullcontext()
+    )
+
+    with contextlib.ExitStack() as stack:
+        reader = stack.enter_context(VideoFrameReader(input_video, as_float=True))
+        meta = reader.meta
+        flow_writer = stack.enter_context(
+            VideoFrameWriter(
+                out_flow_path,
+                width=meta.width,
+                height=meta.height,
+                fps=meta.fps,
+                crf=crf,
+            )
+        )
+        mask_writer = (
+            stack.enter_context(
+                VideoFrameWriter(
+                    out_mask_path,
+                    width=meta.width,
+                    height=meta.height,
+                    fps=meta.fps,
+                    crf=crf,
+                )
+            )
+            if out_mask_path is not None
+            else None
+        )
+
+        black = np.zeros((meta.height, meta.width, 3), dtype=np.uint8)
+        neutral_mask = np.full((meta.height, meta.width, 3), fill_value=128, dtype=np.uint8)
+
+        with torch.inference_mode():
+            for _anchor, interval_anchors in iter_context_windows(
+                reader,
+                context_frames=model.context_frames,
+                scene_threshold=None,
+            ):
+                if interval_anchors is None:
+                    if sync_4x or flow_writer.frames_written == 0:
+                        flow_writer.write_frame(black)
+                        if mask_writer is not None:
+                            mask_writer.write_frame(neutral_mask)
+                    continue
+
+                batch_anchors = interval_anchors.unsqueeze(0).to(dev, non_blocking=True)
+                padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
+                if sync_4x:
+                    with autocast_ctx:
+                        out = model.predict_interval(padded)
+                else:
+                    t_mid = torch.tensor([[0.5]], dtype=torch.float32, device=dev)
+                    with autocast_ctx:
+                        out = model.predict_at_t(padded, t_mid)
+
+                if out.flows is None:
+                    raise ValueError(
+                        f"Model architecture {getattr(model, 'arch', type(model).__name__)} "
+                        "does not expose optical flow tensors"
+                    )
+
+                flows = unpad(out.flows, orig_hw)[0, :, :2].float().cpu()
+                masks = (
+                    unpad(out.masks, orig_hw)[0, :, 0].float().clamp(0.0, 1.0).cpu()
+                    if out.masks is not None
+                    else None
+                )
+
+                flow_rgb_list = [
+                    flow_to_rgb(flows[t], max_flow=max_flow) for t in range(flows.shape[0])
+                ]
+                if sync_4x:
+                    flow_writer.write_frame(flow_rgb_list[0])
+                    for rgb in flow_rgb_list:
+                        flow_writer.write_frame(rgb)
+                else:
+                    flow_writer.write_frame(flow_rgb_list[0])
+
+                if mask_writer is not None:
+                    if masks is not None:
+                        mask_rgb_list = [
+                            np.repeat(
+                                np.rint(masks[t].numpy() * 255.0)
+                                .clip(0, 255)
+                                .astype(np.uint8)[..., None],
+                                3,
+                                axis=2,
+                            )
+                            for t in range(masks.shape[0])
+                        ]
+                    else:
+                        mask_rgb_list = [neutral_mask] * len(flow_rgb_list)
+                    if sync_4x:
+                        mask_writer.write_frame(mask_rgb_list[0])
+                        for m_rgb in mask_rgb_list:
+                            mask_writer.write_frame(m_rgb)
+                    else:
+                        mask_writer.write_frame(mask_rgb_list[0])
+
+    return Path(out_flow_path), (Path(out_mask_path) if out_mask_path is not None else None)
+
+
+_CSV_COLUMNS: tuple[str, ...] = (
+    "arch",
+    "context_frames",
+    "params_m",
+    "gmacs",
+    "psnr",
+    "ssim",
+    "lpips",
+    "temporal_flicker",
+    "output_fps_4x",
+    "latency_ms_per_interval",
+    "peak_vram_mb",
+    "checkpoint_path",
+)
+
+
+def write_benchmark_reports(
+    results: Sequence[EvalMetrics | dict[str, Any]],
+    out_dir: str | Path,
+) -> tuple[Path, Path, Path]:
+    """Write benchmark_summary.{csv,md} and quality_vs_latency.png Pareto chart."""
+    if not results:
+        raise ValueError("results sequence must not be empty")
+
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = [
+        r.to_dict() if isinstance(r, EvalMetrics) else dict(r) for r in results
+    ]
+
+    csv_path = out_root / "benchmark_summary.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(_CSV_COLUMNS), extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+    md_path = out_root / "benchmark_summary.md"
+    md_lines = [
+        "# Deep Frame Generation (dfg) Benchmark Summary",
+        "",
+        "| Arch | Context `K` | Params (M) | GMACs | PSNR (dB) | SSIM | LPIPS | Flicker | 4x Output FPS | Latency (ms) | Peak VRAM (MB) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in rows:
+        md_lines.append(
+            "| {arch} | {k} | {pm:.2f} | {gm:.2f} | {psnr:.3f} | {ssim:.4f} | {lpips:.4f} | "
+            "{flicker:.5f} | {fps:.1f} | {lat:.2f} | {vram:.1f} |".format(
+                arch=r["arch"],
+                k=r["context_frames"],
+                pm=float(r["params_m"]),
+                gm=float(r["gmacs"]),
+                psnr=float(r["psnr"]),
+                ssim=float(r["ssim"]),
+                lpips=float(r["lpips"]),
+                flicker=float(r["temporal_flicker"]),
+                fps=float(r["output_fps_4x"]),
+                lat=float(r["latency_ms_per_interval"]),
+                vram=float(r["peak_vram_mb"]),
+            )
+        )
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    chart_path = out_root / "quality_vs_latency.png"
+    _render_pareto_chart(rows, chart_path)
+    return csv_path, md_path, chart_path
+
+
+def _render_pareto_chart(rows: list[dict[str, Any]], chart_path: Path) -> None:
+    fig = Figure(figsize=(11.5, 4.8), dpi=150)
+    FigureCanvasAgg(fig)
+    ax_psnr, ax_lpips = fig.subplots(1, 2)
+
+    palette = {"flavr": "#2563eb", "ifnet": "#16a34a", "emavfi": "#dc2626"}
+    markers = {2: "o", 4: "^"}
+
+    for row in rows:
+        arch = str(row["arch"])
+        k_val = int(row["context_frames"])
+        fps = float(row["output_fps_4x"])
+        psnr = float(row["psnr"])
+        lpips_val = float(row["lpips"])
+        color = palette.get(arch, "#475569")
+        marker = markers.get(k_val, "s")
+        label = f"{arch} (K={k_val})"
+
+        ax_psnr.scatter(fps, psnr, color=color, marker=marker, s=95, edgecolors="black", zorder=3)
+        ax_psnr.annotate(label, (fps, psnr), xytext=(6, 4), textcoords="offset points", fontsize=8)
+
+        ax_lpips.scatter(
+            fps, lpips_val, color=color, marker=marker, s=95, edgecolors="black", zorder=3
+        )
+        ax_lpips.annotate(
+            label, (fps, lpips_val), xytext=(6, 4), textcoords="offset points", fontsize=8
+        )
+
+    ax_psnr.set_title("Reconstruction Quality (PSNR) vs Speed")
+    ax_psnr.set_xlabel("4x Slow-Mo Output FPS (higher is faster)")
+    ax_psnr.set_ylabel("PSNR (dB, higher is better)")
+    ax_psnr.grid(True, linestyle="--", alpha=0.35)
+
+    ax_lpips.set_title("Perceptual Distance (LPIPS) vs Speed")
+    ax_lpips.set_xlabel("4x Slow-Mo Output FPS (higher is faster)")
+    ax_lpips.set_ylabel("LPIPS (lower is better)")
+    ax_lpips.grid(True, linestyle="--", alpha=0.35)
+
+    fig.tight_layout()
+    fig.savefig(chart_path, dpi=150)

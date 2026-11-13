@@ -243,6 +243,76 @@ def _chw_float_to_uint8_hwc(frame: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(clipped.permute(1, 2, 0).numpy())
 
 
+def _next_validated_frame(
+    it: Iterator[np.ndarray | torch.Tensor],
+    ref_shape: tuple[int, ...] | None,
+    stats_dict: dict[str, int],
+) -> torch.Tensor | None:
+    raw = next(it, None)
+    if raw is None:
+        return None
+    tensor = _frame_to_chw_float(raw)
+    if ref_shape is not None and tensor.shape != ref_shape:
+        raise ValueError(f"Inconsistent frame shapes: {tuple(tensor.shape)} != {ref_shape}")
+    stats_dict["input_frames"] = stats_dict.get("input_frames", 0) + 1
+    return tensor
+
+
+def iter_context_windows(
+    frames: Iterable[np.ndarray | torch.Tensor],
+    *,
+    context_frames: int,
+    scene_threshold: float | None = 0.35,
+    stats: dict[str, int] | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor | None]]:
+    """Stream (current_frame, K-frame interval anchors_or_None) with boundary reflection."""
+    if context_frames not in {2, 4}:
+        raise ValueError(f"context_frames must be 2 or 4; got {context_frames}")
+
+    stats_dict = stats if stats is not None else {}
+    stats_dict["input_frames"] = 0
+
+    it = iter(frames)
+    f0 = _next_validated_frame(it, None, stats_dict)
+    if f0 is None:
+        raise ValueError("Input video/frame stream contains 0 frames")
+    ref_shape = tuple(f0.shape)
+
+    f1 = _next_validated_frame(it, ref_shape, stats_dict)
+    if f1 is None:
+        yield f0, None
+        return
+
+    if context_frames == 2:
+        prev_f = f0
+        curr_f: torch.Tensor | None = f1
+        while curr_f is not None:
+            yield prev_f, torch.stack([prev_f, curr_f], dim=0)
+            prev_f = curr_f
+            curr_f = _next_validated_frame(it, ref_shape, stats_dict)
+        yield prev_f, None
+        return
+
+    f_prev = f0
+    f_curr = f0
+    f_next = f1
+    pending_after = _next_validated_frame(it, ref_shape, stats_dict)
+    while True:
+        f_after_raw = pending_after if pending_after is not None else f_next
+        anchor_0 = f_curr if is_scene_cut(f_prev, f_curr, scene_threshold) else f_prev
+        anchor_3 = f_next if is_scene_cut(f_next, f_after_raw, scene_threshold) else f_after_raw
+        yield f_curr, torch.stack([anchor_0, f_curr, f_next, anchor_3], dim=0)
+
+        if pending_after is None:
+            yield f_next, None
+            break
+
+        f_prev = f_curr
+        f_curr = f_next
+        f_next = pending_after
+        pending_after = _next_validated_frame(it, ref_shape, stats_dict)
+
+
 class VideoSlowMoInferencer:
     """Memory-safe 4x slow-motion inferencer supporting tiling, boundaries, and scene cuts."""
 
@@ -372,107 +442,25 @@ class VideoSlowMoInferencer:
     ) -> Iterator[np.ndarray]:
         """Yield 4*N - 3 RGB uint8 frames streaming over an arbitrary frame iterable."""
         stats_dict = stats if stats is not None else {}
-        stats_dict["input_frames"] = 0
         stats_dict["output_frames"] = 0
         stats_dict["scene_cuts"] = 0
 
-        it = iter(frames)
-        first = next(it, None)
-        if first is None:
-            raise ValueError("Input video/frame stream contains 0 frames")
-        f0 = _frame_to_chw_float(first)
-        ref_shape = f0.shape
-        stats_dict["input_frames"] = 1
-
-        second = next(it, None)
-        if second is None:
-            stats_dict["output_frames"] = 1
-            yield _chw_float_to_uint8_hwc(f0)
-            return
-
-        f1 = _frame_to_chw_float(second)
-        if f1.shape != ref_shape:
-            raise ValueError(f"Inconsistent frame shapes: {tuple(f1.shape)} != {tuple(ref_shape)}")
-        stats_dict["input_frames"] = 2
-
-        if self.context_frames == 2:
-            prev_f = f0
-            curr_f: torch.Tensor | None = f1
-            while curr_f is not None:
-                anchors = torch.stack([prev_f, curr_f], dim=0)
-                interp_3, cut = self.interpolate_interval(anchors)
-                if cut:
-                    stats_dict["scene_cuts"] += 1
-                yield _chw_float_to_uint8_hwc(prev_f)
-                stats_dict["output_frames"] += 1
-                for idx in range(3):
-                    yield _chw_float_to_uint8_hwc(interp_3[idx])
-                    stats_dict["output_frames"] += 1
-                prev_f = curr_f
-                nxt_raw = next(it, None)
-                if nxt_raw is None:
-                    curr_f = None
-                else:
-                    nxt = _frame_to_chw_float(nxt_raw)
-                    if nxt.shape != ref_shape:
-                        raise ValueError(
-                            f"Inconsistent frame shapes: {tuple(nxt.shape)} != {tuple(ref_shape)}"
-                        )
-                    stats_dict["input_frames"] += 1
-                    curr_f = nxt
-            yield _chw_float_to_uint8_hwc(prev_f)
+        for anchor_frame, interval_anchors in iter_context_windows(
+            frames,
+            context_frames=self.context_frames,
+            scene_threshold=self.scene_threshold,
+            stats=stats_dict,
+        ):
+            yield _chw_float_to_uint8_hwc(anchor_frame)
             stats_dict["output_frames"] += 1
-            return
-
-        # K=4 sliding window with reflection boundaries and scene-cut context clamping.
-        f_prev = f0
-        f_curr = f0
-        f_next = f1
-        pending_raw = next(it, None)
-        pending_after: torch.Tensor | None = None
-        if pending_raw is not None:
-            pending_after = _frame_to_chw_float(pending_raw)
-            if pending_after.shape != ref_shape:
-                raise ValueError(
-                    f"Inconsistent frame shapes: {tuple(pending_after.shape)} != {tuple(ref_shape)}"
-                )
-            stats_dict["input_frames"] += 1
-
-        while True:
-            f_after_raw = pending_after if pending_after is not None else f_next
-            anchor_0 = f_curr if is_scene_cut(f_prev, f_curr, self.scene_threshold) else f_prev
-            anchor_3 = (
-                f_next if is_scene_cut(f_next, f_after_raw, self.scene_threshold) else f_after_raw
-            )
-            anchors = torch.stack([anchor_0, f_curr, f_next, anchor_3], dim=0)
-            interp_3, cut = self.interpolate_interval(anchors)
+            if interval_anchors is None:
+                continue
+            interp_3, cut = self.interpolate_interval(interval_anchors)
             if cut:
                 stats_dict["scene_cuts"] += 1
-
-            yield _chw_float_to_uint8_hwc(f_curr)
-            stats_dict["output_frames"] += 1
             for idx in range(3):
                 yield _chw_float_to_uint8_hwc(interp_3[idx])
                 stats_dict["output_frames"] += 1
-
-            if pending_after is None:
-                yield _chw_float_to_uint8_hwc(f_next)
-                stats_dict["output_frames"] += 1
-                break
-
-            f_prev = f_curr
-            f_curr = f_next
-            f_next = pending_after
-            nxt_raw = next(it, None)
-            if nxt_raw is None:
-                pending_after = None
-            else:
-                pending_after = _frame_to_chw_float(nxt_raw)
-                if pending_after.shape != ref_shape:
-                    raise ValueError(
-                        f"Inconsistent frame shapes: {tuple(pending_after.shape)} != {tuple(ref_shape)}"
-                    )
-                stats_dict["input_frames"] += 1
 
     def interpolate_video(
         self,
