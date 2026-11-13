@@ -1,0 +1,170 @@
+"""PyTorch sliding-window dataset for 4x slow-mo frame interpolation (K=2 and K=4)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from dfg.config import VALID_CONTEXT_FRAMES, is_strict_int
+
+
+@dataclass(frozen=True)
+class WindowSample:
+    """Index record pointing to one 4x interpolation gap inside a clip."""
+
+    clip_id: str
+    clip_dir: Path
+    anchor_files: tuple[str, ...]
+    target_files: tuple[str, str, str]
+    center_idx: int
+
+
+def _load_rgb_float(path: Path) -> np.ndarray:
+    """Load an image file as RGB float32 numpy array normalized to [0, 1] of shape (H, W, 3)."""
+    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise FileNotFoundError(f"Failed loading frame image: {path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return rgb.astype(np.float32) / 255.0
+
+
+class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
+    """Loads K ∈ {2, 4} anchor frames and 3 intermediate ground-truth frames per 4x gap."""
+
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        split: str = "train",
+        context_frames: int = 4,
+        temporal_stride: int = 4,
+        patch_size: int | None = 256,
+        augment: bool = True,
+        align_bounds_to_k4: bool = True,
+    ) -> None:
+        if split not in {"train", "val", "test"}:
+            raise ValueError(f"split must be 'train', 'val', or 'test'; got {split!r}")
+        if not is_strict_int(context_frames) or context_frames not in VALID_CONTEXT_FRAMES:
+            raise ValueError(f"context_frames must be 2 or 4, got {context_frames!r}")
+        if (
+            not is_strict_int(temporal_stride)
+            or temporal_stride < 4
+            or temporal_stride % 4 != 0
+        ):
+            raise ValueError(
+                f"temporal_stride must be a positive multiple of 4, got {temporal_stride!r}"
+            )
+        if patch_size is not None and (not is_strict_int(patch_size) or patch_size <= 0):
+            raise ValueError(f"patch_size must be a positive int or None, got {patch_size!r}")
+
+        self.manifest_path = Path(manifest_path).resolve()
+        payload = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.root_dir = Path(payload["root_dir"])
+        splits_map = payload["splits"]
+
+        # Verify strict zero clip overlap across all splits on load.
+        seen_ids: dict[str, str] = {}
+        for s_name in ("train", "val", "test"):
+            for entry in splits_map.get(s_name, []):
+                cid = entry["clip_id"]
+                if cid in seen_ids:
+                    raise ValueError(
+                        f"Data leakage in manifest {self.manifest_path}: "
+                        f"clip {cid!r} appears in both {seen_ids[cid]!r} and {s_name!r}"
+                    )
+                seen_ids[cid] = s_name
+
+        self.split = split
+        self.context_frames = context_frames
+        self.temporal_stride = temporal_stride
+        self.patch_size = patch_size
+        self.augment = augment and (split == "train")
+
+        stride = self.temporal_stride
+        q1, q2, q3 = stride // 4, stride // 2, (3 * stride) // 4
+
+        self.samples: list[WindowSample] = []
+        for entry in splits_map.get(split, []):
+            clip_dir = (self.root_dir / entry["clip_dir"]).resolve()
+            frames: list[str] = entry["frames"]
+            n_frames = len(frames)
+
+            # Optionally align K=2 interval bounds with K=4 so K=2 vs K=4 compare identical gaps.
+            use_k4_bounds = align_bounds_to_k4 or context_frames == 4
+            start_min = stride if use_k4_bounds else 0
+            start_max = n_frames - (2 * stride) if use_k4_bounds else n_frames - stride
+            for i in range(start_min, start_max):
+                if context_frames == 2:
+                    anchors = (frames[i], frames[i + stride])
+                else:
+                    anchors = (
+                        frames[i - stride],
+                        frames[i],
+                        frames[i + stride],
+                        frames[i + 2 * stride],
+                    )
+                targets = (frames[i + q1], frames[i + q2], frames[i + q3])
+                self.samples.append(
+                    WindowSample(
+                        clip_id=entry["clip_id"],
+                        clip_dir=clip_dir,
+                        anchor_files=anchors,
+                        target_files=targets,
+                        center_idx=i,
+                    )
+                )
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        sample = self.samples[idx]
+        anchor_imgs = [_load_rgb_float(sample.clip_dir / name) for name in sample.anchor_files]
+        target_imgs = [_load_rgb_float(sample.clip_dir / name) for name in sample.target_files]
+
+        h, w = anchor_imgs[0].shape[:2]
+        if self.patch_size is not None:
+            ps = self.patch_size
+            if h < ps or w < ps:
+                raise ValueError(
+                    f"Clip {sample.clip_id} resolution ({h}x{w}) is smaller than patch_size={ps}"
+                )
+            if self.augment:
+                top = int(torch.randint(0, h - ps + 1, ()).item())
+                left = int(torch.randint(0, w - ps + 1, ()).item())
+            else:
+                top = (h - ps) // 2
+                left = (w - ps) // 2
+            anchor_imgs = [img[top : top + ps, left : left + ps] for img in anchor_imgs]
+            target_imgs = [img[top : top + ps, left : left + ps] for img in target_imgs]
+
+        if self.augment:
+            if float(torch.rand(()).item()) < 0.5:
+                anchor_imgs = [np.ascontiguousarray(img[:, ::-1]) for img in anchor_imgs]
+                target_imgs = [np.ascontiguousarray(img[:, ::-1]) for img in target_imgs]
+            if float(torch.rand(()).item()) < 0.5:
+                anchor_imgs = [np.ascontiguousarray(img[::-1, :]) for img in anchor_imgs]
+                target_imgs = [np.ascontiguousarray(img[::-1, :]) for img in target_imgs]
+            if float(torch.rand(()).item()) < 0.5:
+                anchor_imgs = list(reversed(anchor_imgs))
+                target_imgs = list(reversed(target_imgs))
+
+        anchors_tensor = torch.from_numpy(
+            np.stack([np.transpose(img, (2, 0, 1)) for img in anchor_imgs], axis=0)
+        ).float()
+        targets_tensor = torch.from_numpy(
+            np.stack([np.transpose(img, (2, 0, 1)) for img in target_imgs], axis=0)
+        ).float()
+
+        return {
+            "anchors": anchors_tensor,
+            "targets": targets_tensor,
+            "clip_id": sample.clip_id,
+            "center_idx": sample.center_idx,
+        }
