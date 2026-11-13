@@ -25,6 +25,8 @@ def build_model(
         raise ValueError(f"Unsupported arch {arch!r}; expected one of {SUPPORTED_ARCHS}")
     if not is_strict_int(context_frames) or context_frames not in VALID_CONTEXT_FRAMES:
         raise ValueError(f"context_frames must be 2 or 4, got {context_frames!r}")
+    if base_channels is not None and (not is_strict_int(base_channels) or base_channels <= 0):
+        raise ValueError(f"base_channels must be a positive int or None, got {base_channels!r}")
     cls = _MODEL_REGISTRY[arch]  # type: ignore[index]
     return cls(context_frames=context_frames, base_channels=base_channels)
 

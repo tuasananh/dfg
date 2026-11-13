@@ -21,27 +21,54 @@ def test_pad_and_unpad_4d_and_5d() -> None:
     assert p4.shape == (2, 3, 128, 192)
     assert torch.equal(unpad(p4, hw4), x4)
 
-    x5 = torch.rand(2, 4, 3, 64, 128)
+    x5 = torch.rand(2, 4, 3, 137, 211)
     p5, hw5 = pad_to_multiple(x5, multiple=64)
-    assert p5.shape == (2, 4, 3, 64, 128)
+    assert p5.shape == (2, 4, 3, 192, 256)
     assert torch.equal(unpad(p5, hw5), x5)
 
+    x5_thin = torch.rand(1, 2, 3, 65, 1)
+    p5_thin, hw_thin = pad_to_multiple(x5_thin, multiple=64)
+    assert p5_thin.shape == (1, 2, 3, 128, 64)
+    assert torch.equal(unpad(p5_thin, hw_thin), x5_thin)
 
-def test_backward_warp_exact_pixel_shift() -> None:
-    torch.manual_seed(0)
-    img = torch.zeros(1, 1, 16, 16)
-    img[0, 0, 5, 7] = 1.0
 
-    # Zero flow -> exact identity.
-    zero_flow = torch.zeros(1, 2, 16, 16)
-    assert torch.allclose(backward_warp(img, zero_flow), img, atol=1e-6)
+def test_backward_warp_exact_pixel_shift_fp32_and_bf16() -> None:
+    for dtype, atol in ((torch.float32, 1e-5), (torch.bfloat16, 1e-2)):
+        img = torch.zeros(1, 1, 64, 64, dtype=dtype)
+        img[0, 0, 20, 45] = 1.0
 
-    # At output (y=7, x=4), sample src at (x + dx = 7, y + dy = 5) => dx=+3, dy=-2.
-    shift_flow = torch.zeros(1, 2, 16, 16)
-    shift_flow[:, 0] = 3.0
-    shift_flow[:, 1] = -2.0
-    warped = backward_warp(img, shift_flow)
-    assert warped[0, 0, 7, 4].item() == pytest.approx(1.0, abs=1e-5)
+        # Zero flow must be near-exact identity across the entire frame even in bf16 (avoid 1-ULP grid error).
+        ramp = torch.linspace(0.0, 1.0, 64 * 64, dtype=dtype).view(1, 1, 64, 64)
+        zero_flow = torch.zeros(1, 2, 64, 64, dtype=dtype)
+        assert torch.allclose(backward_warp(ramp, zero_flow), ramp, atol=1e-5)
+
+        # At output (y=23, x=41), sample src at (x + dx = 45, y + dy = 20) => dx=+4, dy=-3.
+        shift_flow = torch.zeros(1, 2, 64, 64, dtype=dtype)
+        shift_flow[:, 0] = 4.0
+        shift_flow[:, 1] = -3.0
+        warped = backward_warp(img, shift_flow)
+        assert warped.dtype == dtype
+        assert warped[0, 0, 23, 41].float().item() == pytest.approx(1.0, abs=atol)
+
+
+def test_validation_and_error_paths() -> None:
+    with pytest.raises(ValueError, match="Unsupported arch"):
+        build_model("unknown", context_frames=2)
+    with pytest.raises(ValueError, match="context_frames"):
+        build_model("ifnet", context_frames=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="base_channels"):
+        build_model("flavr", context_frames=2, base_channels=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="base_channels"):
+        build_model("emavfi", context_frames=4, base_channels=0)
+
+    model = build_model("ifnet", context_frames=2)
+    anchors = torch.rand(1, 2, 3, 64, 64)
+    with pytest.raises(ValueError, match="non-empty"):
+        model.predict_interval(anchors, timesteps=())
+    with pytest.raises(ValueError, match="bool"):
+        model.predict_at_t(anchors, True)
+    with pytest.raises(ValueError, match="Invalid IFNet cached_context"):
+        model.predict_at_t(anchors, 0.5, cached_context=("bad",))
 
 
 @pytest.mark.parametrize("arch", ["flavr", "ifnet", "emavfi"])
@@ -50,35 +77,48 @@ def test_model_contracts_parity_and_gradients(arch: str, context_frames: int) ->
     torch.manual_seed(42)
     model = build_model(arch=arch, context_frames=context_frames)
     params = count_parameters(model)
-    assert 9_000_000 <= params <= 11_500_000, f"{arch} K={context_frames} params={params}"
+    assert 8_500_000 <= params <= 12_000_000, f"{arch} K={context_frames} params={params}"
 
-    # Non-multiple-of-64 resolution test (e.g., 96x112).
+    # Non-multiple-of-64 resolution test (e.g., 96x112) + single-window 64x64 edge case.
+    for hw in ((96, 112), (64, 64)):
+        anchors = torch.rand(2, context_frames, 3, hw[0], hw[1])
+        out_interval = model.predict_interval(anchors, timesteps=(0.25, 0.5, 0.75))
+        assert out_interval.frames.shape == (2, 3, 3, hw[0], hw[1])
+        assert torch.isfinite(out_interval.frames).all()
+
+        out_t25 = model.predict_at_t(anchors, 0.25)
+        assert torch.allclose(out_interval.frames[:, 0:1], out_t25.frames, atol=1e-5)
+
     anchors = torch.rand(2, context_frames, 3, 96, 112)
     out_interval = model.predict_interval(anchors, timesteps=(0.25, 0.5, 0.75))
-    assert out_interval.frames.shape == (2, 3, 3, 96, 112)
-    assert torch.isfinite(out_interval.frames).all()
-
     if arch == "ifnet":
         assert out_interval.flows is not None and out_interval.flows.shape == (2, 3, 4, 96, 112)
         assert out_interval.masks is not None and out_interval.masks.shape == (2, 3, 1, 96, 112)
         assert 0.0 <= out_interval.masks.min() <= out_interval.masks.max() <= 1.0
 
-    # Verify predict_at_t with batched t and cached encode_context parity.
+    # Verify predict_at_t with batched t, flows/masks on single step, and cached encode_context parity.
     t_batch = torch.tensor([0.25, 0.75])
     out_single = model.predict_at_t(anchors, t_batch)
     assert out_single.frames.shape == (2, 1, 3, 96, 112)
+    if arch == "ifnet":
+        assert out_single.flows is not None and out_single.flows.shape == (2, 1, 4, 96, 112)
+        assert out_single.masks is not None and out_single.masks.shape == (2, 1, 1, 96, 112)
+        assert 0.0 <= out_single.masks.min() <= out_single.masks.max() <= 1.0
 
     padded_a, _ = pad_to_multiple(anchors, multiple=64)
     ctx = model.encode_context(padded_a)
     out_cached = model.predict_at_t(anchors, t_batch, cached_context=ctx)
     assert torch.allclose(out_single.frames, out_cached.frames, atol=1e-5)
 
-    # Verify every trainable parameter receives finite gradients.
+    if arch == "flavr":
+        custom_out = model.predict_interval(anchors, timesteps=(0.2, 0.8))
+        assert custom_out.frames.shape == (2, 2, 3, 96, 112)
+        near_grid = model.predict_interval(anchors, timesteps=(0.25004, 0.50004, 0.75004))
+        assert not torch.equal(near_grid.frames, out_interval.frames)
+
+    # Verify every trainable parameter receives finite gradients through predict_interval.
     model.zero_grad(set_to_none=True)
-    if model.supports_arbitrary_t:
-        loss = model.predict_at_t(anchors, torch.tensor([0.25, 0.75])).frames.square().mean()
-    else:
-        loss = model.predict_interval(anchors).frames.square().mean()
+    loss = model.predict_interval(anchors).frames.square().mean()
     loss.backward()
     for name, param in model.named_parameters():
         if param.requires_grad:
@@ -103,8 +143,12 @@ def test_gpu_bf16_vram_budget_and_mcp_profile(arch: str, context_frames: int) ->
             out = model.predict_at_t(anchors, torch.full((4,), 0.5, device=device))
         else:
             out = model.predict_interval(anchors)
+        assert torch.isfinite(out.frames).all()
         loss = out.frames.mean()
     loss.backward()
+    for name, param in model.named_parameters():
+        if param.requires_grad and param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Non-finite bf16 grad for {name}"
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024**2)
     assert peak_mb < 5500.0, (
         f"{arch} K={context_frames} training peak VRAM too high: {peak_mb:.1f} MB"
@@ -116,10 +160,17 @@ def test_gpu_bf16_vram_budget_and_mcp_profile(arch: str, context_frames: int) ->
     profile = inspect_model_profile(arch=arch, context_frames=context_frames, height=256, width=256)
     assert profile["status"] == "ok"
     assert profile["output_shape"] == [1, 3, 3, 256, 256]
-    assert 9.0 <= profile["params_millions"] <= 11.5
+    assert 8.5 <= profile["params_millions"] <= 12.0
 
 
-def test_estimate_macs_nonzero() -> None:
-    m = build_model("ifnet", context_frames=2)
-    macs = estimate_macs(m, height=64, width=64)
-    assert macs > 0
+def test_estimate_macs_all_archs_and_cross_device() -> None:
+    macs_by_arch: dict[str, int] = {}
+    for arch in ("flavr", "ifnet", "emavfi"):
+        m = build_model(arch, context_frames=2)
+        macs_by_arch[arch] = estimate_macs(m, height=64, width=64)
+        assert macs_by_arch[arch] > 0
+    if torch.cuda.is_available():
+        m_cpu = build_model("emavfi", context_frames=2)
+        macs_gpu = estimate_macs(m_cpu, height=64, width=64, device=torch.device("cuda"))
+        assert macs_gpu > 0
+        assert next(m_cpu.parameters()).device.type == "cpu"

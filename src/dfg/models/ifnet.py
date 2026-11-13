@@ -23,6 +23,19 @@ def _conv_prelu(in_ch: int, out_ch: int, k: int = 3, stride: int = 1) -> nn.Sequ
     )
 
 
+def _downsample_flow(flow: torch.Tensor, scale: float) -> torch.Tensor:
+    """Downsample flow by integer `scale` while dividing pixel displacements by `scale`."""
+    factor = 1.0 / float(scale)
+    return F.interpolate(flow, scale_factor=factor, mode="bilinear", align_corners=False) * factor
+
+
+def _warp_pair(
+    src0: torch.Tensor, src1: torch.Tensor, flow: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Backward-warp endpoint pair using packed 4-channel flow [F_{t->0}, F_{t->1}]."""
+    return backward_warp(src0, flow[:, :2]), backward_warp(src1, flow[:, 2:4])
+
+
 class ContextEncoder(nn.Module):
     """Shared multi-scale CNN encoder producing per-frame features at [H, H/2, H/4]."""
 
@@ -77,21 +90,27 @@ class IFBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if scale > 1:
             x_in = F.interpolate(x, scale_factor=1.0 / scale, mode="bilinear", align_corners=False)
-            if prev_flow is not None:
-                flow_s = F.interpolate(
-                    prev_flow, scale_factor=1.0 / scale, mode="bilinear", align_corners=False
-                ) / float(scale)
+            if prev_flow is not None and prev_mask_res is not None:
+                flow_s = _downsample_flow(prev_flow, scale).to(dtype=x_in.dtype)
                 mask_s = F.interpolate(
-                    prev_mask_res, scale_factor=1.0 / scale, mode="bilinear", align_corners=False
+                    prev_mask_res.to(dtype=x_in.dtype),
+                    scale_factor=1.0 / scale,
+                    mode="bilinear",
+                    align_corners=False,
                 )
                 x_in = torch.cat((x_in, flow_s, mask_s), dim=1)
+        elif prev_flow is not None and prev_mask_res is not None:
+            x_in = torch.cat(
+                (x, prev_flow.to(dtype=x.dtype), prev_mask_res.to(dtype=x.dtype)), dim=1
+            )
         else:
-            x_in = torch.cat((x, prev_flow, prev_mask_res), dim=1) if prev_flow is not None else x
+            x_in = x
 
         feat = self.down(x_in)
         for blk in self.blocks:
             feat = self.act(feat + blk(feat))
-        delta = self.up_head(feat)
+        # Accumulate coarse-to-fine flow and mask residuals in float32 across scales.
+        delta = self.up_head(feat).float()
 
         if scale > 1:
             delta = F.interpolate(
@@ -103,8 +122,8 @@ class IFBlock(nn.Module):
             delta_flow = delta[:, :4]
             delta_mask = delta[:, 4:5]
 
-        flow = delta_flow if prev_flow is None else (prev_flow + delta_flow)
-        mask_res = delta_mask if prev_mask_res is None else (prev_mask_res + delta_mask)
+        flow = delta_flow if prev_flow is None else (prev_flow.float() + delta_flow)
+        mask_res = delta_mask if prev_mask_res is None else (prev_mask_res.float() + delta_mask)
         return flow, mask_res
 
 
@@ -162,8 +181,9 @@ class IFNet(BaseFrameGenerator):
     supports_arbitrary_t: bool = True
 
     def __init__(self, context_frames: int = 4, base_channels: int | None = None) -> None:
-        super().__init__(context_frames=context_frames)
+        super().__init__(context_frames=context_frames, base_channels=base_channels)
         c = base_channels if base_channels is not None else 42
+        self._base_c = c
         c0, c1, c2 = c, c * 2, c * 4
 
         self.context_encoder = ContextEncoder(base_c=c0)
@@ -183,20 +203,54 @@ class IFNet(BaseFrameGenerator):
 
     def encode_context(
         self, padded_anchors: torch.Tensor
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Extract multi-scale ContextEncoder pyramids across all K anchor frames once."""
+        self._validate_padded_anchors(padded_anchors)
         b, k, c, h, w = padded_anchors.shape
         flat = padded_anchors.reshape(b * k, c, h, w)
         f0, f1, f2 = self.context_encoder(flat)
-        f0_k = [t for t in f0.reshape(b, k, -1, h, w).unbind(dim=1)]
-        f1_k = [t for t in f1.reshape(b, k, -1, h // 2, w // 2).unbind(dim=1)]
-        f2_k = [t for t in f2.reshape(b, k, -1, h // 4, w // 4).unbind(dim=1)]
+        f0_k = f0.reshape(b, k, -1, h, w)
+        f1_k = f1.reshape(b, k, -1, h // 2, w // 2)
+        f2_k = f2.reshape(b, k, -1, h // 4, w // 4)
 
         outer_feat: torch.Tensor | None = None
         if self.outer_proj is not None:
             outer_rgb = torch.cat((padded_anchors[:, 0], padded_anchors[:, 3]), dim=1)
-            outer_f0 = torch.cat((f0_k[0], f0_k[3]), dim=1)
+            outer_f0 = torch.cat((f0_k[:, 0], f0_k[:, 3]), dim=1)
             outer_feat = self.outer_proj(torch.cat((outer_rgb, outer_f0), dim=1))
+        return f0_k, f1_k, f2_k, outer_feat
+
+    def _validate_cached_context(
+        self, cached_context: Any, padded_anchors: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if not isinstance(cached_context, tuple) or len(cached_context) != 4:
+            raise ValueError("Invalid IFNet cached_context: expected 4-tuple")
+        f0_k, f1_k, f2_k, outer_feat = cached_context
+        b, k, _, h, w = padded_anchors.shape
+        c0 = self._base_c
+        expected_shapes = (
+            (f0_k, (b, k, c0, h, w)),
+            (f1_k, (b, k, c0 * 2, h // 2, w // 2)),
+            (f2_k, (b, k, c0 * 4, h // 4, w // 4)),
+        )
+        for tensor, exp in expected_shapes:
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.shape != exp
+                or tensor.device != padded_anchors.device
+            ):
+                raise ValueError(
+                    f"Invalid IFNet cached_context tensor; expected {exp} on {padded_anchors.device}"
+                )
+        if k == 4:
+            if (
+                not isinstance(outer_feat, torch.Tensor)
+                or outer_feat.shape != (b, c0, h, w)
+                or outer_feat.device != padded_anchors.device
+            ):
+                raise ValueError("Invalid IFNet cached_context outer_feat for K=4")
+        elif outer_feat is not None:
+            raise ValueError("Invalid IFNet cached_context: outer_feat must be None for K=2")
         return f0_k, f1_k, f2_k, outer_feat
 
     def _forward_at_t(
@@ -206,13 +260,14 @@ class IFNet(BaseFrameGenerator):
         cached_context: Any = None,
     ) -> ModelOutput:
         f0_k, f1_k, f2_k, outer_feat = (
-            cached_context if cached_context is not None else self.encode_context(padded_anchors)
+            self._validate_cached_context(cached_context, padded_anchors)
+            if cached_context is not None
+            else self.encode_context(padded_anchors)
         )
         i0, i1 = extract_central_pair(padded_anchors)
-        idx0, idx1 = (0, 1) if self.context_frames == 2 else (1, 2)
-        feat0_0, feat0_1 = f0_k[idx0], f0_k[idx1]
-        feat1_0, feat1_1 = f1_k[idx0], f1_k[idx1]
-        feat2_0, feat2_1 = f2_k[idx0], f2_k[idx1]
+        feat0_0, feat0_1 = extract_central_pair(f0_k)
+        feat1_0, feat1_1 = extract_central_pair(f1_k)
+        feat2_0, feat2_1 = extract_central_pair(f2_k)
 
         b, _, h, w = i0.shape
         t_map = t.to(device=i0.device, dtype=i0.dtype).view(b, 1, 1, 1).expand(b, 1, h, w)
@@ -221,45 +276,36 @@ class IFNet(BaseFrameGenerator):
 
         # Stage 0: scale 4 (H/4)
         flow, mask_res = self.block0(base_cat, None, None, scale=4)
-        w_i0 = backward_warp(i0, flow[:, :2])
-        w_i1 = backward_warp(i1, flow[:, 2:4])
+        w_i0, w_i1 = _warp_pair(i0, i1, flow)
 
         # Stage 1: scale 2 (H/2)
         flow, mask_res = self.block1(
             torch.cat((base_cat, w_i0, w_i1), dim=1), flow, mask_res, scale=2
         )
-        w_i0 = backward_warp(i0, flow[:, :2])
-        w_i1 = backward_warp(i1, flow[:, 2:4])
+        w_i0, w_i1 = _warp_pair(i0, i1, flow)
 
         # Stage 2: scale 1 (H)
         flow, mask_res = self.block2(
             torch.cat((base_cat, w_i0, w_i1), dim=1), flow, mask_res, scale=1
         )
-        w_i0 = backward_warp(i0, flow[:, :2])
-        w_i1 = backward_warp(i1, flow[:, 2:4])
+        w_i0, w_i1 = _warp_pair(i0, i1, flow)
 
         # Anchor-consistent occlusion mask: when mask_res==0, mask == (1 - t).
         t_clamped = t.to(device=i0.device, dtype=torch.float32).clamp(1e-4, 1.0 - 1e-4)
         base_logit = torch.logit(1.0 - t_clamped).view(b, 1, 1, 1)
-        mask = torch.sigmoid(base_logit + mask_res.float()).to(dtype=i0.dtype)
+        mask = torch.sigmoid(base_logit + mask_res).to(dtype=i0.dtype)
         warped_blend = mask * w_i0 + (1.0 - mask) * w_i1
 
         # Warp multi-scale features using scaled flows.
-        flow_half = (
-            F.interpolate(flow, scale_factor=0.5, mode="bilinear", align_corners=False) * 0.5
-        )
-        flow_qtr = (
-            F.interpolate(flow, scale_factor=0.25, mode="bilinear", align_corners=False) * 0.25
-        )
+        flow_half = _downsample_flow(flow, 2)
+        flow_qtr = _downsample_flow(flow, 4)
 
-        wf0_0 = backward_warp(feat0_0, flow[:, :2])
-        wf0_1 = backward_warp(feat0_1, flow[:, 2:4])
-        wf1_0 = backward_warp(feat1_0, flow_half[:, :2])
-        wf1_1 = backward_warp(feat1_1, flow_half[:, 2:4])
-        wf2_0 = backward_warp(feat2_0, flow_qtr[:, :2])
-        wf2_1 = backward_warp(feat2_1, flow_qtr[:, 2:4])
+        wf0_0, wf0_1 = _warp_pair(feat0_0, feat0_1, flow)
+        wf1_0, wf1_1 = _warp_pair(feat1_0, feat1_1, flow_half)
+        wf2_0, wf2_1 = _warp_pair(feat2_0, feat2_1, flow_qtr)
 
-        refine_inputs = [w_i0, w_i1, warped_blend, flow, mask, wf0_0, wf0_1]
+        flow_cast = flow.to(dtype=i0.dtype)
+        refine_inputs = [w_i0, w_i1, warped_blend, flow_cast, mask, wf0_0, wf0_1]
         if outer_feat is not None:
             refine_inputs.append(outer_feat)
         delta_rgb = self.refine_unet(
@@ -272,6 +318,6 @@ class IFNet(BaseFrameGenerator):
         out_frame = warped_blend + delta_rgb
         return ModelOutput(
             frames=out_frame.unsqueeze(1),
-            flows=flow.unsqueeze(1),
+            flows=flow_cast.unsqueeze(1),
             masks=mask.unsqueeze(1),
         )

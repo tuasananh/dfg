@@ -28,8 +28,8 @@ def pad_to_multiple(x: torch.Tensor, multiple: int = 64) -> tuple[torch.Tensor, 
     """Pad trailing (H, W) dimensions of a 4D or 5D tensor to multiples of `multiple`."""
     if x.ndim not in {4, 5}:
         raise ValueError(f"pad_to_multiple expects 4D or 5D tensor, got shape {tuple(x.shape)}")
-    if multiple <= 0:
-        raise ValueError(f"multiple must be positive, got {multiple}")
+    if not is_strict_int(multiple) or multiple <= 0:
+        raise ValueError(f"multiple must be a positive int, got {multiple!r}")
 
     orig_h, orig_w = x.shape[-2], x.shape[-1]
     pad_h = (multiple - orig_h % multiple) % multiple
@@ -70,6 +70,13 @@ def linear_blend_anchor(anchors: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     return (1.0 - w) * i0 + w * i1
 
 
+def linear_blend_interval(anchors: torch.Tensor, timesteps: tuple[float, ...]) -> torch.Tensor:
+    """Compute (1 - t) * I_0 + t * I_1 for multiple scalar timesteps -> (B, N, C, H, W)."""
+    i0, i1 = extract_central_pair(anchors)
+    ts = torch.tensor(timesteps, device=anchors.device, dtype=anchors.dtype).view(1, -1, 1, 1, 1)
+    return (1.0 - ts) * i0.unsqueeze(1) + ts * i1.unsqueeze(1)
+
+
 def normalize_timesteps(
     t: float | torch.Tensor,
     batch_size: int,
@@ -77,6 +84,8 @@ def normalize_timesteps(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Normalize scalar or 1D/2D tensor timestep into shape (B,) on target device/dtype."""
+    if isinstance(t, bool):
+        raise ValueError(f"Timestep t cannot be bool, got {t!r}")
     if isinstance(t, (int, float)):
         return torch.full((batch_size,), float(t), device=device, dtype=dtype)
     t_tensor = t.to(device=device, dtype=dtype).reshape(-1)
@@ -126,28 +135,34 @@ def backward_warp(src: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"Expected src (B, C, H, W) and flow (B, 2, H, W), got {tuple(src.shape)} and {tuple(flow.shape)}"
         )
-    if src.shape[-2:] != flow.shape[-2:]:
+    if src.shape[0] != flow.shape[0] or src.shape[-2:] != flow.shape[-2:]:
         raise ValueError(
-            f"Spatial mismatch in backward_warp: src {src.shape[-2:]} != flow {flow.shape[-2:]}"
+            f"Shape mismatch in backward_warp: src {tuple(src.shape)} vs flow {tuple(flow.shape)}"
         )
 
     _, _, h, w = src.shape
-    base = _get_base_grid(h, w, device=src.device, dtype=torch.float32)
-    flow_f32 = flow.float()
+    if h < 1 or w < 1:
+        raise ValueError(f"backward_warp expects non-empty spatial dims, got {(h, w)}")
 
-    dx_norm = flow_f32[:, 0:1] / ((w - 1) / 2.0) if w > 1 else torch.zeros_like(flow_f32[:, 0:1])
-    dy_norm = flow_f32[:, 1:2] / ((h - 1) / 2.0) if h > 1 else torch.zeros_like(flow_f32[:, 1:2])
+    # Compute sampling coordinates and bilinear interpolation in >=float32 so bf16/fp16
+    # normalized grid coords never suffer 7-bit mantissa pixel quantization.
+    work_dtype = torch.float32 if src.dtype in (torch.float16, torch.bfloat16) else src.dtype
+    base = _get_base_grid(h, w, device=src.device, dtype=work_dtype)
+    flow_work = flow.to(dtype=work_dtype)
+
+    dx_norm = flow_work[:, 0:1] / ((w - 1) / 2.0) if w > 1 else torch.zeros_like(flow_work[:, 0:1])
+    dy_norm = flow_work[:, 1:2] / ((h - 1) / 2.0) if h > 1 else torch.zeros_like(flow_work[:, 1:2])
     norm_offset = torch.cat((dx_norm, dy_norm), dim=1).permute(0, 2, 3, 1)
     sample_grid = base + norm_offset
 
-    # Run grid_sample in matching src dtype (bf16/fp32); cast grid cleanly.
-    return F.grid_sample(
-        src,
-        sample_grid.to(dtype=src.dtype),
+    warped = F.grid_sample(
+        src.to(dtype=work_dtype),
+        sample_grid,
         mode="bilinear",
         padding_mode="border",
         align_corners=True,
     )
+    return warped.to(dtype=src.dtype)
 
 
 class TimestepEmbedding(nn.Module):
@@ -188,42 +203,78 @@ def estimate_macs(
     width: int = 256,
     device: torch.device | None = None,
 ) -> int:
-    """Estimate Conv2d/Conv3d/Linear MACs for one 4x predict_interval call via forward hooks."""
-    target_device = device or next(model.parameters()).device
+    """Estimate Conv/ConvTranspose/Linear/WindowAttention MACs for one 4x predict_interval call."""
+    if not is_strict_int(height) or height <= 0 or not is_strict_int(width) or width <= 0:
+        raise ValueError(f"height and width must be positive ints, got {(height, width)!r}")
+
+    first_tensor = next(model.parameters(), None)
+    if first_tensor is None:
+        first_tensor = next(model.buffers(), None)
+    orig_device = first_tensor.device if first_tensor is not None else torch.device("cpu")
+    model_dtype = first_tensor.dtype if first_tensor is not None else torch.float32
+    target_device = torch.device(device) if device is not None else orig_device
+
     total_macs = 0
     handles: list[Any] = []
 
     def _conv_hook(mod: nn.Conv2d | nn.Conv3d, _inp: Any, out: torch.Tensor) -> None:
         nonlocal total_macs
         if isinstance(out, torch.Tensor):
-            # out elements * kernel_ops_per_output_element
             k_ops = 1
             for k in mod.kernel_size:
                 k_ops *= k
             macs_per_out = (mod.in_channels // mod.groups) * k_ops
             total_macs += out.numel() * macs_per_out
 
+    def _conv_transpose_hook(
+        mod: nn.ConvTranspose2d, inp: tuple[Any, ...], _out: torch.Tensor
+    ) -> None:
+        nonlocal total_macs
+        if inp and isinstance(inp[0], torch.Tensor):
+            k_ops = 1
+            for k in mod.kernel_size:
+                k_ops *= k
+            macs_per_in = (mod.out_channels // mod.groups) * k_ops
+            total_macs += inp[0].numel() * macs_per_in
+
     def _linear_hook(mod: nn.Linear, _inp: Any, out: torch.Tensor) -> None:
         nonlocal total_macs
         if isinstance(out, torch.Tensor):
             total_macs += out.numel() * mod.in_features
 
+    def _extra_macs_hook(mod: nn.Module, inp: tuple[Any, ...], out: Any) -> None:
+        nonlocal total_macs
+        fn = getattr(mod, "extra_macs", None)
+        if callable(fn):
+            total_macs += int(fn(inp, out))
+
     for m in model.modules():
         if isinstance(m, (nn.Conv2d, nn.Conv3d)):
             handles.append(m.register_forward_hook(_conv_hook))
+        elif isinstance(m, nn.ConvTranspose2d):
+            handles.append(m.register_forward_hook(_conv_transpose_hook))
         elif isinstance(m, nn.Linear):
             handles.append(m.register_forward_hook(_linear_hook))
+        if callable(getattr(m, "extra_macs", None)):
+            handles.append(m.register_forward_hook(_extra_macs_hook))
 
     was_training = model.training
+    moved_device = target_device != orig_device
     try:
+        if moved_device:
+            model.to(target_device)
         model.eval()
-        dummy = torch.zeros(1, model.context_frames, 3, height, width, device=target_device)
+        dummy = torch.zeros(
+            1, model.context_frames, 3, height, width, device=target_device, dtype=model_dtype
+        )
         with torch.no_grad():
             model.predict_interval(dummy, timesteps=(0.25, 0.5, 0.75))
     finally:
         for h in handles:
             h.remove()
         model.train(was_training)
+        if moved_device:
+            model.to(orig_device)
 
     return int(total_macs)
 
@@ -233,11 +284,14 @@ class BaseFrameGenerator(nn.Module, ABC):
 
     supports_arbitrary_t: bool = True
 
-    def __init__(self, context_frames: int) -> None:
+    def __init__(self, context_frames: int, base_channels: int | None = None) -> None:
         super().__init__()
         if not is_strict_int(context_frames) or context_frames not in VALID_CONTEXT_FRAMES:
             raise ValueError(f"context_frames must be 2 or 4, got {context_frames!r}")
+        if base_channels is not None and (not is_strict_int(base_channels) or base_channels <= 0):
+            raise ValueError(f"base_channels must be a positive int or None, got {base_channels!r}")
         self.context_frames = context_frames
+        self.base_channels = base_channels
 
     def _validate_anchors(self, anchors: torch.Tensor) -> None:
         if anchors.ndim != 5 or anchors.shape[1] != self.context_frames or anchors.shape[2] != 3:
@@ -245,6 +299,14 @@ class BaseFrameGenerator(nn.Module, ABC):
                 f"Expected anchors shape (B, {self.context_frames}, 3, H, W), "
                 f"got {tuple(anchors.shape)}"
             )
+        if min(anchors.shape[0], anchors.shape[3], anchors.shape[4]) <= 0:
+            raise ValueError(f"anchors must be non-empty, got shape {tuple(anchors.shape)}")
+
+    def _validate_padded_anchors(self, padded_anchors: torch.Tensor) -> None:
+        self._validate_anchors(padded_anchors)
+        h, w = padded_anchors.shape[-2], padded_anchors.shape[-1]
+        if h % 64 != 0 or w % 64 != 0:
+            raise ValueError(f"Expected 64-aligned spatial dimensions, got {(h, w)}")
 
     def encode_context(self, padded_anchors: torch.Tensor) -> Any:
         """Optionally precompute anchor features once before querying multiple timesteps."""
@@ -268,7 +330,7 @@ class BaseFrameGenerator(nn.Module, ABC):
         """Predict 1 frame at timestep `t`, returning ModelOutput with frames (B, 1, 3, H, W)."""
         self._validate_anchors(anchors)
         padded_anchors, orig_hw = pad_to_multiple(anchors, multiple=64)
-        t_vec = normalize_timesteps(t, anchors.shape[0], anchors.device, anchors.dtype)
+        t_vec = normalize_timesteps(t, anchors.shape[0], anchors.device, torch.float32)
         ctx = cached_context if cached_context is not None else self.encode_context(padded_anchors)
         out = self._forward_at_t(padded_anchors, t_vec, cached_context=ctx)
         return ModelOutput(
@@ -284,6 +346,8 @@ class BaseFrameGenerator(nn.Module, ABC):
         timesteps: tuple[float, ...] = (0.25, 0.5, 0.75),
     ) -> ModelOutput:
         """Predict all intermediate frames in [I_0, I_1] with cached context encoding."""
+        if not timesteps:
+            raise ValueError("timesteps must be non-empty")
         self._validate_anchors(anchors)
         padded_anchors, orig_hw = pad_to_multiple(anchors, multiple=64)
         ctx = self.encode_context(padded_anchors)
@@ -293,7 +357,7 @@ class BaseFrameGenerator(nn.Module, ABC):
         masks_list: list[torch.Tensor] = []
 
         for t_val in timesteps:
-            t_vec = normalize_timesteps(t_val, anchors.shape[0], anchors.device, anchors.dtype)
+            t_vec = normalize_timesteps(t_val, anchors.shape[0], anchors.device, torch.float32)
             out = self._forward_at_t(padded_anchors, t_vec, cached_context=ctx)
             frames_list.append(out.frames)
             if out.flows is not None:

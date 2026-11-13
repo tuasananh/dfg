@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -12,6 +13,7 @@ from dfg.models.base import (
     BaseFrameGenerator,
     ModelOutput,
     extract_central_pair,
+    linear_blend_interval,
     pad_to_multiple,
     unpad,
 )
@@ -91,7 +93,7 @@ class FLAVRNet(BaseFrameGenerator):
     supports_arbitrary_t: bool = False
 
     def __init__(self, context_frames: int = 4, base_channels: int | None = None) -> None:
-        super().__init__(context_frames=context_frames)
+        super().__init__(context_frames=context_frames, base_channels=base_channels)
         c = base_channels if base_channels is not None else 60
         c1, c2, c3, c4 = c, c * 2, c * 4, c * 6
 
@@ -147,17 +149,11 @@ class FLAVRNet(BaseFrameGenerator):
         bsz, ch, k, hh, ww = d1.shape
         fused = d1.permute(0, 2, 1, 3, 4).reshape(bsz, k * ch, hh, ww)
         deltas = self.fusion_head(fused).reshape(bsz, 3, 3, hh, ww)
-
-        i0, i1 = extract_central_pair(padded_anchors)
-        ts = torch.tensor(
-            [0.25, 0.50, 0.75], device=padded_anchors.device, dtype=padded_anchors.dtype
-        )
-        ts = ts.view(1, 3, 1, 1, 1)
-        base_blend = (1.0 - ts) * i0.unsqueeze(1) + ts * i1.unsqueeze(1)
-        return base_blend + deltas
+        return linear_blend_interval(padded_anchors, (0.25, 0.50, 0.75)) + deltas
 
     def encode_context(self, padded_anchors: torch.Tensor) -> torch.Tensor:
         """Compute and cache the single-shot 3-frame interval prediction for padded anchors."""
+        self._validate_padded_anchors(padded_anchors)
         return self._forward_interval_padded(padded_anchors)
 
     def _forward_at_t(
@@ -167,20 +163,34 @@ class FLAVRNet(BaseFrameGenerator):
         cached_context: Any = None,
     ) -> ModelOutput:
         """Select or piecewise-linearly sample timestep `t` from the 5-point [0, 0.25, 0.5, 0.75, 1] grid."""
-        pred_3 = (
-            cached_context
-            if isinstance(cached_context, torch.Tensor)
-            else self._forward_interval_padded(padded_anchors)
-        )
+        if cached_context is not None:
+            expected_shape = (
+                padded_anchors.shape[0],
+                3,
+                3,
+                padded_anchors.shape[-2],
+                padded_anchors.shape[-1],
+            )
+            if (
+                not isinstance(cached_context, torch.Tensor)
+                or cached_context.shape != expected_shape
+                or cached_context.device != padded_anchors.device
+            ):
+                raise ValueError(
+                    f"Invalid FLAVRNet cached_context; expected tensor {expected_shape} on {padded_anchors.device}"
+                )
+            pred_3 = cached_context
+        else:
+            pred_3 = self._forward_interval_padded(padded_anchors)
         i0, i1 = extract_central_pair(padded_anchors)
         # Stack 5 temporal nodes: [I_0, I_0.25, I_0.50, I_0.75, I_1] -> (B, 5, 3, H, W)
         nodes = torch.cat((i0.unsqueeze(1), pred_3, i1.unsqueeze(1)), dim=1)
 
-        t_clamped = t.to(device=nodes.device, dtype=nodes.dtype).clamp(0.0, 1.0)
+        t_clamped = t.to(device=nodes.device, dtype=torch.float32).clamp(0.0, 1.0)
         pos = t_clamped * 4.0
         idx_lo = torch.floor(pos).long().clamp(0, 3)
         idx_hi = (idx_lo + 1).clamp(0, 4)
-        frac = (pos - idx_lo.to(dtype=nodes.dtype)).view(-1, 1, 1, 1)
+        frac = (pos - idx_lo.to(dtype=torch.float32)).to(dtype=nodes.dtype).view(-1, 1, 1, 1)
 
         batch_idx = torch.arange(nodes.shape[0], device=nodes.device)
         frame_lo = nodes[batch_idx, idx_lo]
@@ -194,8 +204,13 @@ class FLAVRNet(BaseFrameGenerator):
         timesteps: tuple[float, ...] = (0.25, 0.5, 0.75),
     ) -> ModelOutput:
         """Run native single-shot prediction for (0.25, 0.5, 0.75), falling back if custom timesteps."""
+        if not timesteps:
+            raise ValueError("timesteps must be non-empty")
         self._validate_anchors(anchors)
-        if tuple(round(float(x), 4) for x in timesteps) == (0.25, 0.5, 0.75):
+        if len(timesteps) == 3 and all(
+            math.isclose(float(a), b, abs_tol=1e-6)
+            for a, b in zip(timesteps, (0.25, 0.5, 0.75), strict=True)
+        ):
             padded, orig_hw = pad_to_multiple(anchors, multiple=64)
             frames = unpad(self._forward_interval_padded(padded), orig_hw)
             return ModelOutput(frames=frames)
