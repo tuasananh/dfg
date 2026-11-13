@@ -2,6 +2,26 @@
 
 from __future__ import annotations
 
+from dfg.engine.inferencer import (
+    InterpolationResult,
+    VideoSlowMoInferencer,
+    build_tile_weight_2d,
+    compute_scene_cut_score,
+    compute_tile_grid,
+    is_scene_cut,
+    load_model_from_checkpoint,
+)
 from dfg.engine.trainer import Trainer, TrainResult, train_from_config
 
-__all__ = ["TrainResult", "Trainer", "train_from_config"]
+__all__ = [
+    "InterpolationResult",
+    "TrainResult",
+    "Trainer",
+    "VideoSlowMoInferencer",
+    "build_tile_weight_2d",
+    "compute_scene_cut_score",
+    "compute_tile_grid",
+    "is_scene_cut",
+    "load_model_from_checkpoint",
+    "train_from_config",
+]

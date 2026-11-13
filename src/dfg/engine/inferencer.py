@@ -1,0 +1,544 @@
+"""Streaming 4x slow-motion video inferencer with tiling fusion and scene-cut detection."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from dfg.config import ExperimentConfig
+from dfg.models import build_model
+from dfg.models.base import BaseFrameGenerator, pad_to_multiple, unpad
+from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter
+
+
+@dataclass(frozen=True)
+class InterpolationResult:
+    """Summary metrics and metadata produced by VideoSlowMoInferencer.interpolate_video."""
+
+    input_path: Path
+    output_path: Path
+    input_frames: int
+    output_frames: int
+    input_fps: float
+    output_fps: float
+    width: int
+    height: int
+    scene_cuts: int
+    elapsed_sec: float
+    peak_vram_mb: float
+    tiles_per_interval: int
+
+
+def resolve_device(device: torch.device | str | None = None) -> torch.device:
+    """Resolve explicit device or default to CUDA when available."""
+    if device is None:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
+def resolve_amp_dtype(amp_dtype: torch.dtype | str, device: torch.device) -> torch.dtype:
+    """Resolve AMP precision cleanly, falling back safely on CPU or unsupported hardware."""
+    if device.type != "cuda":
+        return torch.float32
+    if isinstance(amp_dtype, torch.dtype):
+        dtype = amp_dtype
+    else:
+        key = amp_dtype.strip().lower()
+        mapping = {
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        if key not in mapping:
+            raise ValueError(f"Unsupported amp_dtype {amp_dtype!r}")
+        dtype = mapping[key]
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        return torch.float16
+    return dtype
+
+
+def load_model_from_checkpoint(
+    checkpoint_path: str | Path,
+    device: torch.device | str | None = None,
+) -> tuple[BaseFrameGenerator, ExperimentConfig]:
+    """Load an ExperimentConfig and eval-mode model cleanly from a training checkpoint."""
+    path = Path(checkpoint_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict) or "config" not in ckpt or "model_state" not in ckpt:
+        raise ValueError(
+            f"Checkpoint {checkpoint_path} is missing required 'config' or 'model_state'"
+        )
+    if not isinstance(ckpt["config"], dict):
+        raise ValueError(f"Checkpoint {checkpoint_path} contains malformed 'config'")
+
+    cfg = ExperimentConfig.from_dict(ckpt["config"])
+    target_device = resolve_device(device)
+    model = build_model(
+        arch=cfg.model.arch,
+        context_frames=cfg.model.context_frames,
+        base_channels=cfg.model.base_channels,
+    )
+    model.load_state_dict(ckpt["model_state"])
+    model.to(target_device)
+    model.eval()
+    model.requires_grad_(False)
+    return model, cfg
+
+
+def _tile_axis_intervals(length: int, tile: int, overlap: int) -> list[tuple[int, int]]:
+    if length <= tile:
+        return [(0, length)]
+    stride = tile - overlap
+    intervals: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        if pos + tile >= length:
+            end_box = (length - tile, length)
+            if not intervals or intervals[-1] != end_box:
+                intervals.append(end_box)
+            break
+        intervals.append((pos, pos + tile))
+        pos += stride
+    return intervals
+
+
+def compute_tile_grid(
+    height: int,
+    width: int,
+    tile_size: int | None,
+    overlap: int = 64,
+) -> list[tuple[int, int, int, int]]:
+    """Compute overlapping (y0, y1, x0, x1) tiles covering (height, width)."""
+    if height <= 0 or width <= 0:
+        raise ValueError(f"Frame dimensions must be positive; got ({height}, {width})")
+    if tile_size is None:
+        return [(0, height, 0, width)]
+    if tile_size < 64:
+        raise ValueError(f"tile_size must be >= 64 to fit model stride alignment; got {tile_size}")
+    if overlap < 0 or overlap >= tile_size:
+        raise ValueError(
+            f"tile_overlap ({overlap}) must satisfy 0 <= overlap < tile_size ({tile_size})"
+        )
+    if height <= tile_size and width <= tile_size:
+        return [(0, height, 0, width)]
+
+    ys = _tile_axis_intervals(height, tile_size, overlap)
+    xs = _tile_axis_intervals(width, tile_size, overlap)
+    return [(y0, y1, x0, x1) for y0, y1 in ys for x0, x1 in xs]
+
+
+def _axis_cosine_weight(
+    start: int,
+    end: int,
+    full_len: int,
+    overlap: int,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    span = end - start
+    weight = torch.ones(span, dtype=torch.float32, device=device)
+    if overlap <= 0 or span <= 1:
+        return weight
+
+    ramp = min(overlap, span // 2)
+    if ramp <= 0:
+        return weight
+
+    u = (torch.arange(ramp, dtype=torch.float32, device=device) + 0.5) / ramp
+    if start > 0:
+        weight[:ramp] = 0.5 * (1.0 - torch.cos(math.pi * u))
+    if end < full_len:
+        weight[span - ramp :] *= 0.5 * (1.0 + torch.cos(math.pi * u))
+    return weight
+
+
+def build_tile_weight_2d(
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    full_h: int,
+    full_w: int,
+    overlap: int,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a strictly positive 2D raised-cosine tile weight map with flat image edges."""
+    wy = _axis_cosine_weight(y0, y1, full_h, overlap, device=device)
+    wx = _axis_cosine_weight(x0, x1, full_w, overlap, device=device)
+    return (wy[:, None] * wx[None, :]).view(1, 1, y1 - y0, x1 - x0)
+
+
+def compute_scene_cut_score(frame_a: torch.Tensor, frame_b: torch.Tensor, bins: int = 16) -> float:
+    """Compute a [0, 1] dissimilarity score mixing pixel MAD and normalized RGB histograms."""
+    if frame_a.shape != frame_b.shape or frame_a.ndim != 3 or frame_a.shape[0] != 3:
+        raise ValueError(
+            f"Expected two (3, H, W) frames with matching shapes; got {tuple(frame_a.shape)} vs {tuple(frame_b.shape)}"
+        )
+    a = frame_a.detach().float().clamp(0.0, 1.0)
+    b = frame_b.detach().float().clamp(0.0, 1.0)
+    mad = float((a - b).abs().mean().item())
+
+    idx_a = torch.clamp((a * float(bins)).long(), 0, bins - 1)
+    idx_b = torch.clamp((b * float(bins)).long(), 0, bins - 1)
+    n_pix = float(a.shape[-2] * a.shape[-1])
+    hist_l1 = 0.0
+    for c in range(3):
+        ha = torch.bincount(idx_a[c].reshape(-1), minlength=bins).float() / n_pix
+        hb = torch.bincount(idx_b[c].reshape(-1), minlength=bins).float() / n_pix
+        hist_l1 += float((ha - hb).abs().sum().item())
+    hist_dist = 0.5 * (hist_l1 / 3.0)
+    return 0.5 * mad + 0.5 * hist_dist
+
+
+def is_scene_cut(
+    frame_a: torch.Tensor,
+    frame_b: torch.Tensor,
+    threshold: float | None = 0.35,
+) -> bool:
+    """Return True if frame_a -> frame_b exceeds the scene-cut dissimilarity threshold."""
+    if threshold is None or threshold <= 0.0:
+        return False
+    return compute_scene_cut_score(frame_a, frame_b) >= threshold
+
+
+def _frame_to_chw_float(frame: np.ndarray | torch.Tensor) -> torch.Tensor:
+    """Normalize numpy HWC or torch CHW/HWC frame into float32 (3, H, W) on CPU in [0, 1]."""
+    if isinstance(frame, torch.Tensor):
+        t = frame.detach().cpu()
+        if t.ndim == 3 and t.shape[-1] == 3 and t.shape[0] != 3:
+            t = t.permute(2, 0, 1)
+        elif t.ndim != 3 or t.shape[0] != 3:
+            raise ValueError(f"Expected 3-channel frame tensor; got shape {tuple(t.shape)}")
+        if t.dtype == torch.uint8:
+            return t.float() / 255.0
+        return t.float().clamp(0.0, 1.0)
+
+    arr = np.asarray(frame)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected HWC RGB frame array; got shape {arr.shape}")
+    tensor = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
+    if arr.dtype == np.uint8:
+        return tensor.float() / 255.0
+    return tensor.float().clamp(0.0, 1.0)
+
+
+def _chw_float_to_uint8_hwc(frame: torch.Tensor) -> np.ndarray:
+    """Convert float32 (3, H, W) tensor in [0, 1] into contiguous uint8 (H, W, 3) array."""
+    clipped = (frame.detach().cpu().float().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+    return np.ascontiguousarray(clipped.permute(1, 2, 0).numpy())
+
+
+class VideoSlowMoInferencer:
+    """Memory-safe 4x slow-motion inferencer supporting tiling, boundaries, and scene cuts."""
+
+    def __init__(
+        self,
+        model: BaseFrameGenerator,
+        *,
+        device: torch.device | str | None = None,
+        amp_dtype: torch.dtype | str = "bf16",
+        tile_size: int | str | None = "auto",
+        tile_overlap: int = 64,
+        scene_threshold: float | None = 0.35,
+    ) -> None:
+        if device is None:
+            try:
+                model_device = next(model.parameters()).device
+            except StopIteration:
+                model_device = resolve_device(None)
+            self.device = model_device
+        else:
+            self.device = resolve_device(device)
+            model.to(self.device)
+
+        self.model = model
+        self.model.eval()
+        self.context_frames = int(model.context_frames)
+        self.amp_dtype = resolve_amp_dtype(amp_dtype, self.device)
+
+        if isinstance(tile_size, str):
+            if tile_size.lower() != "auto":
+                raise ValueError(f"tile_size string must be 'auto'; got {tile_size!r}")
+            self.tile_size: int | str | None = "auto"
+        elif tile_size is not None and tile_size <= 0:
+            self.tile_size = None
+        else:
+            if tile_size is not None and tile_size < 64:
+                raise ValueError(f"tile_size must be >= 64 or None/'auto'; got {tile_size}")
+            self.tile_size = tile_size
+
+        if tile_overlap < 0:
+            raise ValueError(f"tile_overlap must be non-negative; got {tile_overlap}")
+        self.tile_overlap = int(tile_overlap)
+        self.scene_threshold = scene_threshold
+
+    def _resolve_tile_size(self, height: int, width: int) -> int | None:
+        if self.tile_size == "auto":
+            return 768 if max(height, width) > 960 else None
+        assert not isinstance(self.tile_size, str)
+        return self.tile_size
+
+    def _autocast_context(self) -> Any:
+        if self.device.type == "cuda" and self.amp_dtype != torch.float32:
+            return torch.amp.autocast("cuda", dtype=self.amp_dtype)
+        return contextlib.nullcontext()
+
+    def interpolate_interval(self, anchors: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        """Interpolate [t=0.25, 0.50, 0.75] for a single (K, 3, H, W) or (1, K, 3, H, W) window."""
+        if anchors.ndim == 5:
+            if anchors.shape[0] != 1:
+                raise ValueError(f"Expected batch size 1; got shape {tuple(anchors.shape)}")
+            anchors_4d = anchors[0]
+        elif anchors.ndim == 4:
+            anchors_4d = anchors
+        else:
+            raise ValueError(f"Expected 4D or 5D anchors tensor; got {tuple(anchors.shape)}")
+
+        if anchors_4d.shape[0] != self.context_frames or anchors_4d.shape[1] != 3:
+            raise ValueError(
+                f"Expected anchors shape ({self.context_frames}, 3, H, W); "
+                f"got {tuple(anchors_4d.shape)}"
+            )
+
+        _, _, height, width = anchors_4d.shape
+        central_idx = 0 if self.context_frames == 2 else 1
+        frame_0 = anchors_4d[central_idx]
+        frame_1 = anchors_4d[central_idx + 1]
+
+        if is_scene_cut(frame_0, frame_1, threshold=self.scene_threshold):
+            repeated = (
+                frame_0.detach().cpu().float().clamp(0.0, 1.0).unsqueeze(0).repeat(3, 1, 1, 1)
+            )
+            return repeated, True
+
+        eff_tile_size = self._resolve_tile_size(height, width)
+        tiles = compute_tile_grid(height, width, tile_size=eff_tile_size, overlap=self.tile_overlap)
+
+        with torch.inference_mode():
+            if len(tiles) == 1 and tiles[0] == (0, height, 0, width):
+                batch_anchors = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
+                padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
+                with self._autocast_context():
+                    out = self.model.predict_interval(padded).frames
+                cropped = unpad(out, orig_hw)[0].float().clamp(0.0, 1.0).cpu()
+                return cropped, False
+
+            accum = torch.zeros(3, 3, height, width, dtype=torch.float32, device=self.device)
+            weight_sum = torch.zeros(1, 1, height, width, dtype=torch.float32, device=self.device)
+            anchors_dev = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
+
+            for y0, y1, x0, x1 in tiles:
+                tile_anchors = anchors_dev[:, :, :, y0:y1, x0:x1]
+                padded, orig_hw = pad_to_multiple(tile_anchors, multiple=64)
+                with self._autocast_context():
+                    out = self.model.predict_interval(padded).frames
+                tile_pred = unpad(out, orig_hw)[0].float()
+                w2d = build_tile_weight_2d(
+                    y0,
+                    y1,
+                    x0,
+                    x1,
+                    height,
+                    width,
+                    self.tile_overlap,
+                    device=self.device,
+                )
+                accum[:, :, y0:y1, x0:x1] += tile_pred * w2d
+                weight_sum[:, :, y0:y1, x0:x1] += w2d
+
+            blended = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0).cpu()
+            return blended, False
+
+    def iter_interpolated_frames(
+        self,
+        frames: Iterable[np.ndarray | torch.Tensor],
+        *,
+        stats: dict[str, int] | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Yield 4*N - 3 RGB uint8 frames streaming over an arbitrary frame iterable."""
+        stats_dict = stats if stats is not None else {}
+        stats_dict["input_frames"] = 0
+        stats_dict["output_frames"] = 0
+        stats_dict["scene_cuts"] = 0
+
+        it = iter(frames)
+        first = next(it, None)
+        if first is None:
+            raise ValueError("Input video/frame stream contains 0 frames")
+        f0 = _frame_to_chw_float(first)
+        ref_shape = f0.shape
+        stats_dict["input_frames"] = 1
+
+        second = next(it, None)
+        if second is None:
+            stats_dict["output_frames"] = 1
+            yield _chw_float_to_uint8_hwc(f0)
+            return
+
+        f1 = _frame_to_chw_float(second)
+        if f1.shape != ref_shape:
+            raise ValueError(f"Inconsistent frame shapes: {tuple(f1.shape)} != {tuple(ref_shape)}")
+        stats_dict["input_frames"] = 2
+
+        if self.context_frames == 2:
+            prev_f = f0
+            curr_f: torch.Tensor | None = f1
+            while curr_f is not None:
+                anchors = torch.stack([prev_f, curr_f], dim=0)
+                interp_3, cut = self.interpolate_interval(anchors)
+                if cut:
+                    stats_dict["scene_cuts"] += 1
+                yield _chw_float_to_uint8_hwc(prev_f)
+                stats_dict["output_frames"] += 1
+                for idx in range(3):
+                    yield _chw_float_to_uint8_hwc(interp_3[idx])
+                    stats_dict["output_frames"] += 1
+                prev_f = curr_f
+                nxt_raw = next(it, None)
+                if nxt_raw is None:
+                    curr_f = None
+                else:
+                    nxt = _frame_to_chw_float(nxt_raw)
+                    if nxt.shape != ref_shape:
+                        raise ValueError(
+                            f"Inconsistent frame shapes: {tuple(nxt.shape)} != {tuple(ref_shape)}"
+                        )
+                    stats_dict["input_frames"] += 1
+                    curr_f = nxt
+            yield _chw_float_to_uint8_hwc(prev_f)
+            stats_dict["output_frames"] += 1
+            return
+
+        # K=4 sliding window with reflection boundaries and scene-cut context clamping.
+        f_prev = f0
+        f_curr = f0
+        f_next = f1
+        pending_raw = next(it, None)
+        pending_after: torch.Tensor | None = None
+        if pending_raw is not None:
+            pending_after = _frame_to_chw_float(pending_raw)
+            if pending_after.shape != ref_shape:
+                raise ValueError(
+                    f"Inconsistent frame shapes: {tuple(pending_after.shape)} != {tuple(ref_shape)}"
+                )
+            stats_dict["input_frames"] += 1
+
+        while True:
+            f_after_raw = pending_after if pending_after is not None else f_next
+            anchor_0 = f_curr if is_scene_cut(f_prev, f_curr, self.scene_threshold) else f_prev
+            anchor_3 = (
+                f_next if is_scene_cut(f_next, f_after_raw, self.scene_threshold) else f_after_raw
+            )
+            anchors = torch.stack([anchor_0, f_curr, f_next, anchor_3], dim=0)
+            interp_3, cut = self.interpolate_interval(anchors)
+            if cut:
+                stats_dict["scene_cuts"] += 1
+
+            yield _chw_float_to_uint8_hwc(f_curr)
+            stats_dict["output_frames"] += 1
+            for idx in range(3):
+                yield _chw_float_to_uint8_hwc(interp_3[idx])
+                stats_dict["output_frames"] += 1
+
+            if pending_after is None:
+                yield _chw_float_to_uint8_hwc(f_next)
+                stats_dict["output_frames"] += 1
+                break
+
+            f_prev = f_curr
+            f_curr = f_next
+            f_next = pending_after
+            nxt_raw = next(it, None)
+            if nxt_raw is None:
+                pending_after = None
+            else:
+                pending_after = _frame_to_chw_float(nxt_raw)
+                if pending_after.shape != ref_shape:
+                    raise ValueError(
+                        f"Inconsistent frame shapes: {tuple(pending_after.shape)} != {tuple(ref_shape)}"
+                    )
+                stats_dict["input_frames"] += 1
+
+    def interpolate_video(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        output_fps: float | None = None,
+        crf: int = 18,
+        codec: str = "libx264",
+        slow_audio: bool = False,
+    ) -> InterpolationResult:
+        """Stream an input video file through 4x slow-motion interpolation and encode MP4 output."""
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+        t_start = time.perf_counter()
+        stats: dict[str, int] = {}
+
+        with VideoFrameReader(input_path, as_float=False) as reader:
+            meta = reader.meta
+            target_fps = float(output_fps) if output_fps is not None else float(meta.fps)
+            eff_tile = self._resolve_tile_size(meta.height, meta.width)
+            tiles = compute_tile_grid(
+                meta.height,
+                meta.width,
+                tile_size=eff_tile,
+                overlap=self.tile_overlap,
+            )
+
+            audio_tempo: float | None = None
+            if slow_audio and meta.has_audio:
+                # Output has ~4x frames; scale audio tempo proportionally to playback speed ratio.
+                audio_tempo = 0.25 * (target_fps / meta.fps)
+
+            with VideoFrameWriter(
+                output_path,
+                width=meta.width,
+                height=meta.height,
+                fps=target_fps,
+                codec=codec,
+                crf=crf,
+                audio_source=meta.path if audio_tempo is not None else None,
+                audio_tempo=audio_tempo,
+            ) as writer:
+                for out_frame in self.iter_interpolated_frames(reader, stats=stats):
+                    writer.write_frame(out_frame)
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            peak_vram_mb = float(torch.cuda.max_memory_allocated(self.device) / (1024**2))
+        else:
+            peak_vram_mb = 0.0
+
+        elapsed = time.perf_counter() - t_start
+        return InterpolationResult(
+            input_path=meta.path,
+            output_path=Path(output_path),
+            input_frames=stats["input_frames"],
+            output_frames=stats["output_frames"],
+            input_fps=meta.fps,
+            output_fps=target_fps,
+            width=meta.width,
+            height=meta.height,
+            scene_cuts=stats["scene_cuts"],
+            elapsed_sec=elapsed,
+            peak_vram_mb=peak_vram_mb,
+            tiles_per_interval=len(tiles),
+        )
