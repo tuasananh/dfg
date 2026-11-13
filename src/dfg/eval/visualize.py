@@ -17,6 +17,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from dfg.engine.inferencer import (
+    autocast_context,
     iter_context_windows,
     resolve_amp_dtype,
     resolve_device,
@@ -30,7 +31,7 @@ def _to_hwc_float01(frame: np.ndarray | torch.Tensor) -> np.ndarray:
     """Normalize (3,H,W) or (H,W,3) numpy/torch image into float32 (H,W,3) in [0, 1]."""
     if isinstance(frame, torch.Tensor):
         t = frame.detach().cpu()
-        if t.ndim == 3 and t.shape[0] == 3:
+        if t.ndim == 3 and t.shape[0] == 3 and t.shape[2] != 3:
             t = t.permute(1, 2, 0)
         elif t.ndim != 3 or t.shape[2] != 3:
             raise ValueError(f"Expected 3-channel image tensor; got shape {tuple(t.shape)}")
@@ -49,6 +50,8 @@ def _to_hwc_float01(frame: np.ndarray | torch.Tensor) -> np.ndarray:
 
 def flow_to_rgb(flow: np.ndarray | torch.Tensor, *, max_flow: float | None = None) -> np.ndarray:
     """Colorize 2D optical flow (2,H,W) or (H,W,2) via an HSV direction-magnitude wheel."""
+    if max_flow is not None and (not math.isfinite(max_flow) or max_flow <= 0.0):
+        raise ValueError(f"max_flow must be positive and finite or None; got {max_flow}")
     if isinstance(flow, torch.Tensor):
         arr = flow.detach().cpu().float().numpy()
     else:
@@ -63,7 +66,7 @@ def flow_to_rgb(flow: np.ndarray | torch.Tensor, *, max_flow: float | None = Non
     dy = arr[..., 1]
     mag = np.hypot(dx, dy)
     peak = float(mag.max()) if mag.size > 0 else 0.0
-    if max_flow is not None and max_flow > 0.0:
+    if max_flow is not None:
         scale = float(max_flow)
     elif peak > 1e-6:
         scale = peak
@@ -101,10 +104,16 @@ def draw_panel_banner(
     *,
     banner_height: int = 28,
 ) -> np.ndarray:
-    """Attach a crisp dark header banner above an RGB frame without occluding video content."""
+    """Attach a crisp dark header banner above an RGB uint8 frame without occluding content."""
     if frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
         raise ValueError(f"Expected HWC RGB uint8 frame; got shape {frame_rgb.shape}")
-    h, w, _ = frame_rgb.shape
+    if banner_height <= 0:
+        raise ValueError(f"banner_height must be positive; got {banner_height}")
+    if frame_rgb.dtype != np.uint8:
+        raise ValueError(
+            f"Expected uint8 RGB frame for banner overlay; got dtype {frame_rgb.dtype}"
+        )
+    _, w, _ = frame_rgb.shape
     bar = np.full((banner_height, w, 3), fill_value=(24, 28, 36), dtype=np.uint8)
     cv2.putText(
         bar,
@@ -236,6 +245,20 @@ def render_error_heatmap_video(
     return Path(output_path)
 
 
+def _write_interval_frames(
+    writer: VideoFrameWriter,
+    frames_rgb: list[np.ndarray],
+    *,
+    sync_4x: bool,
+) -> None:
+    if sync_4x:
+        writer.write_frame(frames_rgb[0])
+        for rgb in frames_rgb:
+            writer.write_frame(rgb)
+    else:
+        writer.write_frame(frames_rgb[0])
+
+
 def render_flow_video(
     model: BaseFrameGenerator,
     input_video: str | Path,
@@ -249,110 +272,118 @@ def render_flow_video(
     crf: int = 18,
 ) -> tuple[Path, Path | None]:
     """Visualize bidirectional flow (and optional occlusion mask) predicted on each interval."""
+    if type(model).__name__ == "FLAVRNet":
+        raise ValueError("Model architecture FLAVRNet does not expose optical flow tensors")
+
+    try:
+        orig_device = next(model.parameters()).device
+    except StopIteration:
+        orig_device = torch.device("cpu")
+    was_training = model.training
     dev = resolve_device(device)
-    model = model.to(dev).eval()
+    moved = dev != orig_device
+    if moved:
+        model = model.to(dev)
+    model.eval()
     dtype = resolve_amp_dtype(amp_dtype, dev)
-    autocast_ctx = (
-        torch.amp.autocast("cuda", dtype=dtype)
-        if dev.type == "cuda" and dtype != torch.float32
-        else contextlib.nullcontext()
-    )
 
-    with contextlib.ExitStack() as stack:
-        reader = stack.enter_context(VideoFrameReader(input_video, as_float=True))
-        meta = reader.meta
-        flow_writer = stack.enter_context(
-            VideoFrameWriter(
-                out_flow_path,
-                width=meta.width,
-                height=meta.height,
-                fps=meta.fps,
-                crf=crf,
-            )
-        )
-        mask_writer = (
-            stack.enter_context(
-                VideoFrameWriter(
-                    out_mask_path,
-                    width=meta.width,
-                    height=meta.height,
-                    fps=meta.fps,
-                    crf=crf,
-                )
-            )
-            if out_mask_path is not None
-            else None
-        )
+    try:
+        with contextlib.ExitStack() as stack:
+            reader = stack.enter_context(VideoFrameReader(input_video, as_float=True))
+            meta = reader.meta
+            flow_writer: VideoFrameWriter | None = None
+            mask_writer: VideoFrameWriter | None = None
 
-        black = np.zeros((meta.height, meta.width, 3), dtype=np.uint8)
-        neutral_mask = np.full((meta.height, meta.width, 3), fill_value=128, dtype=np.uint8)
+            def _ensure_writers() -> tuple[VideoFrameWriter, VideoFrameWriter | None]:
+                nonlocal flow_writer, mask_writer
+                if flow_writer is None:
+                    flow_writer = stack.enter_context(
+                        VideoFrameWriter(
+                            out_flow_path,
+                            width=meta.width,
+                            height=meta.height,
+                            fps=meta.fps,
+                            crf=crf,
+                        )
+                    )
+                if out_mask_path is not None and mask_writer is None:
+                    mask_writer = stack.enter_context(
+                        VideoFrameWriter(
+                            out_mask_path,
+                            width=meta.width,
+                            height=meta.height,
+                            fps=meta.fps,
+                            crf=crf,
+                        )
+                    )
+                return flow_writer, mask_writer
 
-        with torch.inference_mode():
-            for _anchor, interval_anchors in iter_context_windows(
-                reader,
-                context_frames=model.context_frames,
-                scene_threshold=None,
-            ):
-                if interval_anchors is None:
-                    if sync_4x or flow_writer.frames_written == 0:
-                        flow_writer.write_frame(black)
-                        if mask_writer is not None:
-                            mask_writer.write_frame(neutral_mask)
-                    continue
+            black = np.zeros((meta.height, meta.width, 3), dtype=np.uint8)
+            neutral_mask = np.full((meta.height, meta.width, 3), fill_value=128, dtype=np.uint8)
 
-                batch_anchors = interval_anchors.unsqueeze(0).to(dev, non_blocking=True)
-                padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
-                if sync_4x:
-                    with autocast_ctx:
-                        out = model.predict_interval(padded)
-                else:
-                    t_mid = torch.tensor([[0.5]], dtype=torch.float32, device=dev)
-                    with autocast_ctx:
-                        out = model.predict_at_t(padded, t_mid)
+            with torch.inference_mode():
+                for _anchor, interval_anchors in iter_context_windows(
+                    reader,
+                    context_frames=model.context_frames,
+                    scene_threshold=None,
+                ):
+                    if interval_anchors is None:
+                        if sync_4x or flow_writer is None:
+                            fw, mw = _ensure_writers()
+                            fw.write_frame(black)
+                            if mw is not None:
+                                mw.write_frame(neutral_mask)
+                        continue
 
-                if out.flows is None:
-                    raise ValueError(
-                        f"Model architecture {getattr(model, 'arch', type(model).__name__)} "
-                        "does not expose optical flow tensors"
+                    batch_anchors = interval_anchors.unsqueeze(0).to(dev, non_blocking=True)
+                    padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
+                    if sync_4x:
+                        with autocast_context(dev, dtype):
+                            out = model.predict_interval(padded)
+                    else:
+                        t_mid = torch.tensor([[0.5]], dtype=torch.float32, device=dev)
+                        with autocast_context(dev, dtype):
+                            out = model.predict_at_t(padded, t_mid)
+
+                    if out.flows is None:
+                        raise ValueError(
+                            f"Model architecture {type(model).__name__} "
+                            "does not expose optical flow tensors"
+                        )
+
+                    fw, mw = _ensure_writers()
+                    flows = unpad(out.flows, orig_hw)[0, :, :2].float().cpu()
+                    masks = (
+                        unpad(out.masks, orig_hw)[0, :, 0].float().clamp(0.0, 1.0).cpu()
+                        if out.masks is not None
+                        else None
                     )
 
-                flows = unpad(out.flows, orig_hw)[0, :, :2].float().cpu()
-                masks = (
-                    unpad(out.masks, orig_hw)[0, :, 0].float().clamp(0.0, 1.0).cpu()
-                    if out.masks is not None
-                    else None
-                )
+                    flow_rgb_list = [
+                        flow_to_rgb(flows[t], max_flow=max_flow) for t in range(flows.shape[0])
+                    ]
+                    _write_interval_frames(fw, flow_rgb_list, sync_4x=sync_4x)
 
-                flow_rgb_list = [
-                    flow_to_rgb(flows[t], max_flow=max_flow) for t in range(flows.shape[0])
-                ]
-                if sync_4x:
-                    flow_writer.write_frame(flow_rgb_list[0])
-                    for rgb in flow_rgb_list:
-                        flow_writer.write_frame(rgb)
-                else:
-                    flow_writer.write_frame(flow_rgb_list[0])
-
-                if mask_writer is not None:
-                    if masks is not None:
-                        mask_rgb_list = [
-                            np.repeat(
-                                np.rint(masks[t].numpy() * 255.0)
-                                .clip(0, 255)
-                                .astype(np.uint8)[..., None],
-                                3,
-                                axis=2,
-                            )
-                            for t in range(masks.shape[0])
-                        ]
-                    else:
-                        mask_rgb_list = [neutral_mask] * len(flow_rgb_list)
-                    if sync_4x:
-                        mask_writer.write_frame(mask_rgb_list[0])
-                        for m_rgb in mask_rgb_list:
-                            mask_writer.write_frame(m_rgb)
-                    else:
-                        mask_writer.write_frame(mask_rgb_list[0])
+                    if mw is not None:
+                        if masks is not None:
+                            mask_rgb_list = [
+                                np.repeat(
+                                    np.rint(masks[t].numpy() * 255.0)
+                                    .clip(0, 255)
+                                    .astype(np.uint8)[..., None],
+                                    3,
+                                    axis=2,
+                                )
+                                for t in range(masks.shape[0])
+                            ]
+                        else:
+                            mask_rgb_list = [neutral_mask] * len(flow_rgb_list)
+                        _write_interval_frames(mw, mask_rgb_list, sync_4x=sync_4x)
+    finally:
+        if was_training:
+            model.train()
+        if moved:
+            model.to(orig_device)
 
     return Path(out_flow_path), (Path(out_mask_path) if out_mask_path is not None else None)
 

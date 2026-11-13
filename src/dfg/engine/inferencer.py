@@ -46,11 +46,11 @@ def resolve_device(device: torch.device | str | None = None) -> torch.device:
 
 def resolve_amp_dtype(amp_dtype: torch.dtype | str, device: torch.device) -> torch.dtype:
     """Resolve AMP precision cleanly, falling back safely on CPU or unsupported hardware."""
-    if device.type != "cuda":
-        return torch.float32
     if isinstance(amp_dtype, torch.dtype):
+        if amp_dtype not in {torch.bfloat16, torch.float16, torch.float32}:
+            raise ValueError(f"Unsupported amp_dtype {amp_dtype!r}")
         dtype = amp_dtype
-    else:
+    elif isinstance(amp_dtype, str):
         key = amp_dtype.strip().lower()
         mapping = {
             "bf16": torch.bfloat16,
@@ -63,9 +63,21 @@ def resolve_amp_dtype(amp_dtype: torch.dtype | str, device: torch.device) -> tor
         if key not in mapping:
             raise ValueError(f"Unsupported amp_dtype {amp_dtype!r}")
         dtype = mapping[key]
+    else:
+        raise ValueError(f"Unsupported amp_dtype {amp_dtype!r}")
+
+    if device.type != "cuda":
+        return torch.float32
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         return torch.float16
     return dtype
+
+
+def autocast_context(device: torch.device, amp_dtype: torch.dtype) -> Any:
+    """Return CUDA AMP autocast context when running lower-precision inference on CUDA."""
+    if device.type == "cuda" and amp_dtype != torch.float32:
+        return torch.amp.autocast("cuda", dtype=amp_dtype)
+    return contextlib.nullcontext()
 
 
 def load_model_from_checkpoint(
@@ -185,9 +197,15 @@ def build_tile_weight_2d(
 
 def compute_scene_cut_score(frame_a: torch.Tensor, frame_b: torch.Tensor, bins: int = 16) -> float:
     """Compute a [0, 1] dissimilarity score mixing pixel MAD and 1D CDF histogram EMD."""
+    if bins <= 0:
+        raise ValueError(f"bins must be > 0; got {bins}")
     if frame_a.shape != frame_b.shape or frame_a.ndim != 3 or frame_a.shape[0] != 3:
         raise ValueError(
             f"Expected two (3, H, W) frames with matching shapes; got {tuple(frame_a.shape)} vs {tuple(frame_b.shape)}"
+        )
+    if frame_a.shape[-2] <= 0 or frame_a.shape[-1] <= 0:
+        raise ValueError(
+            f"Frames must have non-empty spatial dimensions; got {tuple(frame_a.shape)}"
         )
     a = frame_a.detach().float().clamp(0.0, 1.0)
     b = frame_b.detach().float().clamp(0.0, 1.0)
@@ -197,12 +215,13 @@ def compute_scene_cut_score(frame_a: torch.Tensor, frame_b: torch.Tensor, bins: 
     idx_b = torch.clamp((b * float(bins)).long(), 0, bins - 1)
     n_pix = float(a.shape[-2] * a.shape[-1])
     emd_sum = 0.0
+    cdf_norm = float(max(1, bins - 1))
     for c in range(3):
         ha = torch.bincount(idx_a[c].reshape(-1), minlength=bins).float() / n_pix
         hb = torch.bincount(idx_b[c].reshape(-1), minlength=bins).float() / n_pix
         cdf_a = torch.cumsum(ha, dim=0)
         cdf_b = torch.cumsum(hb, dim=0)
-        emd_sum += float((cdf_a - cdf_b).abs().mean().item())
+        emd_sum += float((cdf_a - cdf_b).abs().sum().item()) / cdf_norm
     hist_dist = emd_sum / 3.0
     return 0.5 * mad + 0.5 * hist_dist
 
@@ -213,7 +232,7 @@ def is_scene_cut(
     threshold: float | None = 0.35,
 ) -> bool:
     """Return True if frame_a -> frame_b exceeds the scene-cut dissimilarity threshold."""
-    if threshold is None or threshold <= 0.0:
+    if threshold is None or math.isnan(threshold) or threshold <= 0.0:
         return False
     return compute_scene_cut_score(frame_a, frame_b) >= threshold
 
@@ -222,7 +241,7 @@ def _frame_to_chw_float(frame: np.ndarray | torch.Tensor) -> torch.Tensor:
     """Normalize numpy HWC or torch CHW/HWC frame into float32 (3, H, W) on CPU in [0, 1]."""
     if isinstance(frame, torch.Tensor):
         t = frame.detach().cpu()
-        if t.ndim == 3 and t.shape[-1] == 3 and t.shape[0] != 3:
+        if t.ndim == 3 and t.shape[2] == 3 and t.shape[0] != 3:
             t = t.permute(2, 0, 1)
         elif t.ndim != 3 or t.shape[0] != 3:
             raise ValueError(f"Expected 3-channel frame tensor; got shape {tuple(t.shape)}")
@@ -356,6 +375,11 @@ class VideoSlowMoInferencer:
 
         if tile_overlap < 0:
             raise ValueError(f"tile_overlap must be non-negative; got {tile_overlap}")
+        tile_limit = 768 if self.tile_size == "auto" else self.tile_size
+        if tile_limit is not None and tile_overlap >= tile_limit:
+            raise ValueError(
+                f"tile_overlap ({tile_overlap}) must be strictly less than tile_size ({tile_limit})"
+            )
         self.tile_overlap = int(tile_overlap)
         self.scene_threshold = scene_threshold
 
@@ -364,11 +388,6 @@ class VideoSlowMoInferencer:
             return 768 if max(height, width) > 960 else None
         assert not isinstance(self.tile_size, str)
         return self.tile_size
-
-    def _autocast_context(self) -> Any:
-        if self.device.type == "cuda" and self.amp_dtype != torch.float32:
-            return torch.amp.autocast("cuda", dtype=self.amp_dtype)
-        return contextlib.nullcontext()
 
     def interpolate_interval(self, anchors: torch.Tensor) -> tuple[torch.Tensor, bool]:
         """Interpolate [t=0.25, 0.50, 0.75] for a single (K, 3, H, W) or (1, K, 3, H, W) window."""
@@ -405,7 +424,7 @@ class VideoSlowMoInferencer:
             if len(tiles) == 1 and tiles[0] == (0, height, 0, width):
                 batch_anchors = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
                 padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
-                with self._autocast_context():
+                with autocast_context(self.device, self.amp_dtype):
                     out = self.model.predict_interval(padded).frames
                 cropped = unpad(out, orig_hw)[0].float().clamp(0.0, 1.0).cpu()
                 return cropped, False
@@ -417,7 +436,7 @@ class VideoSlowMoInferencer:
             for y0, y1, x0, x1 in tiles:
                 tile_anchors = anchors_dev[:, :, :, y0:y1, x0:x1]
                 padded, orig_hw = pad_to_multiple(tile_anchors, multiple=64)
-                with self._autocast_context():
+                with autocast_context(self.device, self.amp_dtype):
                     out = self.model.predict_interval(padded).frames
                 tile_pred = unpad(out, orig_hw)[0].float()
                 w2d = build_tile_weight_2d(
@@ -510,6 +529,8 @@ class VideoSlowMoInferencer:
             ) as writer:
                 for out_frame in self.iter_interpolated_frames(reader, stats=stats):
                     writer.write_frame(out_frame)
+                out_w = writer.encoded_width
+                out_h = writer.encoded_height
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
@@ -525,8 +546,8 @@ class VideoSlowMoInferencer:
             output_frames=stats["output_frames"],
             input_fps=meta.fps,
             output_fps=target_fps,
-            width=meta.width,
-            height=meta.height,
+            width=out_w,
+            height=out_h,
             scene_cuts=stats["scene_cuts"],
             elapsed_sec=elapsed,
             peak_vram_mb=peak_vram_mb,

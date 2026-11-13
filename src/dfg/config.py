@@ -258,14 +258,16 @@ def _expand_dot_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(key, str) or not key:
             raise ValueError(f"Override key must be a non-empty string, got {key!r}")
         if "." not in key:
+            existing = expanded.get(key)
             if isinstance(value, dict):
-                existing = expanded.get(key)
                 if isinstance(existing, dict):
                     expanded[key] = _deep_merge(existing, value)
                 elif key in expanded:
                     raise ValueError(f"Conflicting override for key {key!r}")
                 else:
                     expanded[key] = copy.deepcopy(value)
+            elif isinstance(existing, dict):
+                raise ValueError(f"Conflicting override for key {key!r}")
             else:
                 expanded[key] = copy.deepcopy(value)
             continue
@@ -325,7 +327,7 @@ def _load_raw_yaml(path: Path, _visited: set[Path] | None = None) -> dict[str, A
         base_candidate = Path(base_rel)
         if base_candidate.is_absolute():
             raise ValueError(f"_base_ in {resolved} must be a relative path, got {base_rel!r}")
-        base_path = (path.parent / base_candidate).resolve()
+        base_path = (resolved.parent / base_candidate).resolve()
         try:
             base_raw = _load_raw_yaml(base_path, _visited=visited)
         except Exception as exc:

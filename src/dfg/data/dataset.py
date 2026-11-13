@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 from dfg.config import VALID_CONTEXT_FRAMES, is_strict_int
 
@@ -222,3 +222,15 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             "clip_id": sample.clip_id,
             "anchor_idx": sample.anchor_idx,
         }
+
+
+def shutdown_dataloader_workers(loader: DataLoader[Any] | None) -> None:
+    """Shut down persistent DataLoader worker subprocesses cleanly if active."""
+    if loader is None:
+        return
+    iterator = getattr(loader, "_iterator", None)
+    if iterator is not None:
+        shutdown = getattr(iterator, "_shutdown_workers", None)
+        if callable(shutdown):
+            shutdown()
+        loader._iterator = None

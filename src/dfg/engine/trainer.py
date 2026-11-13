@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from dfg.config import ExperimentConfig, is_strict_int, load_config
-from dfg.data.dataset import HighFPSSequenceDataset
+from dfg.data.dataset import HighFPSSequenceDataset, shutdown_dataloader_workers
 from dfg.losses.composite import CompositeLoss, PerceptualLoss, compute_batch_psnr
 from dfg.models import build_model, count_parameters
 from dfg.models.base import BaseFrameGenerator
@@ -67,18 +67,6 @@ def _seed_worker(_worker_id: int) -> None:
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-
-
-def _shutdown_dataloader_workers(loader: DataLoader[Any] | None) -> None:
-    """Shut down persistent DataLoader worker subprocesses cleanly if active."""
-    if loader is None:
-        return
-    iterator = getattr(loader, "_iterator", None)
-    if iterator is not None:
-        shutdown = getattr(iterator, "_shutdown_workers", None)
-        if callable(shutdown):
-            shutdown()
-        loader._iterator = None
 
 
 def _build_adamw(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -721,8 +709,8 @@ class Trainer:
         finally:
             if writer is not None:
                 writer.close()
-            _shutdown_dataloader_workers(self.train_loader)
-            _shutdown_dataloader_workers(self.val_loader)
+            shutdown_dataloader_workers(self.train_loader)
+            shutdown_dataloader_workers(self.val_loader)
 
         self._write_summary()
         return TrainResult(

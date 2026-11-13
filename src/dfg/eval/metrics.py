@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -12,8 +11,13 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from dfg.data.dataset import HighFPSSequenceDataset
-from dfg.engine.inferencer import load_model_from_checkpoint, resolve_amp_dtype, resolve_device
+from dfg.data.dataset import HighFPSSequenceDataset, shutdown_dataloader_workers
+from dfg.engine.inferencer import (
+    autocast_context,
+    load_model_from_checkpoint,
+    resolve_amp_dtype,
+    resolve_device,
+)
 from dfg.losses.composite import PerceptualLoss, _prepare_frame_pair, compute_batch_psnr
 from dfg.models.base import (
     BaseFrameGenerator,
@@ -23,6 +27,27 @@ from dfg.models.base import (
     pad_to_multiple,
     unpad,
 )
+
+_CLASS_TO_ARCH: dict[str, str] = {
+    "FLAVRNet": "flavr",
+    "IFNet": "ifnet",
+    "EMAVFINet": "emavfi",
+}
+
+
+def _model_arch_name(model: BaseFrameGenerator) -> str:
+    explicit = getattr(model, "arch", None)
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    cls_name = type(model).__name__
+    return _CLASS_TO_ARCH.get(cls_name, cls_name)
+
+
+def _model_device(model: torch.nn.Module) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
 
 
 @dataclass(frozen=True)
@@ -107,7 +132,11 @@ def _compute_batch_ssim(
 ) -> tuple[float, int]:
     if window_size <= 0 or window_size % 2 == 0:
         raise ValueError(f"SSIM window_size must be a positive odd integer; got {window_size}")
+    if sigma <= 0.0:
+        raise ValueError(f"SSIM sigma must be > 0; got {sigma}")
     pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
+    if min(pred_4d.shape) <= 0:
+        raise ValueError(f"SSIM inputs must be non-empty; got shape {tuple(pred_4d.shape)}")
     x = pred_4d.detach().float().clamp(0.0, 1.0)
     y = target_4d.detach().float().clamp(0.0, 1.0)
     _, c, h, w = x.shape
@@ -116,29 +145,31 @@ def _compute_batch_ssim(
     if eff_k % 2 == 0:
         eff_k = max(1, eff_k - 1)
     pad = eff_k // 2
-    if pad > 0:
-        pad_mode = "reflect" if (h > pad and w > pad) else "replicate"
-        x = F.pad(x, (pad, pad, pad, pad), mode=pad_mode)
-        y = F.pad(y, (pad, pad, pad, pad), mode=pad_mode)
 
-    kernel = _gaussian_window_2d(eff_k, sigma, c, x.device)
-    mu_x = F.conv2d(x, kernel, padding=0, groups=c)
-    mu_y = F.conv2d(y, kernel, padding=0, groups=c)
+    with torch.amp.autocast(x.device.type, enabled=False):
+        if pad > 0:
+            pad_mode = "reflect" if (h > pad and w > pad) else "replicate"
+            x = F.pad(x, (pad, pad, pad, pad), mode=pad_mode)
+            y = F.pad(y, (pad, pad, pad, pad), mode=pad_mode)
 
-    mu_x2 = mu_x.square()
-    mu_y2 = mu_y.square()
-    mu_xy = mu_x * mu_y
+        kernel = _gaussian_window_2d(eff_k, sigma, c, x.device)
+        mu_x = F.conv2d(x, kernel, padding=0, groups=c)
+        mu_y = F.conv2d(y, kernel, padding=0, groups=c)
 
-    sigma_x2 = F.conv2d(x * x, kernel, padding=0, groups=c) - mu_x2
-    sigma_y2 = F.conv2d(y * y, kernel, padding=0, groups=c) - mu_y2
-    sigma_xy = F.conv2d(x * y, kernel, padding=0, groups=c) - mu_xy
+        mu_x2 = mu_x.square()
+        mu_y2 = mu_y.square()
+        mu_xy = mu_x * mu_y
 
-    c1 = 0.01**2
-    c2 = 0.03**2
-    num = (2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)
-    den = (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
-    ssim_map = num / den.clamp_min(1e-12)
-    per_frame = ssim_map.mean(dim=(-3, -2, -1))
+        sigma_x2 = (F.conv2d(x * x, kernel, padding=0, groups=c) - mu_x2).clamp_min(0.0)
+        sigma_y2 = (F.conv2d(y * y, kernel, padding=0, groups=c) - mu_y2).clamp_min(0.0)
+        sigma_xy = F.conv2d(x * y, kernel, padding=0, groups=c) - mu_xy
+
+        c1 = 0.01**2
+        c2 = 0.03**2
+        num = (2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
+        ssim_map = num / den.clamp_min(1e-12)
+        per_frame = ssim_map.mean(dim=(-3, -2, -1))
     return float(per_frame.sum().item()), int(per_frame.numel())
 
 
@@ -186,8 +217,10 @@ def compute_temporal_flicker_error(pred_seq: torch.Tensor, target_seq: torch.Ten
             f"Expected 4D (T,3,H,W) or 5D (B,T,3,H,W) sequence; got {tuple(pred_seq.shape)}"
         )
 
-    if p.shape[1] < 2 or p.shape[2] != 3:
-        raise ValueError(f"Sequence must have >= 2 frames and 3 channels; got {tuple(p.shape)}")
+    if p.shape[0] <= 0 or p.shape[1] < 2 or p.shape[2] != 3 or p.shape[3] <= 0 or p.shape[4] <= 0:
+        raise ValueError(
+            f"Sequence must be non-empty with >= 2 frames and 3 channels; got {tuple(p.shape)}"
+        )
 
     p_f = p.detach().float().clamp(0.0, 1.0)
     g_f = g.detach().float().clamp(0.0, 1.0)
@@ -211,27 +244,27 @@ def profile_model(
     if iters <= 0:
         raise ValueError(f"iters must be positive; got {iters}")
 
+    orig_device = _model_device(model)
     dev = resolve_device(device)
     model_was_training = model.training
-    model = model.to(dev).eval()
+    moved = dev != orig_device
+    if moved:
+        model = model.to(dev)
+    model.eval()
     dtype = resolve_amp_dtype(amp_dtype, dev)
     h, w = int(hw[0]), int(hw[1])
 
-    params = count_parameters(model)
+    params = count_parameters(model, trainable_only=False)
     macs = estimate_macs(model, height=h, width=w, device=dev)
 
     anchors = torch.rand(1, model.context_frames, 3, h, w, device=dev)
     padded, _ = pad_to_multiple(anchors, multiple=64)
-    autocast_ctx = (
-        torch.amp.autocast("cuda", dtype=dtype)
-        if dev.type == "cuda" and dtype != torch.float32
-        else contextlib.nullcontext()
-    )
+    del anchors
 
     try:
         with torch.inference_mode():
             for _ in range(max(0, warmup)):
-                with autocast_ctx:
+                with autocast_context(dev, dtype):
                     _ = model.predict_interval(padded)
 
             if dev.type == "cuda":
@@ -240,23 +273,26 @@ def profile_model(
 
             t0 = time.perf_counter()
             for _ in range(iters):
-                with autocast_ctx:
+                with autocast_context(dev, dtype):
                     _ = model.predict_interval(padded)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             elapsed = time.perf_counter() - t0
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(dev) / (1024**2)) if dev.type == "cuda" else 0.0
+        )
     finally:
+        del padded
         if model_was_training:
             model.train()
+        if moved:
+            model.to(orig_device)
 
-    peak_vram_mb = (
-        float(torch.cuda.max_memory_allocated(dev) / (1024**2)) if dev.type == "cuda" else 0.0
-    )
     latency_ms = (elapsed / float(iters)) * 1000.0
     sec_per_interval = max(elapsed / float(iters), 1e-9)
 
     return ModelProfile(
-        arch=str(getattr(model, "arch", type(model).__name__)),
+        arch=_model_arch_name(model),
         context_frames=int(model.context_frames),
         params=params,
         params_m=params / 1e6,
@@ -308,11 +344,6 @@ def evaluate_checkpoint(
     )
 
     lpips_fn = PerceptualLoss(net=lpips_net).to(dev)
-    autocast_ctx = (
-        torch.amp.autocast("cuda", dtype=dtype)
-        if dev.type == "cuda" and dtype != torch.float32
-        else contextlib.nullcontext()
-    )
 
     psnr_sum = 0.0
     ssim_sum = 0.0
@@ -331,10 +362,12 @@ def evaluate_checkpoint(
                 bsz = int(anchors.shape[0])
 
                 padded, orig_hw = pad_to_multiple(anchors, multiple=64)
-                with autocast_ctx:
+                with autocast_context(dev, dtype):
                     pred = model.predict_interval(padded).frames
+                del padded
                 pred = unpad(pred, orig_hw).float().clamp(0.0, 1.0)
                 targets_f = targets.float().clamp(0.0, 1.0)
+                del targets
 
                 b_psnr, b_cnt = compute_batch_psnr(pred, targets_f)
                 b_ssim, _ = _compute_batch_ssim(pred, targets_f)
@@ -346,9 +379,11 @@ def evaluate_checkpoint(
                 ) / float(n_steps)
 
                 i0, i1 = extract_central_pair(anchors.float().clamp(0.0, 1.0))
+                del anchors
                 pred_seq = torch.cat([i0.unsqueeze(1), pred, i1.unsqueeze(1)], dim=1)
                 gt_seq = torch.cat([i0.unsqueeze(1), targets_f, i1.unsqueeze(1)], dim=1)
                 b_flicker = compute_temporal_flicker_error(pred_seq, gt_seq)
+                del i0, i1, pred, targets_f, pred_seq, gt_seq
 
                 psnr_sum += b_psnr
                 ssim_sum += b_ssim
@@ -357,9 +392,7 @@ def evaluate_checkpoint(
                 frame_count += b_cnt
                 sample_count += bsz
     finally:
-        iterator = getattr(loader, "_iterator", None)
-        if iterator is not None and callable(getattr(iterator, "_shutdown_workers", None)):
-            iterator._shutdown_workers()
+        shutdown_dataloader_workers(loader)
         lpips_fn.cpu()
         del lpips_fn
         if dev.type == "cuda":

@@ -16,6 +16,7 @@ from dfg.engine import (
     Trainer,
     VideoSlowMoInferencer,
     build_tile_weight_2d,
+    compute_scene_cut_score,
     compute_tile_grid,
 )
 from dfg.eval import (
@@ -204,6 +205,13 @@ def test_tile_weights_partition_of_unity_and_seamfree_blending() -> None:
     assert tiled.shape == (3, 3, 197, 213)
     assert torch.allclose(tiled, untiled, atol=1e-5)
 
+    with pytest.raises(ValueError, match="tile_overlap"):
+        VideoSlowMoInferencer(model, device="cpu", tile_size=64)
+
+    assert compute_scene_cut_score(torch.zeros(3, 16, 16), torch.ones(3, 16, 16)) == pytest.approx(
+        1.0, abs=1e-6
+    )
+
 
 @pytest.mark.parametrize("context_frames", [2, 4])
 def test_4n_minus_3_counts_and_scene_cut_suppression(context_frames: int) -> None:
@@ -273,6 +281,12 @@ def test_metrics_profiler_and_checkpoint_evaluation(tmp_path: Path) -> None:
     assert compute_ssim(x, x) == pytest.approx(1.0, abs=1e-6)
     assert compute_ssim(x, y) < 0.99
     assert compute_ssim(x, 1.0 - x) < 0.25
+    if torch.cuda.is_available():
+        const_a = torch.full((1, 3, 64, 64), 0.9, device="cuda")
+        const_b = torch.full((1, 3, 64, 64), 0.8, device="cuda")
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ssim_amp = compute_ssim(const_a, const_b)
+        assert 0.9 < ssim_amp <= 1.0
 
     lp_same = compute_lpips(x, x, net="alex")
     lp_diff = compute_lpips(x, y, net="alex")
@@ -287,6 +301,7 @@ def test_metrics_profiler_and_checkpoint_evaluation(tmp_path: Path) -> None:
 
     model = build_model("flavr", context_frames=2)
     prof = profile_model(model, hw=(128, 128), warmup=1, iters=3)
+    assert prof.arch == "flavr"
     assert 8.5 <= prof.params_m <= 12.0
     assert prof.macs > 0
     assert prof.output_fps_4x > 0.0
@@ -330,6 +345,7 @@ def test_metrics_profiler_and_checkpoint_evaluation(tmp_path: Path) -> None:
     )
     assert metrics.arch == "ifnet"
     assert metrics.context_frames == 2
+    assert 8.5 <= metrics.params_m <= 12.0
     assert metrics.psnr > 0.0
     assert 0.0 <= metrics.ssim <= 1.0
     assert metrics.lpips >= 0.0
@@ -370,6 +386,11 @@ def test_visualizers_flow_heatmap_grid_and_reports(tmp_path: Path) -> None:
     )
     assert probe_video(flow_mp4).nb_frames == 4 * 6 - 3
     assert mask_mp4 is not None and probe_video(mask_mp4).nb_frames == 4 * 6 - 3
+
+    bad_flow = tmp_path / "should_not_exist.mp4"
+    with pytest.raises(ValueError, match="FLAVRNet"):
+        render_flow_video(build_model("flavr", context_frames=2), in_mp4, bad_flow)
+    assert not bad_flow.exists()
 
     # Multi-panel comparison grid & error heatmap MP4.
     grid_mp4 = render_comparison_grid_video(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dfg.engine.inferencer import (
     InterpolationResult,
     VideoSlowMoInferencer,
+    autocast_context,
     build_tile_weight_2d,
     compute_scene_cut_score,
     compute_tile_grid,
@@ -19,6 +20,7 @@ __all__ = [
     "TrainResult",
     "Trainer",
     "VideoSlowMoInferencer",
+    "autocast_context",
     "build_tile_weight_2d",
     "compute_scene_cut_score",
     "compute_tile_grid",

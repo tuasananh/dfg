@@ -118,8 +118,11 @@ def run_ffprobe_raw(
         raise RuntimeError(f"Invalid JSON from ffprobe: {exc}") from exc
 
     streams = payload.get("streams") or []
-    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    if video_stream is None or not isinstance(video_stream, dict):
+    video_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+        None,
+    )
+    if video_stream is None:
         raise ValueError(f"No video stream found in {video_path}")
 
     has_audio = any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams)
@@ -203,10 +206,11 @@ class _FFmpegProcess:
 
     def _drain_stderr(self) -> None:
         try:
-            for chunk in iter(lambda: self._stderr_pipe.read(4096), b""):
-                self._stderr_chunks.append(chunk)
+            with contextlib.suppress(OSError, ValueError):
+                for chunk in iter(lambda: self._stderr_pipe.read(4096), b""):
+                    self._stderr_chunks.append(chunk)
         finally:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
                 self._stderr_pipe.close()
 
     def finish(self, *, terminate_if_alive: bool = False) -> tuple[int, str]:
@@ -221,7 +225,8 @@ class _FFmpegProcess:
         else:
             self.proc.wait()
         self._drain_thread.join(timeout=2.0)
-        stderr_text = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
+        chunks = list(self._stderr_chunks)
+        stderr_text = b"".join(chunks).decode("utf-8", errors="replace").strip()
         return int(self.proc.returncode or 0), stderr_text
 
 
@@ -294,6 +299,7 @@ class VideoFrameReader:
             "ffmpeg",
             "-v",
             "error",
+            "-noautorotate",
             "-i",
             str(self.meta.path),
             "-f",
@@ -310,6 +316,8 @@ class VideoFrameReader:
         )
 
     def __iter__(self) -> Iterator[np.ndarray]:
+        if self._closed:
+            raise RuntimeError("Cannot iterate over a closed VideoFrameReader")
         if self._iterated:
             raise RuntimeError("VideoFrameReader cannot be iterated multiple times")
         self._iterated = True
@@ -318,25 +326,30 @@ class VideoFrameReader:
         assert self._ff is not None and self._ff.proc.stdout is not None
         h, w = self.meta.height, self.meta.width
         stdout = self._ff.proc.stdout
+        failed_in_loop = False
 
-        while True:
-            raw = stdout.read(self._frame_bytes)
-            if not raw:
-                self._eof_reached = True
-                break
-            if len(raw) != self._frame_bytes:
-                raise RuntimeError(
-                    f"Truncated frame in ffmpeg decode stream for {self.meta.path}: "
-                    f"expected {self._frame_bytes} bytes, got {len(raw)}"
-                )
-            self.frames_read += 1
-            arr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
-            if self.as_float:
-                yield arr.astype(np.float32) / 255.0
-            else:
-                yield arr
-
-        self.close(raise_on_error=True)
+        try:
+            while True:
+                raw = stdout.read(self._frame_bytes)
+                if not raw:
+                    self._eof_reached = True
+                    break
+                if len(raw) != self._frame_bytes:
+                    raise RuntimeError(
+                        f"Truncated frame in ffmpeg decode stream for {self.meta.path}: "
+                        f"expected {self._frame_bytes} bytes, got {len(raw)}"
+                    )
+                self.frames_read += 1
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
+                if self.as_float:
+                    yield arr.astype(np.float32) / 255.0
+                else:
+                    yield arr
+        except BaseException:
+            failed_in_loop = True
+            raise
+        finally:
+            self.close(raise_on_error=(not failed_in_loop and self._eof_reached))
 
     def close(self, *, raise_on_error: bool = False) -> None:
         """Close subprocess pipes and wait for ffmpeg exit."""
@@ -347,7 +360,8 @@ class VideoFrameReader:
         if ff is None:
             return
         if ff.proc.stdout is not None and not ff.proc.stdout.closed:
-            ff.proc.stdout.close()
+            with contextlib.suppress(OSError, ValueError):
+                ff.proc.stdout.close()
         rc, err_msg = ff.finish(terminate_if_alive=not self._eof_reached)
         if raise_on_error and rc != 0:
             raise RuntimeError(
@@ -389,6 +403,10 @@ class VideoFrameWriter:
         self.crf = int(crf)
         self.pix_fmt = pix_fmt
         self.preset = preset
+        needs_even_pad = self.pix_fmt in {"yuv420p", "yuvj420p", "yuv420p10le", "nv12"}
+        self._needs_even_pad = needs_even_pad and (self.width % 2 != 0 or self.height % 2 != 0)
+        self.encoded_width = self.width + (self.width % 2 if needs_even_pad else 0)
+        self.encoded_height = self.height + (self.height % 2 if needs_even_pad else 0)
         self.audio_source = Path(audio_source) if audio_source is not None else None
         self.audio_tempo = audio_tempo
         self.frames_written = 0
@@ -413,7 +431,7 @@ class VideoFrameWriter:
 
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        fps_str = f"{self.fps:.6f}".rstrip("0").rstrip(".") or "30"
+        fps_str = f"{self.fps:.8g}"
         cmd = [
             "ffmpeg",
             "-y",
@@ -434,7 +452,7 @@ class VideoFrameWriter:
         if attach_audio and self.audio_source is not None:
             cmd.extend(["-i", str(self.audio_source), "-map", "0:v:0", "-map", "1:a:0"])
 
-        if self.pix_fmt == "yuv420p" and (self.width % 2 != 0 or self.height % 2 != 0):
+        if self._needs_even_pad:
             cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
 
         quality_flag = "-cq" if self.codec == "h264_nvenc" else "-crf"
@@ -490,13 +508,20 @@ class VideoFrameWriter:
         ff = self._ff
         if ff is None:
             return
+        if not raise_on_error:
+            if ff.proc.stdin is not None and not ff.proc.stdin.closed:
+                with contextlib.suppress(OSError, ValueError):
+                    ff.proc.stdin.close()
+            ff.finish(terminate_if_alive=True)
+            return
+
         if ff.proc.stdin is not None and not ff.proc.stdin.closed:
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                 ff.proc.stdin.flush()
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                 ff.proc.stdin.close()
-        rc, err_msg = ff.finish(terminate_if_alive=not raise_on_error)
-        if raise_on_error and rc != 0:
+        rc, err_msg = ff.finish(terminate_if_alive=False)
+        if rc != 0:
             raise RuntimeError(
                 f"ffmpeg encode failed with exit code {rc} for {self.output_path}: {err_msg}"
             )
