@@ -287,6 +287,7 @@ def train(
     ] = False,
 ) -> None:
     """Train FLAVR, IFNet, or EMA-VFI from a YAML config with AMP bf16 and checkpoints."""
+    from dfg.config import load_config
     from dfg.engine import train_from_config
 
     _require_file(config, "Config")
@@ -303,6 +304,15 @@ def train(
         manifest=manifest,
         patch_size=patch_size,
     )
+    if epochs is not None and "train.warmup_epochs" not in overrides:
+        base_cfg = load_config(config)
+        if base_cfg.train.warmup_epochs > epochs:
+            clamped_warmup = max(0, epochs - 1)
+            overrides["train.warmup_epochs"] = clamped_warmup
+            console.print(
+                f"[yellow]Notice:[/yellow] Clamped inherited train.warmup_epochs "
+                f"({base_cfg.train.warmup_epochs} -> {clamped_warmup}) to fit --epochs {epochs}."
+            )
     try:
         result = train_from_config(
             config_path=config,

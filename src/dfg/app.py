@@ -182,7 +182,7 @@ def _resolve_model(
     context_frames: int,
     checkpoint_path: str | Path | None,
     device: torch.device,
-) -> tuple[BaseFrameGenerator, str, str | None]:
+) -> tuple[BaseFrameGenerator, str, str, str | None]:
     """Load checkpoint weights when given, or fall back cleanly to initialized demo weights."""
     ckpt_text = str(checkpoint_path).strip() if checkpoint_path is not None else ""
     if ckpt_text:
@@ -199,7 +199,7 @@ def _resolve_model(
                 f"Loaded checkpoint overrides UI selection ({arch} K={context_frames}) "
                 f"with saved config ({cfg.model.arch} K={cfg.model.context_frames})."
             )
-        return model.eval(), f"checkpoint ({ckpt.name})", mismatch_note
+        return model.eval(), cfg.model.arch, f"checkpoint ({ckpt.name})", mismatch_note
 
     if arch not in SUPPORTED_ARCHS:
         raise gr.Error(f"Unsupported architecture {arch!r}; expected one of {SUPPORTED_ARCHS}.")
@@ -207,7 +207,7 @@ def _resolve_model(
     if k not in VALID_CONTEXT_FRAMES:
         raise gr.Error(f"context_frames must be one of {VALID_CONTEXT_FRAMES}, got {k}.")
     model = build_model(arch=arch, context_frames=k).to(device).eval()
-    return model, "untrained (demo fallback)", None
+    return model, arch, "untrained (demo fallback)", None
 
 
 def _run_model_slowmo(
@@ -237,11 +237,10 @@ def _run_model_slowmo(
 
     model: BaseFrameGenerator | None = None
     try:
-        model, weight_source, mismatch_note = _resolve_model(
+        model, resolved_arch, weight_source, mismatch_note = _resolve_model(
             arch, context_frames, checkpoint_path, device
         )
         params = count_parameters(model, trainable_only=False)
-        resolved_arch = model.arch
         resolved_k = model.context_frames
         inferencer = VideoSlowMoInferencer(
             model,
