@@ -1,0 +1,765 @@
+"""Interactive Gradio 4x slow-motion studio and 3-architecture comparison UI."""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import gc
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import gradio as gr
+import numpy as np
+import torch
+
+from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES
+from dfg.engine import InterpolationResult, VideoSlowMoInferencer, load_model_from_checkpoint
+from dfg.engine.inferencer import resolve_device
+from dfg.eval import render_comparison_grid_video, render_flow_video
+from dfg.models import BaseFrameGenerator, build_model, count_parameters
+from dfg.video import VideoFrameWriter
+
+_ARCH_LABELS: dict[str, str] = {
+    "flavr": "FLAVR (3D U-Net)",
+    "ifnet": "IFNet (Optical Flow)",
+    "emavfi": "EMA-VFI (Hybrid Transformer)",
+}
+_ARCH_SHORT_LABELS: dict[str, str] = {
+    "flavr": "FLAVR",
+    "ifnet": "IFNet",
+    "emavfi": "EMA-VFI",
+}
+_TILE_CHOICES: list[str] = ["auto", "off", "512", "768"]
+_SINGLE_TABLE_HEADERS: list[str] = ["Metric", "Value"]
+_RACE_TABLE_HEADERS: list[str] = [
+    "Architecture",
+    "Context (K)",
+    "Params (M)",
+    "Weights",
+    "In Frames",
+    "Out Frames",
+    "Out FPS",
+    "Scene Cuts",
+    "Tiles/Int",
+    "Latency (s)",
+    "Peak VRAM (MB)",
+]
+
+
+@dataclass(frozen=True)
+class _SingleInferenceArtifact:
+    """Internal result bundle shared between single-model mode and 3-arch race mode."""
+
+    arch: str
+    context_frames: int
+    params: int
+    weight_source: str
+    result: InterpolationResult
+    flow_path: Path | None
+    mismatch_note: str | None = None
+
+
+class DemoSessionManager:
+    """Manages bounded temporary run directories for Gradio without leaking stale artifacts."""
+
+    def __init__(
+        self,
+        workspace_dir: str | Path | None = None,
+        *,
+        max_kept_runs: int = 4,
+    ) -> None:
+        if max_kept_runs < 1:
+            raise ValueError(f"max_kept_runs must be >= 1, got {max_kept_runs}")
+        self.owns_root = workspace_dir is None
+        if workspace_dir is None:
+            self.root_dir = Path(tempfile.mkdtemp(prefix="dfg_demo_"))
+        else:
+            self.root_dir = Path(workspace_dir)
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.max_kept_runs = int(max_kept_runs)
+        self._run_dirs: list[Path] = []
+        self._counter = 0
+        if self.owns_root:
+            atexit.register(self.close)
+
+    def new_run_dir(self, prefix: str = "run") -> Path:
+        """Create a fresh run directory and prune older runs beyond `max_kept_runs`."""
+        self._counter += 1
+        run_dir = self.root_dir / f"{prefix}_{self._counter:04d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self._run_dirs.append(run_dir)
+        while len(self._run_dirs) > self.max_kept_runs:
+            stale = self._run_dirs.pop(0)
+            shutil.rmtree(stale, ignore_errors=True)
+        return run_dir
+
+    def close(self) -> None:
+        """Remove session workspace if owned by this manager, or tracked subdirs otherwise."""
+        if self.owns_root:
+            shutil.rmtree(self.root_dir, ignore_errors=True)
+            self._run_dirs.clear()
+            return
+        for run_dir in self._run_dirs:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        self._run_dirs.clear()
+
+
+def create_demo_sample_video(
+    out_path: str | Path,
+    *,
+    num_frames: int = 17,
+    height: int = 192,
+    width: int = 256,
+    fps: float = 24.0,
+) -> Path:
+    """Generate a deterministic synthetic motion MP4 for quick UI demonstrations."""
+    if num_frames < 5:
+        raise ValueError(f"num_frames must be >= 5 for 4-frame context, got {num_frames}")
+    if height <= 0 or width <= 0 or height % 2 != 0 or width % 2 != 0:
+        raise ValueError(f"height and width must be positive even integers, got {(height, width)}")
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    yy, xx = np.mgrid[0:height, 0:width]
+    grid = (((xx // 24) + (yy // 24)) % 2).astype(np.float32)
+    base_bg = np.stack(
+        [
+            30 + 90 * (xx / max(width - 1, 1)) + 20 * grid,
+            38 + 80 * (yy / max(height - 1, 1)) + 16 * grid,
+            55 + 50 * (1.0 - xx / max(width - 1, 1)) + 24 * grid,
+        ],
+        axis=-1,
+    )
+
+    radius = max(12.0, min(height, width) * 0.11)
+    box_half = max(10, min(height, width) // 10)
+
+    with VideoFrameWriter(dst, width=width, height=height, fps=fps) as writer:
+        for idx in range(num_frames):
+            t = idx / max(num_frames - 1, 1)
+            frame = base_bg.copy()
+
+            cx = width * (0.2 + 0.6 * t)
+            cy = height * (0.5 + 0.22 * np.sin(2.0 * np.pi * t))
+            circle_mask = (xx - cx) ** 2 + (yy - cy) ** 2 <= radius**2
+            frame[circle_mask] = np.array([245.0, 105.0, 65.0], dtype=np.float32)
+
+            bx = int(round(width * (0.78 - 0.56 * t)))
+            by = int(round(height * (0.28 + 0.35 * t)))
+            y0, y1 = max(0, by - box_half), min(height, by + box_half)
+            x0, x1 = max(0, bx - box_half), min(width, bx + box_half)
+            frame[y0:y1, x0:x1] = np.array([65.0, 220.0, 195.0], dtype=np.float32)
+
+            writer.write_frame(np.clip(frame, 0, 255).astype(np.uint8))
+    return dst
+
+
+def _parse_tile_mode(tile_mode: str | int | None) -> int | str | None:
+    """Convert Gradio tiling selector into `VideoSlowMoInferencer.tile_size`."""
+    if tile_mode is None:
+        return None
+    if isinstance(tile_mode, int):
+        if tile_mode <= 0:
+            raise gr.Error(f"Tile size must be positive, got {tile_mode}")
+        return tile_mode
+    key = str(tile_mode).strip().lower()
+    if key in {"", "off", "none", "disabled"}:
+        return None
+    if key == "auto":
+        return "auto"
+    try:
+        parsed = int(key)
+    except ValueError as exc:
+        raise gr.Error(
+            f"Invalid tiling option {tile_mode!r}; use 'auto', 'off', or an integer."
+        ) from exc
+    if parsed <= 0:
+        raise gr.Error(f"Tile size must be positive, got {parsed}")
+    return parsed
+
+
+def _normalize_video_input(video_input: Any) -> Path:
+    """Resolve uploaded video input from Gradio or Python caller and verify existence."""
+    raw_path: str | Path | None = None
+    if isinstance(video_input, (str, Path)):
+        raw_path = video_input
+    elif isinstance(video_input, dict):
+        raw_path = video_input.get("path") or video_input.get("video")
+    if raw_path is None or not str(raw_path).strip():
+        raise gr.Error("Please upload a video or click 'Load Sample Clip' first.")
+    path = Path(raw_path)
+    if not path.is_file():
+        raise gr.Error(f"Input video file does not exist: {path}")
+    return path
+
+
+def _release_model(model: BaseFrameGenerator | None) -> None:
+    """Return model to CPU and release cached CUDA allocations between runs."""
+    if model is not None:
+        with contextlib.suppress(Exception):
+            model.to("cpu")
+        del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _resolve_model(
+    arch: str,
+    context_frames: int,
+    checkpoint_path: str | Path | None,
+    device: torch.device,
+) -> tuple[BaseFrameGenerator, str, str | None]:
+    """Load checkpoint weights when given, or fall back cleanly to initialized demo weights."""
+    ckpt_text = str(checkpoint_path).strip() if checkpoint_path is not None else ""
+    if ckpt_text:
+        ckpt = Path(ckpt_text)
+        if not ckpt.is_file():
+            raise gr.Error(f"Checkpoint file not found: {ckpt}")
+        try:
+            model, cfg = load_model_from_checkpoint(ckpt, device=device)
+        except Exception as exc:
+            raise gr.Error(f"Failed to load checkpoint {ckpt}: {exc}") from exc
+        mismatch_note: str | None = None
+        if cfg.model.arch != arch or cfg.model.context_frames != int(context_frames):
+            mismatch_note = (
+                f"Loaded checkpoint overrides UI selection ({arch} K={context_frames}) "
+                f"with saved config ({cfg.model.arch} K={cfg.model.context_frames})."
+            )
+        return model.eval(), f"checkpoint ({ckpt.name})", mismatch_note
+
+    if arch not in SUPPORTED_ARCHS:
+        raise gr.Error(f"Unsupported architecture {arch!r}; expected one of {SUPPORTED_ARCHS}.")
+    k = int(context_frames)
+    if k not in VALID_CONTEXT_FRAMES:
+        raise gr.Error(f"context_frames must be one of {VALID_CONTEXT_FRAMES}, got {k}.")
+    model = build_model(arch=arch, context_frames=k).to(device).eval()
+    return model, "untrained (demo fallback)", None
+
+
+def _run_model_slowmo(
+    *,
+    input_video: Path,
+    output_video: Path,
+    flow_video: Path | None,
+    arch: str,
+    context_frames: int,
+    checkpoint_path: str | Path | None,
+    tile_mode: str | int | None,
+    enable_scene_cut: bool,
+    scene_threshold: float,
+    slow_audio: bool,
+    output_fps: float | None,
+    render_flow: bool,
+    device: torch.device,
+) -> _SingleInferenceArtifact:
+    """Run one architecture end-to-end on `input_video` and release VRAM immediately after."""
+    tile_size = _parse_tile_mode(tile_mode)
+    threshold = float(scene_threshold) if enable_scene_cut else None
+    fps_override = float(output_fps) if output_fps is not None and float(output_fps) > 0.0 else None
+    amp_dtype = "bf16" if device.type == "cuda" else "fp32"
+
+    model: BaseFrameGenerator | None = None
+    try:
+        model, weight_source, mismatch_note = _resolve_model(
+            arch, context_frames, checkpoint_path, device
+        )
+        params = count_parameters(model, trainable_only=False)
+        resolved_arch = model.arch
+        resolved_k = model.context_frames
+        inferencer = VideoSlowMoInferencer(
+            model,
+            device=device,
+            amp_dtype=amp_dtype,
+            tile_size=tile_size,
+            scene_threshold=threshold,
+        )
+        result = inferencer.interpolate_video(
+            input_video,
+            output_video,
+            output_fps=fps_override,
+            slow_audio=bool(slow_audio),
+        )
+        flow_out: Path | None = None
+        if render_flow and flow_video is not None and type(model).__name__ != "FLAVRNet":
+            flow_out, _ = render_flow_video(
+                model,
+                input_video,
+                flow_video,
+                device=device,
+                amp_dtype=amp_dtype,
+                sync_4x=True,
+            )
+        return _SingleInferenceArtifact(
+            arch=resolved_arch,
+            context_frames=resolved_k,
+            params=params,
+            weight_source=weight_source,
+            result=result,
+            flow_path=flow_out,
+            mismatch_note=mismatch_note,
+        )
+    finally:
+        _release_model(model)
+
+
+def run_single_slowmo(
+    video_input: Any,
+    *,
+    arch: str = "ifnet",
+    context_frames: int = 4,
+    checkpoint_path: str | Path | None = None,
+    tile_mode: str | int | None = "auto",
+    enable_scene_cut: bool = True,
+    scene_threshold: float = 0.35,
+    slow_audio: bool = False,
+    output_fps: float = 0.0,
+    render_flow: bool = True,
+    session_manager: DemoSessionManager | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[str, str | None, str, list[list[Any]]]:
+    """Generate a 4x slow-motion MP4 (+ optional optical flow MP4) for one model."""
+    src_video = _normalize_video_input(video_input)
+    manager = session_manager or DemoSessionManager(max_kept_runs=2)
+    run_dir = manager.new_run_dir("single")
+    dev = resolve_device(device)
+
+    out_video = run_dir / f"slowmo_{arch}_k{int(context_frames)}.mp4"
+    flow_video = run_dir / f"flow_{arch}_k{int(context_frames)}.mp4"
+    artifact = _run_model_slowmo(
+        input_video=src_video,
+        output_video=out_video,
+        flow_video=flow_video,
+        arch=arch,
+        context_frames=int(context_frames),
+        checkpoint_path=checkpoint_path,
+        tile_mode=tile_mode,
+        enable_scene_cut=enable_scene_cut,
+        scene_threshold=scene_threshold,
+        slow_audio=slow_audio,
+        output_fps=output_fps,
+        render_flow=render_flow,
+        device=dev,
+    )
+
+    res = artifact.result
+    notes = [
+        f"**Completed 4x slow-mo** with `{_ARCH_LABELS.get(artifact.arch, artifact.arch)}` (`K={artifact.context_frames}`).",
+        f"- **Weights**: `{artifact.weight_source}` | **Device**: `{dev}`",
+        f"- **Frames**: `{res.input_frames}` -> `{res.output_frames}` at `{res.output_fps:.2f} fps`",
+    ]
+    if artifact.weight_source.startswith("untrained"):
+        notes.append(
+            "- *Notice*: No checkpoint provided; random-init weights demonstrate pipeline shape and latency only."
+        )
+    if artifact.mismatch_note:
+        notes.append(f"- *Note*: {artifact.mismatch_note}")
+    if render_flow and artifact.flow_path is None:
+        notes.append(
+            "- *Flow View*: FLAVR is flow-free (3D U-Net), so optical flow visualization is omitted."
+        )
+
+    rows = [
+        ["Architecture", f"{artifact.arch} (K={artifact.context_frames})"],
+        ["Parameters", f"{artifact.params / 1e6:.3f}M"],
+        ["Weights", artifact.weight_source],
+        ["Resolution", f"{res.width}x{res.height}"],
+        ["Frames (In -> Out)", f"{res.input_frames} -> {res.output_frames}"],
+        ["FPS (In -> Out)", f"{res.input_fps:.2f} -> {res.output_fps:.2f}"],
+        ["Scene Cuts", str(res.scene_cuts)],
+        ["Tiles / Interval", str(res.tiles_per_interval)],
+        ["Elapsed (s)", f"{res.elapsed_sec:.2f}"],
+        ["Peak VRAM (MB)", f"{res.peak_vram_mb:.1f}"],
+    ]
+    return (
+        str(res.output_path),
+        str(artifact.flow_path) if artifact.flow_path is not None else None,
+        "\n".join(notes),
+        rows,
+    )
+
+
+def run_architecture_race(
+    video_input: Any,
+    *,
+    context_frames: int = 4,
+    checkpoint_map: dict[str, str | Path | None] | None = None,
+    tile_mode: str | int | None = "auto",
+    enable_scene_cut: bool = True,
+    scene_threshold: float = 0.35,
+    slow_audio: bool = False,
+    output_fps: float = 0.0,
+    session_manager: DemoSessionManager | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[str, str, list[list[Any]]]:
+    """Run FLAVR, IFNet, and EMA-VFI sequentially on the same input clip and build a grid MP4."""
+    src_video = _normalize_video_input(video_input)
+    k = int(context_frames)
+    if k not in VALID_CONTEXT_FRAMES:
+        raise gr.Error(f"context_frames must be one of {VALID_CONTEXT_FRAMES}, got {k}.")
+
+    manager = session_manager or DemoSessionManager(max_kept_runs=2)
+    run_dir = manager.new_run_dir("race")
+    dev = resolve_device(device)
+    ckpts = checkpoint_map or {}
+
+    panel_videos: dict[str, Path] = {}
+    rows: list[list[Any]] = []
+    notes: list[str] = [f"**3-Architecture Race** (`K={k}` on `{dev}`):"]
+
+    for arch in SUPPORTED_ARCHS:
+        panel_out = run_dir / f"race_{arch}_k{k}.mp4"
+        artifact = _run_model_slowmo(
+            input_video=src_video,
+            output_video=panel_out,
+            flow_video=None,
+            arch=arch,
+            context_frames=k,
+            checkpoint_path=ckpts.get(arch),
+            tile_mode=tile_mode,
+            enable_scene_cut=enable_scene_cut,
+            scene_threshold=scene_threshold,
+            slow_audio=slow_audio,
+            output_fps=output_fps,
+            render_flow=False,
+            device=dev,
+        )
+        res = artifact.result
+        label = _ARCH_SHORT_LABELS.get(artifact.arch, artifact.arch.upper())
+        panel_videos[label] = res.output_path
+        rows.append(
+            [
+                label,
+                artifact.context_frames,
+                round(artifact.params / 1e6, 3),
+                artifact.weight_source,
+                res.input_frames,
+                res.output_frames,
+                round(res.output_fps, 2),
+                res.scene_cuts,
+                res.tiles_per_interval,
+                round(res.elapsed_sec, 2),
+                round(res.peak_vram_mb, 1),
+            ]
+        )
+        if artifact.mismatch_note:
+            notes.append(f"- `{label}`: {artifact.mismatch_note}")
+
+    grid_out = render_comparison_grid_video(
+        panel_videos,
+        run_dir / f"race_comparison_grid_k{k}.mp4",
+    )
+    if any(str(row[3]).startswith("untrained") for row in rows):
+        notes.append("- *Notice*: Models without checkpoints used random-init demo weights.")
+    return str(grid_out), "\n".join(notes), rows
+
+
+def discover_default_checkpoints(
+    runs_dir: str | Path = "runs",
+    *,
+    context_frames: int = 4,
+) -> tuple[str, str, str]:
+    """Scan `runs/` for `best_psnr.pt` (fallback `last.pt`) matching each architecture."""
+    base = Path(runs_dir)
+    resolved: list[str] = []
+    for arch in SUPPORTED_ARCHS:
+        found = ""
+        if base.is_dir():
+            preferred = base / f"{arch}_k{context_frames}"
+            candidates = [preferred] if preferred.is_dir() else []
+            candidates.extend(sorted(p for p in base.glob(f"*{arch}*") if p.is_dir()))
+            for folder in candidates:
+                for name in ("best_psnr.pt", "best_lpips.pt", "last.pt"):
+                    ckpt = folder / name
+                    if ckpt.is_file():
+                        found = str(ckpt)
+                        break
+                if found:
+                    break
+        resolved.append(found)
+    return resolved[0], resolved[1], resolved[2]
+
+
+def build_demo(
+    default_checkpoint: str | Path | None = None,
+    workspace_dir: str | Path | None = None,
+) -> gr.Blocks:
+    """Construct the interactive Gradio 6 Blocks application for 4x VFI."""
+    session_manager = DemoSessionManager(workspace_dir=workspace_dir)
+    default_ckpt_str = str(default_checkpoint) if default_checkpoint else ""
+    default_race_ckpts = {"flavr": "", "ifnet": "", "emavfi": ""}
+    if default_ckpt_str and Path(default_ckpt_str).is_file():
+        lower = Path(default_ckpt_str).name.lower() + str(Path(default_ckpt_str).parent).lower()
+        for arch in SUPPORTED_ARCHS:
+            if arch in lower:
+                default_race_ckpts[arch] = default_ckpt_str
+
+    def _on_load_sample() -> str:
+        run_dir = session_manager.new_run_dir("sample")
+        return str(create_demo_sample_video(run_dir / "sample_motion.mp4"))
+
+    def _on_single_run(
+        video_in: Any,
+        arch: str,
+        k: int,
+        ckpt: str,
+        tile_mode: str,
+        scene_cut: bool,
+        scene_thresh: float,
+        slow_audio: bool,
+        out_fps: float,
+        show_flow: bool,
+    ) -> tuple[str, str | None, str, list[list[Any]]]:
+        return run_single_slowmo(
+            video_in,
+            arch=arch,
+            context_frames=int(k),
+            checkpoint_path=ckpt,
+            tile_mode=tile_mode,
+            enable_scene_cut=scene_cut,
+            scene_threshold=scene_thresh,
+            slow_audio=slow_audio,
+            output_fps=out_fps,
+            render_flow=show_flow,
+            session_manager=session_manager,
+        )
+
+    def _on_race_run(
+        video_in: Any,
+        k: int,
+        flavr_ckpt: str,
+        ifnet_ckpt: str,
+        emavfi_ckpt: str,
+        tile_mode: str,
+        scene_cut: bool,
+        scene_thresh: float,
+        slow_audio: bool,
+        out_fps: float,
+    ) -> tuple[str, str, list[list[Any]]]:
+        return run_architecture_race(
+            video_in,
+            context_frames=int(k),
+            checkpoint_map={"flavr": flavr_ckpt, "ifnet": ifnet_ckpt, "emavfi": emavfi_ckpt},
+            tile_mode=tile_mode,
+            enable_scene_cut=scene_cut,
+            scene_threshold=scene_thresh,
+            slow_audio=slow_audio,
+            output_fps=out_fps,
+            session_manager=session_manager,
+        )
+
+    with gr.Blocks(title="Deep Frame Generation (dfg) — 4x Slow-Mo Studio") as demo:
+        gr.Markdown(
+            "# Deep Frame Generation (`dfg`) — 4x Slow-Motion VFI Studio\n"
+            "Compare **FLAVR** (3D U-Net), **IFNet** (Coarse-to-Fine Optical Flow), and "
+            "**EMA-VFI** (Hybrid Cross-Frame Attention Transformer) at 4x slow-motion."
+        )
+
+        with gr.Tabs():
+            with gr.Tab("Single Model 4x Slow-Mo"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        s_video_in = gr.Video(
+                            label="Input Video Clip",
+                            sources=["upload"],
+                            include_audio=True,
+                        )
+                        s_sample_btn = gr.Button("Load Sample Motion Clip", variant="secondary")
+                        s_arch = gr.Dropdown(
+                            choices=list(SUPPORTED_ARCHS),
+                            value="ifnet",
+                            label="Architecture",
+                        )
+                        s_k = gr.Radio(
+                            choices=list(VALID_CONTEXT_FRAMES),
+                            value=4,
+                            label="Context Frames (K)",
+                        )
+                        s_ckpt = gr.Textbox(
+                            value=default_ckpt_str,
+                            label="Checkpoint Path (optional; blank uses untrained demo weights)",
+                            placeholder="runs/ifnet_k4/best_psnr.pt",
+                        )
+                        with gr.Row():
+                            s_tile = gr.Dropdown(
+                                choices=_TILE_CHOICES,
+                                value="auto",
+                                label="Spatial Tiling",
+                            )
+                            s_fps = gr.Number(
+                                value=0.0,
+                                label="Output FPS (0 = keep input FPS for 4x slow-mo)",
+                                precision=2,
+                            )
+                        with gr.Row():
+                            s_scene_cut = gr.Checkbox(value=True, label="Enable Scene-Cut Reset")
+                            s_scene_thresh = gr.Slider(
+                                minimum=0.05,
+                                maximum=0.95,
+                                step=0.05,
+                                value=0.35,
+                                label="Scene-Cut Threshold",
+                            )
+                        with gr.Row():
+                            s_slow_audio = gr.Checkbox(value=False, label="Slow Audio 0.25x")
+                            s_render_flow = gr.Checkbox(
+                                value=True, label="Render HSV Flow (IFNet/EMA-VFI)"
+                            )
+                        s_run_btn = gr.Button("Generate 4x Slow-Mo", variant="primary")
+
+                    with gr.Column(scale=1):
+                        s_video_out = gr.Video(label="4x Slow-Motion Output", include_audio=True)
+                        s_flow_out = gr.Video(
+                            label="Bidirectional Optical Flow (HSV)", include_audio=False
+                        )
+                        s_status = gr.Markdown(
+                            "Upload a clip or load the sample clip to run 4x interpolation."
+                        )
+                        s_table = gr.Dataframe(
+                            headers=_SINGLE_TABLE_HEADERS,
+                            datatype="str",
+                            interactive=False,
+                            wrap=True,
+                            label="Run Telemetry",
+                        )
+
+                s_sample_btn.click(fn=_on_load_sample, outputs=[s_video_in])
+                s_run_btn.click(
+                    fn=_on_single_run,
+                    inputs=[
+                        s_video_in,
+                        s_arch,
+                        s_k,
+                        s_ckpt,
+                        s_tile,
+                        s_scene_cut,
+                        s_scene_thresh,
+                        s_slow_audio,
+                        s_fps,
+                        s_render_flow,
+                    ],
+                    outputs=[s_video_out, s_flow_out, s_status, s_table],
+                )
+
+            with gr.Tab("Architecture Race (FLAVR vs IFNet vs EMA-VFI)"):
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        r_video_in = gr.Video(
+                            label="Shared Input Video Clip",
+                            sources=["upload"],
+                            include_audio=True,
+                        )
+                        with gr.Row():
+                            r_sample_btn = gr.Button("Load Sample Motion Clip", variant="secondary")
+                            r_discover_btn = gr.Button("Auto-fill from runs/", variant="secondary")
+                        r_k = gr.Radio(
+                            choices=list(VALID_CONTEXT_FRAMES),
+                            value=4,
+                            label="Context Frames (K)",
+                        )
+                        r_flavr_ckpt = gr.Textbox(
+                            value=default_race_ckpts["flavr"],
+                            label="FLAVR Checkpoint (optional)",
+                            placeholder="runs/flavr_k4/best_psnr.pt",
+                        )
+                        r_ifnet_ckpt = gr.Textbox(
+                            value=default_race_ckpts["ifnet"],
+                            label="IFNet Checkpoint (optional)",
+                            placeholder="runs/ifnet_k4/best_psnr.pt",
+                        )
+                        r_emavfi_ckpt = gr.Textbox(
+                            value=default_race_ckpts["emavfi"],
+                            label="EMA-VFI Checkpoint (optional)",
+                            placeholder="runs/emavfi_k4/best_psnr.pt",
+                        )
+                        with gr.Row():
+                            r_tile = gr.Dropdown(
+                                choices=_TILE_CHOICES,
+                                value="auto",
+                                label="Spatial Tiling",
+                            )
+                            r_fps = gr.Number(
+                                value=0.0,
+                                label="Output FPS (0 = keep input FPS for 4x slow-mo)",
+                                precision=2,
+                            )
+                        with gr.Row():
+                            r_scene_cut = gr.Checkbox(value=True, label="Enable Scene-Cut Reset")
+                            r_scene_thresh = gr.Slider(
+                                minimum=0.05,
+                                maximum=0.95,
+                                step=0.05,
+                                value=0.35,
+                                label="Scene-Cut Threshold",
+                            )
+                        r_slow_audio = gr.Checkbox(value=False, label="Slow Audio 0.25x")
+                        r_run_btn = gr.Button("Run 3-Architecture Race", variant="primary")
+
+                    with gr.Column(scale=1):
+                        r_grid_out = gr.Video(
+                            label="Synchronized 3-Model Comparison Grid", include_audio=True
+                        )
+                        r_status = gr.Markdown(
+                            "Run all 3 architectures sequentially and inspect the side-by-side output."
+                        )
+                        r_table = gr.Dataframe(
+                            headers=_RACE_TABLE_HEADERS,
+                            datatype="str",
+                            interactive=False,
+                            wrap=True,
+                            label="Architecture Telemetry Comparison",
+                        )
+
+                r_sample_btn.click(fn=_on_load_sample, outputs=[r_video_in])
+                r_discover_btn.click(
+                    fn=lambda k: discover_default_checkpoints("runs", context_frames=int(k)),
+                    inputs=[r_k],
+                    outputs=[r_flavr_ckpt, r_ifnet_ckpt, r_emavfi_ckpt],
+                )
+                r_run_btn.click(
+                    fn=_on_race_run,
+                    inputs=[
+                        r_video_in,
+                        r_k,
+                        r_flavr_ckpt,
+                        r_ifnet_ckpt,
+                        r_emavfi_ckpt,
+                        r_tile,
+                        r_scene_cut,
+                        r_scene_thresh,
+                        r_slow_audio,
+                        r_fps,
+                    ],
+                    outputs=[r_grid_out, r_status, r_table],
+                )
+
+    demo.dfg_session_manager = session_manager  # type: ignore[attr-defined]
+    return demo
+
+
+def launch_demo(
+    *,
+    default_checkpoint: str | Path | None = None,
+    server_name: str = "127.0.0.1",
+    server_port: int = 7860,
+    share: bool = False,
+    quiet: bool = False,
+    prevent_thread_lock: bool = False,
+    workspace_dir: str | Path | None = None,
+) -> tuple[Any, str, str]:
+    """Build and launch the Gradio 6 demo server cleanly."""
+    demo = build_demo(default_checkpoint=default_checkpoint, workspace_dir=workspace_dir)
+    session_manager: DemoSessionManager = demo.dfg_session_manager  # type: ignore[attr-defined]
+    return demo.launch(
+        server_name=server_name,
+        server_port=server_port,
+        share=share,
+        quiet=quiet,
+        prevent_thread_lock=prevent_thread_lock,
+        theme=gr.themes.Soft(),
+        allowed_paths=[str(session_manager.root_dir)],
+    )
