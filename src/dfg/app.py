@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import contextlib
-import gc
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -16,7 +14,13 @@ import numpy as np
 import torch
 
 from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES
-from dfg.engine import InterpolationResult, VideoSlowMoInferencer, load_model_from_checkpoint
+from dfg.engine import (
+    InterpolationResult,
+    VideoSlowMoInferencer,
+    load_model_from_checkpoint,
+    parse_tile_size,
+    release_model,
+)
 from dfg.engine.inferencer import resolve_device
 from dfg.eval import render_comparison_grid_video, render_flow_video
 from dfg.models import BaseFrameGenerator, build_model, count_parameters
@@ -158,30 +162,6 @@ def create_demo_sample_video(
     return dst
 
 
-def _parse_tile_mode(tile_mode: str | int | None) -> int | str | None:
-    """Convert Gradio tiling selector into `VideoSlowMoInferencer.tile_size`."""
-    if tile_mode is None:
-        return None
-    if isinstance(tile_mode, int):
-        if tile_mode <= 0:
-            raise gr.Error(f"Tile size must be positive, got {tile_mode}")
-        return tile_mode
-    key = str(tile_mode).strip().lower()
-    if key in {"", "off", "none", "disabled"}:
-        return None
-    if key == "auto":
-        return "auto"
-    try:
-        parsed = int(key)
-    except ValueError as exc:
-        raise gr.Error(
-            f"Invalid tiling option {tile_mode!r}; use 'auto', 'off', or an integer."
-        ) from exc
-    if parsed <= 0:
-        raise gr.Error(f"Tile size must be positive, got {parsed}")
-    return parsed
-
-
 def _normalize_video_input(video_input: Any) -> Path:
     """Resolve uploaded video input from Gradio or Python caller and verify existence."""
     raw_path: str | Path | None = None
@@ -195,17 +175,6 @@ def _normalize_video_input(video_input: Any) -> Path:
     if not path.is_file():
         raise gr.Error(f"Input video file does not exist: {path}")
     return path
-
-
-def _release_model(model: BaseFrameGenerator | None) -> None:
-    """Return model to CPU and release cached CUDA allocations between runs."""
-    if model is not None:
-        with contextlib.suppress(Exception):
-            model.to("cpu")
-        del model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
 
 def _resolve_model(
@@ -258,7 +227,10 @@ def _run_model_slowmo(
     device: torch.device,
 ) -> _SingleInferenceArtifact:
     """Run one architecture end-to-end on `input_video` and release VRAM immediately after."""
-    tile_size = _parse_tile_mode(tile_mode)
+    try:
+        tile_size = parse_tile_size(tile_mode)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
     threshold = float(scene_threshold) if enable_scene_cut else None
     fps_override = float(output_fps) if output_fps is not None and float(output_fps) > 0.0 else None
     amp_dtype = "bf16" if device.type == "cuda" else "fp32"
@@ -304,7 +276,7 @@ def _run_model_slowmo(
             mismatch_note=mismatch_note,
         )
     finally:
-        _release_model(model)
+        release_model(model)
 
 
 def run_single_slowmo(

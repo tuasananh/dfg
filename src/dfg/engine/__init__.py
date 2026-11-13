@@ -12,6 +12,8 @@ from dfg.engine.inferencer import (
     is_scene_cut,
     iter_context_windows,
     load_model_from_checkpoint,
+    parse_tile_size,
+    release_model,
 )
 from dfg.engine.trainer import Trainer, TrainResult, train_from_config
 
@@ -27,5 +29,7 @@ __all__ = [
     "is_scene_cut",
     "iter_context_windows",
     "load_model_from_checkpoint",
+    "parse_tile_size",
+    "release_model",
     "train_from_config",
 ]

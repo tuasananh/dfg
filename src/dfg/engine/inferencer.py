@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import math
 import time
 from collections.abc import Iterable, Iterator
@@ -78,6 +79,43 @@ def autocast_context(device: torch.device, amp_dtype: torch.dtype) -> Any:
     if device.type == "cuda" and amp_dtype != torch.float32:
         return torch.amp.autocast("cuda", dtype=amp_dtype)
     return contextlib.nullcontext()
+
+
+def parse_tile_size(tile_mode: str | int | None) -> int | str | None:
+    """Parse CLI/UI tiling mode ('auto', 'off'/'none', or integer >= 64)."""
+    if tile_mode is None:
+        return None
+    if isinstance(tile_mode, bool):
+        raise ValueError("tile_size cannot be a boolean; use 'auto', 'off', or an integer >= 64.")
+    if isinstance(tile_mode, int):
+        if tile_mode < 64:
+            raise ValueError(f"tile_size must be >= 64, 'auto', or 'off'; got {tile_mode}")
+        return tile_mode
+    key = str(tile_mode).strip().lower()
+    if key in {"", "off", "none", "disabled"}:
+        return None
+    if key == "auto":
+        return "auto"
+    try:
+        parsed = int(key)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid tiling option {tile_mode!r}; use 'auto', 'off', or an integer >= 64."
+        ) from exc
+    if parsed < 64:
+        raise ValueError(f"tile_size must be >= 64, 'auto', or 'off'; got {parsed}")
+    return parsed
+
+
+def release_model(model: BaseFrameGenerator | None) -> None:
+    """Move model weights off CUDA and clear cached allocator memory between runs."""
+    if model is not None:
+        with contextlib.suppress(Exception):
+            model.to("cpu")
+        del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def load_model_from_checkpoint(
