@@ -15,6 +15,7 @@ from dfg.data.dataset import HighFPSSequenceDataset, shutdown_dataloader_workers
 from dfg.engine.inferencer import (
     autocast_context,
     load_model_from_checkpoint,
+    release_model,
     resolve_amp_dtype,
     resolve_device,
 )
@@ -24,6 +25,7 @@ from dfg.models.base import (
     count_parameters,
     estimate_macs,
     extract_central_pair,
+    get_model_device,
     pad_to_multiple,
     unpad,
 )
@@ -41,13 +43,6 @@ def _model_arch_name(model: BaseFrameGenerator) -> str:
         return explicit
     cls_name = type(model).__name__
     return _CLASS_TO_ARCH.get(cls_name, cls_name)
-
-
-def _model_device(model: torch.nn.Module) -> torch.device:
-    try:
-        return next(model.parameters()).device
-    except StopIteration:
-        return torch.device("cpu")
 
 
 @dataclass(frozen=True)
@@ -244,7 +239,7 @@ def profile_model(
     if iters <= 0:
         raise ValueError(f"iters must be positive; got {iters}")
 
-    orig_device = _model_device(model)
+    orig_device = get_model_device(model)
     dev = resolve_device(device)
     model_was_training = model.training
     moved = dev != orig_device
@@ -322,112 +317,132 @@ def evaluate_checkpoint(
 ) -> EvalMetrics:
     """Evaluate a trained checkpoint on a manifest split and profile throughput/VRAM."""
     dev = resolve_device(device)
-    model, cfg = load_model_from_checkpoint(checkpoint_path, device=dev)
-    dtype = resolve_amp_dtype(cfg.train.amp_dtype, dev)
-
-    ds = HighFPSSequenceDataset(
-        manifest_path=manifest_path if manifest_path is not None else cfg.data.manifest_path,
-        split=split,
-        context_frames=cfg.model.context_frames,
-        temporal_stride=cfg.data.temporal_stride,
-        patch_size=patch_size,
-        augment=False,
-        align_bounds_to_k4=True,
-        allow_empty=False,
-    )
-    loader = DataLoader(
-        ds,
-        batch_size=batch_size if batch_size is not None else cfg.train.batch_size,
-        shuffle=False,
-        num_workers=num_workers if num_workers is not None else cfg.data.num_workers,
-        pin_memory=(dev.type == "cuda"),
-    )
-
-    lpips_fn = PerceptualLoss(net=lpips_net).to(dev)
-
-    psnr_sum = 0.0
-    ssim_sum = 0.0
-    lpips_sum = 0.0
-    flicker_sum = 0.0
-    frame_count = 0
-    sample_count = 0
+    model: BaseFrameGenerator | None = None
+    loader: DataLoader[Any] | None = None
+    lpips_fn: PerceptualLoss | None = None
 
     try:
-        with torch.inference_mode():
-            for b_idx, batch in enumerate(loader):
-                if max_batches is not None and b_idx >= max_batches:
-                    break
-                anchors = batch["anchors"].to(dev, non_blocking=True)
-                targets = batch["targets"].to(dev, non_blocking=True)
-                bsz = int(anchors.shape[0])
+        model, cfg = load_model_from_checkpoint(checkpoint_path, device=dev)
+        dtype = resolve_amp_dtype(cfg.train.amp_dtype, dev)
 
-                padded, orig_hw = pad_to_multiple(anchors, multiple=64)
-                with autocast_context(dev, dtype):
-                    pred = model.predict_interval(padded).frames
-                del padded
-                pred = unpad(pred, orig_hw).float().clamp(0.0, 1.0)
-                targets_f = targets.float().clamp(0.0, 1.0)
-                del targets
+        ds = HighFPSSequenceDataset(
+            manifest_path=manifest_path if manifest_path is not None else cfg.data.manifest_path,
+            split=split,
+            context_frames=cfg.model.context_frames,
+            temporal_stride=cfg.data.temporal_stride,
+            patch_size=patch_size,
+            augment=False,
+            align_bounds_to_k4=True,
+            allow_empty=False,
+        )
+        # Default to batch_size=1 on full-frame evaluation so variable-res sets and 1080p frames are safe.
+        eval_batch_size = (
+            batch_size
+            if batch_size is not None
+            else (1 if patch_size is None else cfg.train.batch_size)
+        )
+        loader = DataLoader(
+            ds,
+            batch_size=eval_batch_size,
+            shuffle=False,
+            num_workers=num_workers if num_workers is not None else cfg.data.num_workers,
+            pin_memory=(dev.type == "cuda"),
+        )
 
-                b_psnr, b_cnt = compute_batch_psnr(pred, targets_f)
-                b_ssim, _ = _compute_batch_ssim(pred, targets_f)
-                # Score LPIPS per timestep slice to cap peak VRAM on high-resolution frames.
-                n_steps = pred.shape[1]
-                b_lpips = sum(
-                    compute_lpips(pred[:, t_idx], targets_f[:, t_idx], lpips_fn=lpips_fn)
-                    for t_idx in range(n_steps)
-                ) / float(n_steps)
+        lpips_fn = PerceptualLoss(net=lpips_net).to(dev)
 
-                i0, i1 = extract_central_pair(anchors.float().clamp(0.0, 1.0))
-                del anchors
-                pred_seq = torch.cat([i0.unsqueeze(1), pred, i1.unsqueeze(1)], dim=1)
-                gt_seq = torch.cat([i0.unsqueeze(1), targets_f, i1.unsqueeze(1)], dim=1)
-                b_flicker = compute_temporal_flicker_error(pred_seq, gt_seq)
-                del i0, i1, pred, targets_f, pred_seq, gt_seq
+        psnr_sum = 0.0
+        ssim_sum = 0.0
+        lpips_sum = 0.0
+        flicker_sum = 0.0
+        frame_count = 0
+        sample_count = 0
 
-                psnr_sum += b_psnr
-                ssim_sum += b_ssim
-                lpips_sum += b_lpips * b_cnt
-                flicker_sum += b_flicker * bsz
-                frame_count += b_cnt
-                sample_count += bsz
+        try:
+            with torch.inference_mode():
+                for b_idx, batch in enumerate(loader):
+                    if max_batches is not None and b_idx >= max_batches:
+                        break
+                    anchors = batch["anchors"].to(dev, non_blocking=True)
+                    targets = batch["targets"].to(dev, non_blocking=True)
+                    bsz = int(anchors.shape[0])
+
+                    padded, orig_hw = pad_to_multiple(anchors, multiple=64)
+                    with autocast_context(dev, dtype):
+                        pred = model.predict_interval(padded).frames
+                    del padded
+                    pred = unpad(pred, orig_hw)
+                    if not torch.isfinite(pred).all():
+                        raise RuntimeError("Non-finite prediction encountered during evaluation")
+                    pred = pred.float().clamp(0.0, 1.0)
+                    targets_f = targets.float().clamp(0.0, 1.0)
+                    del targets
+
+                    b_psnr, b_cnt = compute_batch_psnr(pred, targets_f)
+                    b_ssim, _ = _compute_batch_ssim(pred, targets_f)
+                    # Score LPIPS per timestep slice to cap peak VRAM on high-resolution frames.
+                    n_steps = pred.shape[1]
+                    b_lpips = sum(
+                        compute_lpips(pred[:, t_idx], targets_f[:, t_idx], lpips_fn=lpips_fn)
+                        for t_idx in range(n_steps)
+                    ) / float(n_steps)
+
+                    i0, i1 = extract_central_pair(anchors.float().clamp(0.0, 1.0))
+                    del anchors
+                    pred_seq = torch.cat([i0.unsqueeze(1), pred, i1.unsqueeze(1)], dim=1)
+                    gt_seq = torch.cat([i0.unsqueeze(1), targets_f, i1.unsqueeze(1)], dim=1)
+                    b_flicker = compute_temporal_flicker_error(pred_seq, gt_seq)
+                    del i0, i1, pred, targets_f, pred_seq, gt_seq
+
+                    psnr_sum += b_psnr
+                    ssim_sum += b_ssim
+                    lpips_sum += b_lpips * b_cnt
+                    flicker_sum += b_flicker * bsz
+                    frame_count += b_cnt
+                    sample_count += bsz
+        finally:
+            if loader is not None:
+                shutdown_dataloader_workers(loader)
+                loader = None
+            if lpips_fn is not None:
+                lpips_fn.cpu()
+                del lpips_fn
+                lpips_fn = None
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+
+        if sample_count <= 0 or frame_count <= 0:
+            raise RuntimeError(f"Evaluation on split={split!r} processed 0 samples")
+
+        prof = profile_model(
+            model,
+            hw=profile_hw,
+            warmup=3,
+            iters=8,
+            device=dev,
+            amp_dtype=cfg.train.amp_dtype,
+        )
+
+        return EvalMetrics(
+            checkpoint_path=Path(checkpoint_path),
+            arch=cfg.model.arch,
+            context_frames=cfg.model.context_frames,
+            split=split,
+            num_samples=sample_count,
+            num_frames_evaluated=frame_count,
+            psnr=psnr_sum / frame_count,
+            ssim=ssim_sum / frame_count,
+            lpips=lpips_sum / frame_count,
+            temporal_flicker=flicker_sum / sample_count,
+            params=prof.params,
+            params_m=prof.params_m,
+            macs=prof.macs,
+            gmacs=prof.gmacs,
+            latency_ms_per_interval=prof.latency_ms_per_interval,
+            output_fps_4x=prof.output_fps_4x,
+            peak_vram_mb=prof.peak_vram_mb,
+            profile_height=prof.height,
+            profile_width=prof.width,
+        )
     finally:
-        shutdown_dataloader_workers(loader)
-        lpips_fn.cpu()
-        del lpips_fn
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
-
-    if sample_count <= 0 or frame_count <= 0:
-        raise RuntimeError(f"Evaluation on split={split!r} processed 0 samples")
-
-    prof = profile_model(
-        model,
-        hw=profile_hw,
-        warmup=3,
-        iters=8,
-        device=dev,
-        amp_dtype=cfg.train.amp_dtype,
-    )
-
-    return EvalMetrics(
-        checkpoint_path=Path(checkpoint_path),
-        arch=cfg.model.arch,
-        context_frames=cfg.model.context_frames,
-        split=split,
-        num_samples=sample_count,
-        num_frames_evaluated=frame_count,
-        psnr=psnr_sum / frame_count,
-        ssim=ssim_sum / frame_count,
-        lpips=lpips_sum / frame_count,
-        temporal_flicker=flicker_sum / sample_count,
-        params=prof.params,
-        params_m=prof.params_m,
-        macs=prof.macs,
-        gmacs=prof.gmacs,
-        latency_ms_per_interval=prof.latency_ms_per_interval,
-        output_fps_4x=prof.output_fps_4x,
-        peak_vram_mb=prof.peak_vram_mb,
-        profile_height=prof.height,
-        profile_width=prof.width,
-    )
+        release_model(model)

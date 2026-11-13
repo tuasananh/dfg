@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 import yaml
@@ -21,6 +24,8 @@ app = typer.Typer(
 )
 console = Console()
 err_console = Console(stderr=True)
+_SCI_FLOAT_RE = re.compile(r"^[+-]?\d+(?:\.\d*)?[eE][+-]?\d+$")
+_VALID_SPLITS = ("train", "val", "test")
 
 
 def _fail(message: str, code: int = 1) -> typer.Exit:
@@ -29,10 +34,29 @@ def _fail(message: str, code: int = 1) -> typer.Exit:
     return typer.Exit(code=code)
 
 
+@contextlib.contextmanager
+def _guarded_cli() -> Iterator[None]:
+    """Convert operational errors cleanly into styled stderr failures without raw tracebacks."""
+    try:
+        yield
+    except (typer.BadParameter, typer.Exit):
+        raise
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        raise _fail(str(exc)) from exc
+
+
 def _require_file(path: Path, label: str) -> Path:
     if not path.is_file():
         raise _fail(f"{label} file not found: {path}")
     return path
+
+
+def _parse_override_value(raw_val: str) -> Any:
+    """Parse CLI override value via YAML while preserving scientific-notation floats (e.g. 1e-4)."""
+    parsed = yaml.safe_load(raw_val)
+    if isinstance(parsed, str) and raw_val.strip() == parsed and _SCI_FLOAT_RE.match(parsed):
+        return float(parsed)
+    return parsed
 
 
 def _parse_overrides(
@@ -56,7 +80,7 @@ def _parse_overrides(
         if not clean_key:
             raise typer.BadParameter(f"Invalid override {entry!r}; key before '=' cannot be empty.")
         try:
-            parsed_val = yaml.safe_load(raw_val)
+            parsed_val = _parse_override_value(raw_val)
         except yaml.YAMLError as exc:
             raise typer.BadParameter(
                 f"Failed to parse value {raw_val!r} for override {clean_key!r}: {exc}"
@@ -76,35 +100,21 @@ def _parse_overrides(
     return overrides
 
 
-def _discover_run_checkpoints(runs_dir: Path) -> list[Path]:
-    """Resolve one checkpoint per run subdir (`best_psnr.pt` > `best_lpips.pt` > `last.pt`)."""
-    if not runs_dir.is_dir():
-        raise _fail(f"Runs directory not found: {runs_dir}")
-
-    discovered: list[Path] = []
-    priority_names = ("best_psnr.pt", "best_lpips.pt", "last.pt")
-    for sub in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
-        for name in priority_names:
-            candidate = sub / name
-            if candidate.is_file():
-                discovered.append(candidate)
-                break
-
-    if not discovered:
-        for name in priority_names:
-            candidate = runs_dir / name
-            if candidate.is_file():
-                discovered.append(candidate)
-                break
-    if not discovered:
-        discovered.extend(sorted(runs_dir.glob("*.pt")))
-
-    if not discovered:
-        raise _fail(
-            f"No checkpoints found in {runs_dir} "
-            "(expected <run_dir>/{best_psnr.pt,best_lpips.pt,last.pt})."
-        )
-    return discovered
+def _validate_eval_options(
+    lpips_net: str,
+    profile_hw: tuple[int, int],
+    split: str,
+) -> Literal["vgg", "alex"]:
+    """Validate shared evaluation flags across `eval` and `compare`."""
+    clean_split = split.strip().lower()
+    if clean_split not in _VALID_SPLITS:
+        raise typer.BadParameter(f"--split must be one of {_VALID_SPLITS}; got {split!r}.")
+    backbone = lpips_net.strip().lower()
+    if backbone not in {"vgg", "alex"}:
+        raise typer.BadParameter(f"--lpips-net must be 'vgg' or 'alex'; got {lpips_net!r}.")
+    if profile_hw[0] <= 0 or profile_hw[1] <= 0:
+        raise typer.BadParameter(f"--profile-hw dimensions must be positive; got {profile_hw}.")
+    return backbone  # type: ignore[return-value]
 
 
 def _print_eval_table(title: str, results: list[Any]) -> None:
@@ -180,16 +190,17 @@ def prepare_synthetic(
     """Generate a clip-split synthetic moving-texture benchmark dataset and manifest."""
     from dfg.data.prepare import generate_synthetic_dataset
 
-    manifest_path = generate_synthetic_dataset(
-        out_dir=out_dir,
-        num_train=num_train,
-        num_val=num_val,
-        num_test=num_test,
-        num_frames=num_frames,
-        height=height,
-        width=width,
-        seed=seed,
-    )
+    with _guarded_cli():
+        manifest_path = generate_synthetic_dataset(
+            out_dir=out_dir,
+            num_train=num_train,
+            num_val=num_val,
+            num_test=num_test,
+            num_frames=num_frames,
+            height=height,
+            width=width,
+            seed=seed,
+        )
     console.print(
         f"[bold green]Synthetic dataset ready:[/bold green] {manifest_path} "
         f"(train={num_train}, val={num_val}, test={num_test}, frames={num_frames}, {width}x{height})"
@@ -218,14 +229,15 @@ def prepare_mp4(
 
     if not source.exists():
         raise _fail(f"MP4 source path not found: {source}")
-    manifest_path = prepare_from_mp4(
-        source=source,
-        out_dir=out_dir,
-        val_ratio=val_ratio,
-        test_ratio=test_ratio,
-        seed=seed,
-        min_frames=min_frames,
-    )
+    with _guarded_cli():
+        manifest_path = prepare_from_mp4(
+            source=source,
+            out_dir=out_dir,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+            min_frames=min_frames,
+        )
     console.print(f"[bold green]MP4 dataset manifest ready:[/bold green] {manifest_path}")
 
 
@@ -250,13 +262,14 @@ def prepare_dataset(
     if archive_path is not None and not archive_path.exists():
         raise _fail(f"Archive path not found: {archive_path}")
 
-    manifest_path = download_and_prepare_dataset(
-        name=key,  # type: ignore[arg-type]
-        out_dir=out_dir,
-        archive_path=archive_path,
-        seed=seed,
-        min_frames=min_frames,
-    )
+    with _guarded_cli():
+        manifest_path = download_and_prepare_dataset(
+            name=key,  # type: ignore[arg-type]
+            out_dir=out_dir,
+            archive_path=archive_path,
+            seed=seed,
+            min_frames=min_frames,
+        )
     console.print(f"[bold green]{key.upper()} manifest ready:[/bold green] {manifest_path}")
 
 
@@ -287,7 +300,7 @@ def train(
     ] = False,
 ) -> None:
     """Train FLAVR, IFNet, or EMA-VFI from a YAML config with AMP bf16 and checkpoints."""
-    from dfg.config import load_config
+    from dfg.config import expand_dot_overrides, merge_raw_config
     from dfg.engine import train_from_config
 
     _require_file(config, "Config")
@@ -304,24 +317,38 @@ def train(
         manifest=manifest,
         patch_size=patch_size,
     )
-    if epochs is not None and "train.warmup_epochs" not in overrides:
-        base_cfg = load_config(config)
-        if base_cfg.train.warmup_epochs > epochs:
-            clamped_warmup = max(0, epochs - 1)
+    with _guarded_cli():
+        raw_merged = merge_raw_config(config, overrides or None)
+        expanded = expand_dot_overrides(overrides) if overrides else {}
+        train_ov = expanded.get("train", {}) if isinstance(expanded.get("train"), dict) else {}
+        train_merged = (
+            raw_merged.get("train", {}) if isinstance(raw_merged.get("train"), dict) else {}
+        )
+        epochs_overridden = epochs is not None or "epochs" in train_ov
+        warmup_overridden = "warmup_epochs" in train_ov
+        merged_epochs = train_merged.get("epochs")
+        merged_warmup = train_merged.get("warmup_epochs")
+        if (
+            epochs_overridden
+            and not warmup_overridden
+            and isinstance(merged_epochs, int)
+            and isinstance(merged_warmup, int)
+            and merged_warmup > merged_epochs
+            and merged_epochs >= 1
+        ):
+            clamped_warmup = max(0, merged_epochs - 1)
             overrides["train.warmup_epochs"] = clamped_warmup
             console.print(
                 f"[yellow]Notice:[/yellow] Clamped inherited train.warmup_epochs "
-                f"({base_cfg.train.warmup_epochs} -> {clamped_warmup}) to fit --epochs {epochs}."
+                f"({merged_warmup} -> {clamped_warmup}) to fit epochs={merged_epochs}."
             )
-    try:
+
         result = train_from_config(
             config_path=config,
             overrides=overrides or None,
             resume_from=resume,
             eval_lpips=not no_lpips,
         )
-    except (FileNotFoundError, ValueError) as exc:
-        raise _fail(str(exc)) from exc
 
     table = Table(title="Training Complete")
     table.add_column("Field", style="cyan")
@@ -345,6 +372,9 @@ def evaluate(
     split: Annotated[
         str, typer.Option(help="Manifest split to evaluate (`train`, `val`, `test`).")
     ] = "test",
+    batch_size: Annotated[
+        int | None, typer.Option(min=1, help="Evaluation batch size override.")
+    ] = None,
     max_batches: Annotated[
         int | None, typer.Option(min=1, help="Cap number of evaluation batches.")
     ] = None,
@@ -364,27 +394,26 @@ def evaluate(
     _require_file(checkpoint, "Checkpoint")
     if manifest is not None:
         _require_file(manifest, "Manifest")
-    backbone = lpips_net.strip().lower()
-    if backbone not in {"vgg", "alex"}:
-        raise typer.BadParameter(f"--lpips-net must be 'vgg' or 'alex'; got {lpips_net!r}.")
-    if profile_hw[0] <= 0 or profile_hw[1] <= 0:
-        raise typer.BadParameter(f"--profile-hw dimensions must be positive; got {profile_hw}.")
+    backbone = _validate_eval_options(lpips_net, profile_hw, split)
+    clean_split = split.strip().lower()
 
-    metrics = evaluate_checkpoint(
-        checkpoint,
-        manifest_path=manifest,
-        split=split,
-        max_batches=max_batches,
-        patch_size=patch_size,
-        lpips_net=backbone,  # type: ignore[arg-type]
-        profile_hw=profile_hw,
-    )
-    _print_eval_table(f"Evaluation ({split})", [metrics])
+    with _guarded_cli():
+        metrics = evaluate_checkpoint(
+            checkpoint,
+            manifest_path=manifest,
+            split=clean_split,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            patch_size=patch_size,
+            lpips_net=backbone,
+            profile_hw=profile_hw,
+        )
+        _print_eval_table(f"Evaluation ({clean_split})", [metrics])
 
-    if out_json is not None:
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(json.dumps(metrics.to_dict(), indent=2), encoding="utf-8")
-        console.print(f"[green]Saved metrics JSON:[/green] {out_json}")
+        if out_json is not None:
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(metrics.to_dict(), indent=2), encoding="utf-8")
+            console.print(f"[green]Saved metrics JSON:[/green] {out_json}")
 
 
 def _render_compare_videos(
@@ -397,17 +426,18 @@ def _render_compare_videos(
     tile_size: int | str | None,
     scene_threshold: float | None,
 ) -> None:
-    """Render synchronized multi-model slow-mo grid, optical flow MP4, and optional error heatmap."""
+    """Render synchronized multi-model slow-mo grid, IFNet optical flow MP4, and error heatmap."""
     from dfg.engine import VideoSlowMoInferencer, load_model_from_checkpoint, release_model
-    from dfg.engine.inferencer import resolve_device
+    from dfg.engine.inferencer import resolve_amp_dtype, resolve_device
     from dfg.eval import (
         render_comparison_grid_video,
         render_error_heatmap_video,
         render_flow_video,
     )
+    from dfg.video import probe_video
 
     device = resolve_device(None)
-    amp_dtype = "bf16" if device.type == "cuda" else "fp32"
+    amp_dtype = resolve_amp_dtype("bf16", device)
     videos_dir = out_dir / "videos"
     videos_dir.mkdir(parents=True, exist_ok=True)
 
@@ -428,10 +458,11 @@ def _render_compare_videos(
 
     flow_target_idx = next(
         (idx for idx, (_, m) in enumerate(ranked) if m.arch == "ifnet"),
-        next((idx for idx, (_, m) in enumerate(ranked) if m.arch != "flavr"), None),
+        None,
     )
 
     best_pred_video: Path | None = None
+    best_pred_frames: int | None = None
     for idx, (ckpt_path, m) in enumerate(ranked):
         base_label = f"{m.arch}_k{m.context_frames}"
         count = seen_labels.get(base_label, 0) + 1
@@ -449,12 +480,13 @@ def _render_compare_videos(
                 scene_threshold=scene_threshold,
             )
             pred_path = videos_dir / f"{label}_4x.mp4"
-            inferencer.interpolate_video(sample_video, pred_path)
+            res = inferencer.interpolate_video(sample_video, pred_path)
             panel_videos[label] = pred_path
             if best_pred_video is None:
                 best_pred_video = pred_path
+                best_pred_frames = res.output_frames
 
-            if not flow_done and flow_target_idx == idx and type(model).__name__ != "FLAVRNet":
+            if not flow_done and flow_target_idx == idx and getattr(model, "supports_flow", False):
                 flow_out = out_dir / f"{m.arch}_flow.mp4"
                 render_flow_video(
                     model,
@@ -463,6 +495,8 @@ def _render_compare_videos(
                     device=device,
                     amp_dtype=amp_dtype,
                     sync_4x=True,
+                    tile_size=tile_size,
+                    scene_threshold=scene_threshold,
                 )
                 flow_done = True
                 console.print(f"[green]Rendered optical flow MP4:[/green] {flow_out}")
@@ -474,6 +508,16 @@ def _render_compare_videos(
         console.print(f"[green]Rendered comparison grid MP4:[/green] {grid_path}")
 
     if gt_video is not None and best_pred_video is not None:
+        gt_meta = probe_video(gt_video)
+        if (
+            best_pred_frames is not None
+            and gt_meta.nb_frames is not None
+            and gt_meta.nb_frames != best_pred_frames
+        ):
+            console.print(
+                f"[yellow]Warning:[/yellow] `--gt-video` frame count ({gt_meta.nb_frames}) differs from "
+                f"4x prediction frame count ({best_pred_frames}); error heatmap will stop at shorter length."
+            )
         heatmap_path = render_error_heatmap_video(
             best_pred_video, gt_video, out_dir / "error_heatmap.mp4"
         )
@@ -495,6 +539,9 @@ def compare(
     split: Annotated[
         str, typer.Option(help="Manifest split to evaluate (`train`, `val`, `test`).")
     ] = "test",
+    batch_size: Annotated[
+        int | None, typer.Option(min=1, help="Evaluation batch size override.")
+    ] = None,
     max_batches: Annotated[
         int | None, typer.Option(min=1, help="Cap number of evaluation batches.")
     ] = None,
@@ -531,61 +578,67 @@ def compare(
     ] = False,
 ) -> None:
     """Benchmark multiple checkpoints and emit CSV, Markdown, quality-vs-latency chart, and MP4s."""
-    from dfg.engine import parse_tile_size
+    from dfg.engine import discover_run_checkpoints, parse_tile_size
     from dfg.eval import evaluate_checkpoint, write_benchmark_reports
 
-    if checkpoints:
-        ckpt_paths = [_require_file(p, "Checkpoint") for p in checkpoints]
-    else:
-        ckpt_paths = _discover_run_checkpoints(runs_dir or Path("runs"))
+    if checkpoints and runs_dir is not None:
+        raise typer.BadParameter(
+            "Provide either explicit checkpoint paths or `--runs-dir`, not both."
+        )
+    if gt_video is not None and sample_video is None:
+        raise typer.BadParameter("`--gt-video` requires `--sample-video`.")
 
-    if manifest is not None:
-        _require_file(manifest, "Manifest")
-    if sample_video is not None:
-        _require_file(sample_video, "Sample video")
-    if gt_video is not None:
-        _require_file(gt_video, "Ground-truth video")
-
-    backbone = lpips_net.strip().lower()
-    if backbone not in {"vgg", "alex"}:
-        raise typer.BadParameter(f"--lpips-net must be 'vgg' or 'alex'; got {lpips_net!r}.")
-    if profile_hw[0] <= 0 or profile_hw[1] <= 0:
-        raise typer.BadParameter(f"--profile-hw dimensions must be positive; got {profile_hw}.")
+    backbone = _validate_eval_options(lpips_net, profile_hw, split)
+    clean_split = split.strip().lower()
 
     try:
         parsed_tile = parse_tile_size(tile_size)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    metrics_list = [
-        evaluate_checkpoint(
-            ckpt,
-            manifest_path=manifest,
-            split=split,
-            max_batches=max_batches,
-            patch_size=patch_size,
-            lpips_net=backbone,  # type: ignore[arg-type]
-            profile_hw=profile_hw,
-        )
-        for ckpt in ckpt_paths
-    ]
+    with _guarded_cli():
+        if checkpoints:
+            ckpt_paths = [_require_file(p, "Checkpoint") for p in checkpoints]
+        else:
+            ckpt_paths = discover_run_checkpoints(runs_dir or Path("runs"))
 
-    _print_eval_table(f"Architecture Benchmark ({split})", metrics_list)
-    csv_path, md_path, png_path = write_benchmark_reports(metrics_list, out_dir)
-    console.print(f"[green]CSV report:[/green] {csv_path}")
-    console.print(f"[green]Markdown report:[/green] {md_path}")
-    console.print(f"[green]Pareto chart:[/green] {png_path}")
+        if manifest is not None:
+            _require_file(manifest, "Manifest")
+        if sample_video is not None:
+            _require_file(sample_video, "Sample video")
+        if gt_video is not None:
+            _require_file(gt_video, "Ground-truth video")
 
-    if sample_video is not None:
-        _render_compare_videos(
-            ckpt_paths=ckpt_paths,
-            metrics_list=metrics_list,
-            sample_video=sample_video,
-            gt_video=gt_video,
-            out_dir=out_dir,
-            tile_size=parsed_tile,
-            scene_threshold=None if no_scene_cut else scene_threshold,
-        )
+        metrics_list = [
+            evaluate_checkpoint(
+                ckpt,
+                manifest_path=manifest,
+                split=clean_split,
+                batch_size=batch_size,
+                max_batches=max_batches,
+                patch_size=patch_size,
+                lpips_net=backbone,
+                profile_hw=profile_hw,
+            )
+            for ckpt in ckpt_paths
+        ]
+
+        _print_eval_table(f"Architecture Benchmark ({clean_split})", metrics_list)
+        csv_path, md_path, png_path = write_benchmark_reports(metrics_list, out_dir)
+        console.print(f"[green]CSV report:[/green] {csv_path}")
+        console.print(f"[green]Markdown report:[/green] {md_path}")
+        console.print(f"[green]Pareto chart:[/green] {png_path}")
+
+        if sample_video is not None:
+            _render_compare_videos(
+                ckpt_paths=ckpt_paths,
+                metrics_list=metrics_list,
+                sample_video=sample_video,
+                gt_video=gt_video,
+                out_dir=out_dir,
+                tile_size=parsed_tile,
+                scene_threshold=None if no_scene_cut else scene_threshold,
+            )
 
 
 @app.command()
@@ -622,7 +675,7 @@ def slowmo(
         bool, typer.Option(help="Time-stretch input audio to 0.25x speed.")
     ] = False,
     flow_out: Annotated[
-        Path | None, typer.Option(help="Optional output MP4 path for HSV optical flow.")
+        Path | None, typer.Option(help="Optional output MP4 path for IFNet HSV optical flow.")
     ] = None,
 ) -> None:
     """Convert any input video clip into 4x slow-motion MP4 using FLAVR, IFNet, or EMA-VFI."""
@@ -632,17 +685,20 @@ def slowmo(
         parse_tile_size,
         release_model,
     )
-    from dfg.engine.inferencer import resolve_device
+    from dfg.engine.inferencer import resolve_amp_dtype, resolve_device
     from dfg.eval import render_flow_video
     from dfg.models import build_model
 
     _require_file(input_video, "Input video")
     if checkpoint is not None:
         _require_file(checkpoint, "Checkpoint")
-    elif arch not in SUPPORTED_ARCHS:
-        raise typer.BadParameter(f"--arch must be one of {SUPPORTED_ARCHS}; got {arch!r}.")
-    if context not in VALID_CONTEXT_FRAMES:
-        raise typer.BadParameter(f"--context must be one of {VALID_CONTEXT_FRAMES}; got {context}.")
+    else:
+        if arch not in SUPPORTED_ARCHS:
+            raise typer.BadParameter(f"--arch must be one of {SUPPORTED_ARCHS}; got {arch!r}.")
+        if context not in VALID_CONTEXT_FRAMES:
+            raise typer.BadParameter(
+                f"--context must be one of {VALID_CONTEXT_FRAMES}; got {context}."
+            )
 
     try:
         parsed_tile = parse_tile_size(tile_size)
@@ -650,55 +706,64 @@ def slowmo(
         raise typer.BadParameter(str(exc)) from exc
 
     device = resolve_device(None)
-    amp_dtype = "bf16" if device.type == "cuda" else "fp32"
+    amp_dtype = resolve_amp_dtype("bf16", device)
+    effective_cut = None if no_scene_cut else scene_threshold
     model = None
-    try:
-        if checkpoint is not None:
-            model, cfg = load_model_from_checkpoint(checkpoint, device=device)
-            weight_note = (
-                f"checkpoint ({checkpoint}) [{cfg.model.arch} K={cfg.model.context_frames}]"
-            )
-        else:
-            console.print(
-                f"[yellow]Notice:[/yellow] No --checkpoint provided; using untrained {arch} (K={context})."
-            )
-            model = build_model(arch=arch, context_frames=context).to(device)
-            weight_note = f"untrained ({arch} K={context})"
+    with _guarded_cli():
+        try:
+            if checkpoint is not None:
+                model, cfg = load_model_from_checkpoint(checkpoint, device=device)
+                weight_note = (
+                    f"checkpoint ({checkpoint}) [{cfg.model.arch} K={cfg.model.context_frames}]"
+                )
+            else:
+                console.print(
+                    f"[yellow]Notice:[/yellow] No --checkpoint provided; "
+                    f"using untrained {arch} (K={context})."
+                )
+                model = build_model(arch=arch, context_frames=context).to(device).eval()
+                weight_note = f"untrained ({arch} K={context})"
 
-        if flow_out is not None and type(model).__name__ == "FLAVRNet":
-            raise typer.BadParameter(
-                "--flow-out is unavailable for FLAVRNet (flow-free 3D U-Net); use IFNet or EMA-VFI."
-            )
+            if flow_out is not None and not getattr(model, "supports_flow", False):
+                raise typer.BadParameter(
+                    f"--flow-out is only supported for flow-exposing models (IFNet); "
+                    f"got {type(model).__name__}."
+                )
 
-        inferencer = VideoSlowMoInferencer(
-            model,
-            device=device,
-            amp_dtype=amp_dtype,
-            tile_size=parsed_tile,
-            tile_overlap=tile_overlap,
-            scene_threshold=None if no_scene_cut else scene_threshold,
-        )
-        res = inferencer.interpolate_video(
-            input_video,
-            output_video,
-            output_fps=fps,
-            crf=crf,
-            codec=codec,
-            slow_audio=slow_audio,
-        )
-
-        if flow_out is not None:
-            render_flow_video(
+            inferencer = VideoSlowMoInferencer(
                 model,
-                input_video,
-                flow_out,
                 device=device,
                 amp_dtype=amp_dtype,
-                sync_4x=True,
-                crf=crf,
+                tile_size=parsed_tile,
+                tile_overlap=tile_overlap,
+                scene_threshold=effective_cut,
             )
-    finally:
-        release_model(model)
+            res = inferencer.interpolate_video(
+                input_video,
+                output_video,
+                output_fps=fps,
+                crf=crf,
+                codec=codec,
+                slow_audio=slow_audio,
+            )
+
+            if flow_out is not None:
+                render_flow_video(
+                    model,
+                    input_video,
+                    flow_out,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    sync_4x=True,
+                    crf=crf,
+                    codec=codec,
+                    output_fps=fps,
+                    tile_size=parsed_tile,
+                    tile_overlap=tile_overlap,
+                    scene_threshold=effective_cut,
+                )
+        finally:
+            release_model(model)
 
     console.print(
         f"[bold green]4x slow-mo complete:[/bold green] {res.output_path} | "
@@ -728,10 +793,11 @@ def demo(
     if checkpoint is not None:
         _require_file(checkpoint, "Checkpoint")
     console.print(f"[bold cyan]Starting dfg Gradio studio[/bold cyan] on http://{host}:{port}")
-    launch_demo(
-        default_checkpoint=checkpoint,
-        server_name=host,
-        server_port=port,
-        share=share,
-        workspace_dir=workspace_dir,
-    )
+    with _guarded_cli():
+        launch_demo(
+            default_checkpoint=checkpoint,
+            server_name=host,
+            server_port=port,
+            share=share,
+            workspace_dir=workspace_dir,
+        )

@@ -21,9 +21,9 @@ uv run python -c "import torch; print(torch.cuda.get_device_name(0), torch.cuda.
 
 ## Smoke Validation Workflow
 1. Generate offline synthetic fixture if needed:
-   `uv run dfg prepare-synthetic --out data/synthetic_smoke`
+   `uv run dfg prepare-synthetic --out-dir data/synthetic_smoke`
 2. Run smoke training:
-   `uv run dfg train --config configs/smoke.yaml`
+   `uv run dfg train configs/smoke.yaml`
 3. Verify TensorBoard event files exist and loss decreases cleanly without `NaN`/`Inf`.
 
 ## Memory Safety Rules

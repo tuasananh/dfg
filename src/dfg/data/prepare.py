@@ -356,10 +356,8 @@ def _extract_archive(archive_path: Path, target_dir: Path) -> None:
         raise ValueError(f"Unsupported archive format: {archive_path}")
 
 
-def _discover_gopro_clips(
-    root: Path, min_frames: int = 13, seed: int = 42
-) -> dict[str, list[Path]]:
-    """Organize GoPro Large train/test sequence folders into strict clip-level train/val/test."""
+def _discover_image_dirs(root: Path, min_frames: int) -> list[Path]:
+    """Find non-hidden sequence directories under `root` containing at least `min_frames` images."""
     resolved_root = root.resolve()
     frame_dirs = sorted(
         {
@@ -372,12 +370,19 @@ def _discover_gopro_clips(
             and p.suffix.lower() in IMAGE_EXTS
         }
     )
+    return [fdir for fdir in frame_dirs if len(_natural_frame_paths(fdir)) >= min_frames]
+
+
+def _discover_gopro_clips(
+    root: Path, min_frames: int = 13, seed: int = 42
+) -> dict[str, list[Path]]:
+    """Organize GoPro Large train/test sequence folders into strict clip-level train/val/test."""
+    resolved_root = root.resolve()
+    frame_dirs = _discover_image_dirs(resolved_root, min_frames=min_frames)
 
     train_by_seq: dict[Path, list[Path]] = {}
     test_by_seq: dict[Path, list[Path]] = {}
     for fdir in frame_dirs:
-        if len(_natural_frame_paths(fdir)) < min_frames:
-            continue
         rel_parts = fdir.relative_to(resolved_root).parts
         seq_key = fdir.parent if fdir.name in {"sharp", "blur", "blur_gamma"} else fdir
         if "train" in rel_parts and "test" not in rel_parts:
@@ -409,23 +414,10 @@ def _discover_gopro_clips(
 
 def _discover_adobe240_clips(raw_dir: Path, min_frames: int = 13) -> list[Path]:
     """Discover unique ground-truth frame sequence directories without splitting paired GT/input."""
-    resolved_raw = raw_dir.resolve()
-    frame_dirs = sorted(
-        {
-            p.parent
-            for p in resolved_raw.rglob("*")
-            if p.is_file()
-            and not p.name.startswith("._")
-            and not p.name.startswith(".")
-            and "__MACOSX" not in p.relative_to(resolved_raw).parts
-            and p.suffix.lower() in IMAGE_EXTS
-        }
-    )
+    frame_dirs = _discover_image_dirs(raw_dir, min_frames=min_frames)
 
     by_seq: dict[Path, list[Path]] = {}
     for fdir in frame_dirs:
-        if len(_natural_frame_paths(fdir)) < min_frames:
-            continue
         if fdir.name.lower() in {"gt", "sharp", "input", "blur", "blur_gamma"}:
             seq_key = fdir.parent
         else:

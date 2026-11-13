@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
+import shutil
 import socket
 import subprocess
 import sys
@@ -10,6 +13,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pytest
 from typer.testing import CliRunner
 
@@ -18,11 +22,12 @@ from dfg.app import (
     DemoSessionManager,
     build_demo,
     create_demo_sample_video,
+    discover_default_checkpoints,
     run_architecture_race,
     run_single_slowmo,
 )
 from dfg.cli import app
-from dfg.video import probe_video
+from dfg.video import VideoFrameReader, probe_video
 
 
 def _free_port() -> int:
@@ -87,13 +92,19 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
     for arch in ("flavr", "ifnet", "emavfi"):
         cfg_path = Path(f"configs/experiments/{arch}_k4.yaml")
         out_dir = runs_dir / f"{arch}_k4"
+        # Exercise `--override train.epochs=1` + scientific float `train.lr=1e-4` on FLAVR,
+        # and `--epochs 1` flag on IFNet/EMA-VFI.
+        extra_args = (
+            ["--override", "train.epochs=1", "--override", "train.lr=1e-4"]
+            if arch == "flavr"
+            else ["--epochs", "1", "--override", "train.lr=2e-4"]
+        )
         res_train = runner.invoke(
             app,
             [
                 "train",
                 str(cfg_path),
-                "--epochs",
-                "1",
+                *extra_args,
                 "--batch-size",
                 "2",
                 "--patch-size",
@@ -127,6 +138,8 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
             str(manifest_path),
             "--split",
             "test",
+            "--batch-size",
+            "1",
             "--max-batches",
             "1",
             "--lpips-net",
@@ -143,6 +156,15 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
     assert eval_payload["arch"] == "ifnet"
     assert eval_payload["context_frames"] == 4
     assert 8.5 <= float(eval_payload["params_m"]) <= 12.0
+    assert math.isfinite(float(eval_payload["psnr"]))
+    assert -1.0 <= float(eval_payload["ssim"]) <= 1.0
+    assert float(eval_payload["lpips"]) >= 0.0
+    assert float(eval_payload["temporal_flicker"]) >= 0.0
+    assert float(eval_payload["gmacs"]) > 0.0
+    assert int(eval_payload["num_frames_evaluated"]) == 3 * int(eval_payload["num_samples"])
+    assert float(eval_payload["output_fps_4x"]) == pytest.approx(
+        4000.0 / float(eval_payload["latency_ms_per_interval"]), rel=1e-3
+    )
 
     in_frames = 9
     expected_out_frames = (in_frames - 1) * 4 + 1
@@ -201,40 +223,148 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
     for artifact in (csv_path, md_path, chart_path, grid_path, flow_path, heatmap_path):
         assert artifact.is_file(), f"Missing expected compare output: {artifact}"
 
-    csv_lines = [line for line in csv_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(csv_lines) == 4
-    csv_text = "\n".join(csv_lines)
-    for arch in ("flavr", "ifnet", "emavfi"):
-        assert arch in csv_text
+    with csv_path.open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 3
+    assert {r["arch"] for r in csv_rows} == {"flavr", "ifnet", "emavfi"}
+    md_text = md_path.read_text(encoding="utf-8")
+    for r in csv_rows:
+        assert f"{float(r['psnr']):.3f}" in md_text
+        assert f"{float(r['ssim']):.4f}" in md_text
     assert chart_path.stat().st_size > 1024
 
-    for mp4_path in (grid_path, flow_path, heatmap_path):
-        meta = probe_video(mp4_path)
-        assert meta.nb_frames == expected_out_frames
-        assert pytest.approx(meta.fps, rel=1e-2) == 24.0
+    grid_meta = probe_video(grid_path)
+    assert grid_meta.nb_frames == expected_out_frames
+    assert (grid_meta.width, grid_meta.height) == (3 * 64, 64 + 28)
+    assert pytest.approx(grid_meta.fps, rel=1e-2) == 24.0
 
+    heat_meta = probe_video(heatmap_path)
+    assert heat_meta.nb_frames == expected_out_frames
+    assert (heat_meta.width, heat_meta.height) == (3 * 64, 64 + 28)
+    assert probe_video(flow_path).nb_frames == expected_out_frames
+
+    # Compare without IFNet (FLAVR + EMA-VFI only) must succeed gracefully without crashing on flow.
+    no_ifnet_dir = tmp_path / "compare_no_ifnet"
+    res_no_ifnet = runner.invoke(
+        app,
+        [
+            "compare",
+            str(runs_dir / "flavr_k4" / "best_psnr.pt"),
+            str(runs_dir / "emavfi_k4" / "best_psnr.pt"),
+            "--manifest",
+            str(manifest_path),
+            "--split",
+            "test",
+            "--max-batches",
+            "1",
+            "--lpips-net",
+            "alex",
+            "--profile-hw",
+            "64",
+            "64",
+            "--out-dir",
+            str(no_ifnet_dir),
+            "--sample-video",
+            str(sample_mp4),
+            "--tile-size",
+            "off",
+        ],
+    )
+    assert res_no_ifnet.exit_code == 0, res_no_ifnet.output
+    assert (no_ifnet_dir / "compare_grid.mp4").is_file()
+    assert not (no_ifnet_dir / "emavfi_flow.mp4").exists()
+
+    # Tiled slowmo + custom output FPS (48) + flow sync on 128x128 video.
+    sample_128 = create_demo_sample_video(
+        tmp_path / "sample_128.mp4",
+        num_frames=in_frames,
+        height=128,
+        width=128,
+        fps=24.0,
+    )
     slowmo_out = tmp_path / "slowmo_out.mp4"
     slowmo_flow = tmp_path / "slowmo_flow.mp4"
     res_slowmo = runner.invoke(
         app,
         [
             "slowmo",
-            str(sample_mp4),
+            str(sample_128),
             str(slowmo_out),
             "--checkpoint",
             str(runs_dir / "ifnet_k4" / "best_psnr.pt"),
             "--tile-size",
-            "off",
+            "64",
+            "--tile-overlap",
+            "16",
+            "--fps",
+            "48",
+            "--no-scene-cut",
             "--flow-out",
             str(slowmo_flow),
         ],
     )
     assert res_slowmo.exit_code == 0, res_slowmo.output
     out_meta = probe_video(slowmo_out)
+    flow_meta = probe_video(slowmo_flow)
     assert out_meta.nb_frames == expected_out_frames
-    assert (out_meta.width, out_meta.height) == (64, 64)
-    assert pytest.approx(out_meta.fps, rel=1e-2) == 24.0
-    assert probe_video(slowmo_flow).nb_frames == expected_out_frames
+    assert (out_meta.width, out_meta.height) == (128, 128)
+    assert pytest.approx(out_meta.fps, rel=1e-2) == 48.0
+    assert flow_meta.nb_frames == expected_out_frames
+    assert (flow_meta.width, flow_meta.height) == (128, 128)
+    assert pytest.approx(flow_meta.fps, rel=1e-2) == 48.0
+
+    # Verify anchor frames at positions 0, 4, 8... stay close to input anchors.
+    with (
+        VideoFrameReader(sample_128, as_float=False) as in_r,
+        VideoFrameReader(slowmo_out, as_float=False) as out_r,
+    ):
+        in_list = list(in_r)
+        out_list = list(out_r)
+    for k_idx, orig_frame in enumerate(in_list):
+        mae = float(
+            np.abs(out_list[k_idx * 4].astype(np.float32) - orig_frame.astype(np.float32)).mean()
+        )
+        assert mae < 4.5, f"Anchor frame mismatch at interval boundary {k_idx}: MAE={mae}"
+
+    # Checkpoint metadata should override folder substring when discovering race defaults.
+    misleading_dir = tmp_path / "flavr_runs" / "ifnet_k4"
+    misleading_dir.mkdir(parents=True)
+    shutil.copy2(runs_dir / "ifnet_k4" / "best_psnr.pt", misleading_dir / "best_psnr.pt")
+    f_ckpt, i_ckpt, e_ckpt = discover_default_checkpoints(tmp_path / "flavr_runs", context_frames=4)
+    assert f_ckpt == "" and e_ckpt == ""
+    assert Path(i_ckpt) == misleading_dir / "best_psnr.pt"
+
+    # Cross-arch checkpoint override in single-mode names file with resolved arch & works in race mode.
+    ws_test = DemoSessionManager(workspace_dir=tmp_path / "ckpt_race_ws", max_kept_runs=3)
+    override_vid, _, override_md, _ = run_single_slowmo(
+        str(sample_mp4),
+        arch="flavr",
+        context_frames=2,
+        checkpoint_path=runs_dir / "ifnet_k4" / "best_psnr.pt",
+        tile_mode="off",
+        render_flow=False,
+        session_manager=ws_test,
+    )
+    assert Path(override_vid).name == "slowmo_ifnet_k4.mp4"
+    assert "overrides selection" in override_md.lower()
+
+    race_dup_grid, _, race_dup_rows = run_architecture_race(
+        str(sample_mp4),
+        context_frames=4,
+        checkpoint_map={
+            "flavr": runs_dir / "ifnet_k4" / "best_psnr.pt",
+            "ifnet": runs_dir / "ifnet_k4" / "best_psnr.pt",
+            "emavfi": None,
+        },
+        tile_mode="off",
+        session_manager=ws_test,
+    )
+    assert [r[0] for r in race_dup_rows] == ["IFNet", "IFNet #2", "EMA-VFI"]
+    assert (probe_video(race_dup_grid).width, probe_video(race_dup_grid).height) == (
+        3 * 64,
+        64 + 28,
+    )
+    ws_test.close()
 
 
 def test_cli_error_handling(tmp_path: Path) -> None:
@@ -278,6 +408,41 @@ def test_cli_error_handling(tmp_path: Path) -> None:
         != 0
     )
     assert (
+        runner.invoke(
+            app,
+            [
+                "slowmo",
+                str(sample_mp4),
+                str(tmp_path / "out.mp4"),
+                "--arch",
+                "emavfi",
+                "--flow-out",
+                str(tmp_path / "flow.mp4"),
+            ],
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "train",
+                "configs/experiments/ifnet_k4.yaml",
+                "--epochs",
+                "1",
+                "--override",
+                'train={"warmup_epochs": 5}',
+            ],
+        ).exit_code
+        != 0
+    )
+    assert runner.invoke(app, ["eval", "configs/smoke.yaml", "--split", "bogus"]).exit_code != 0
+    assert runner.invoke(app, ["compare", "--gt-video", str(sample_mp4)]).exit_code != 0
+    assert (
+        runner.invoke(app, ["compare", "configs/smoke.yaml", "--runs-dir", str(tmp_path)]).exit_code
+        != 0
+    )
+    assert (
         runner.invoke(app, ["compare", "--runs-dir", str(tmp_path / "empty_runs")]).exit_code != 0
     )
 
@@ -314,6 +479,20 @@ def test_gradio_app_callbacks_session_cleanup_and_http(tmp_path: Path) -> None:
     assert probe_video(out_vid).nb_frames == 17
     assert probe_video(flow_vid).nb_frames == 17
 
+    # EMA-VFI with render_flow=True must succeed gracefully and skip flow rather than crashing.
+    emavfi_vid, emavfi_flow, emavfi_md, _ = run_single_slowmo(
+        str(sample_mp4),
+        arch="emavfi",
+        context_frames=2,
+        tile_mode="off",
+        render_flow=True,
+        session_manager=manager,
+        session_key="user_b",
+    )
+    assert Path(emavfi_vid).is_file()
+    assert emavfi_flow is None
+    assert "does not expose explicit optical flow tensors" in emavfi_md
+
     grid_vid, race_md, race_rows = run_architecture_race(
         str(sample_mp4),
         context_frames=2,
@@ -325,7 +504,7 @@ def test_gradio_app_callbacks_session_cleanup_and_http(tmp_path: Path) -> None:
     assert "3-Architecture Race" in race_md
     assert [row[0] for row in race_rows] == ["FLAVR", "IFNet", "EMA-VFI"]
 
-    # Third run must prune run #1 while preserving the latest runs within max_kept_runs=2.
+    # Third default-session run prunes run #1 while preserving other session ("user_b") & latest runs.
     extra_vid, _, _, _ = run_single_slowmo(
         str(sample_mp4),
         arch="flavr",
@@ -337,6 +516,7 @@ def test_gradio_app_callbacks_session_cleanup_and_http(tmp_path: Path) -> None:
     assert not Path(out_vid).exists()
     assert Path(grid_vid).is_file()
     assert Path(extra_vid).is_file()
+    assert Path(emavfi_vid).is_file()
     manager.close()
     demo.dfg_session_manager.close()  # type: ignore[attr-defined]
 

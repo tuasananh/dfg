@@ -1,10 +1,13 @@
-"""Interactive Gradio 4x slow-motion studio and 3-architecture comparison UI."""
+"""Interactive Gradio 6 studio for 4x slow-motion VFI and 3-architecture comparison."""
 
 from __future__ import annotations
 
 import atexit
 import shutil
 import tempfile
+import threading
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,11 +20,13 @@ from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES
 from dfg.engine import (
     InterpolationResult,
     VideoSlowMoInferencer,
+    discover_run_checkpoints,
     load_model_from_checkpoint,
     parse_tile_size,
+    read_checkpoint_model_spec,
     release_model,
 )
-from dfg.engine.inferencer import resolve_device
+from dfg.engine.inferencer import resolve_amp_dtype, resolve_device
 from dfg.eval import render_comparison_grid_video, render_flow_video
 from dfg.models import BaseFrameGenerator, build_model, count_parameters
 from dfg.video import VideoFrameWriter
@@ -67,7 +72,7 @@ class _SingleInferenceArtifact:
 
 
 class DemoSessionManager:
-    """Manages bounded temporary run directories for Gradio without leaking stale artifacts."""
+    """Thread-safe bounded temporary workspace manager with per-session isolation."""
 
     def __init__(
         self,
@@ -77,38 +82,61 @@ class DemoSessionManager:
     ) -> None:
         if max_kept_runs < 1:
             raise ValueError(f"max_kept_runs must be >= 1, got {max_kept_runs}")
+        self._lock = threading.Lock()
         self.owns_root = workspace_dir is None
         if workspace_dir is None:
-            self.root_dir = Path(tempfile.mkdtemp(prefix="dfg_demo_"))
+            self.root_dir = Path(tempfile.mkdtemp(prefix="dfg_demo_")).resolve()
         else:
-            self.root_dir = Path(workspace_dir)
+            self.root_dir = Path(workspace_dir).resolve()
             self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.samples_dir = self.root_dir / "samples"
+        self.runs_dir = self.root_dir / "runs"
+        self.samples_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+
         self.max_kept_runs = int(max_kept_runs)
-        self._run_dirs: list[Path] = []
+        self._run_dirs_by_session: dict[str, list[Path]] = {}
         self._counter = 0
         if self.owns_root:
-            atexit.register(self.close)
+            atexit.register(shutil.rmtree, str(self.root_dir), True)
 
-    def new_run_dir(self, prefix: str = "run") -> Path:
-        """Create a fresh run directory and prune older runs beyond `max_kept_runs`."""
-        self._counter += 1
-        run_dir = self.root_dir / f"{prefix}_{self._counter:04d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        self._run_dirs.append(run_dir)
-        while len(self._run_dirs) > self.max_kept_runs:
-            stale = self._run_dirs.pop(0)
-            shutil.rmtree(stale, ignore_errors=True)
-        return run_dir
+    def new_sample_path(self, filename: str = "sample_motion.mp4") -> Path:
+        """Allocate a deterministic or unique sample clip path outside the bounded run queue."""
+        with self._lock:
+            self._counter += 1
+            sample_dir = self.samples_dir / f"clip_{self._counter:04d}"
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            return sample_dir / filename
+
+    def new_run_dir(self, prefix: str = "run", *, session_key: str = "default") -> Path:
+        """Create a fresh run directory for `session_key` and prune stale dirs beyond limit."""
+        safe_key = (
+            "".join(ch for ch in session_key if ch.isalnum() or ch in {"_", "-"}) or "default"
+        )
+        with self._lock:
+            self._counter += 1
+            session_root = self.runs_dir / safe_key
+            run_dir = session_root / f"{prefix}_{self._counter:04d}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            queue = self._run_dirs_by_session.setdefault(safe_key, [])
+            queue.append(run_dir)
+            while len(queue) > self.max_kept_runs:
+                stale = queue.pop(0)
+                shutil.rmtree(stale, ignore_errors=True)
+            return run_dir
 
     def close(self) -> None:
-        """Remove session workspace if owned by this manager, or tracked subdirs otherwise."""
-        if self.owns_root:
-            shutil.rmtree(self.root_dir, ignore_errors=True)
-            self._run_dirs.clear()
-            return
-        for run_dir in self._run_dirs:
-            shutil.rmtree(run_dir, ignore_errors=True)
-        self._run_dirs.clear()
+        """Clean up session workspace cleanly without holding dead references."""
+        with self._lock:
+            if self.owns_root:
+                shutil.rmtree(self.root_dir, ignore_errors=True)
+                self._run_dirs_by_session.clear()
+                return
+            for queue in self._run_dirs_by_session.values():
+                for run_dir in queue:
+                    shutil.rmtree(run_dir, ignore_errors=True)
+            self._run_dirs_by_session.clear()
+            shutil.rmtree(self.samples_dir, ignore_errors=True)
 
 
 def create_demo_sample_video(
@@ -196,7 +224,7 @@ def _resolve_model(
         mismatch_note: str | None = None
         if cfg.model.arch != arch or cfg.model.context_frames != int(context_frames):
             mismatch_note = (
-                f"Loaded checkpoint overrides UI selection ({arch} K={context_frames}) "
+                f"Loaded checkpoint overrides selection ({arch} K={context_frames}) "
                 f"with saved config ({cfg.model.arch} K={cfg.model.context_frames})."
             )
         return model.eval(), cfg.model.arch, f"checkpoint ({ckpt.name})", mismatch_note
@@ -213,8 +241,8 @@ def _resolve_model(
 def _run_model_slowmo(
     *,
     input_video: Path,
-    output_video: Path,
-    flow_video: Path | None,
+    run_dir: Path,
+    filename_prefix: str,
     arch: str,
     context_frames: int,
     checkpoint_path: str | Path | None,
@@ -233,7 +261,7 @@ def _run_model_slowmo(
         raise gr.Error(str(exc)) from exc
     threshold = float(scene_threshold) if enable_scene_cut else None
     fps_override = float(output_fps) if output_fps is not None and float(output_fps) > 0.0 else None
-    amp_dtype = "bf16" if device.type == "cuda" else "fp32"
+    amp_dtype = resolve_amp_dtype("bf16", device)
 
     model: BaseFrameGenerator | None = None
     try:
@@ -242,6 +270,9 @@ def _run_model_slowmo(
         )
         params = count_parameters(model, trainable_only=False)
         resolved_k = model.context_frames
+        out_video = run_dir / f"{filename_prefix}_{resolved_arch}_k{resolved_k}.mp4"
+        flow_video = run_dir / f"flow_{resolved_arch}_k{resolved_k}.mp4"
+
         inferencer = VideoSlowMoInferencer(
             model,
             device=device,
@@ -251,12 +282,12 @@ def _run_model_slowmo(
         )
         result = inferencer.interpolate_video(
             input_video,
-            output_video,
+            out_video,
             output_fps=fps_override,
             slow_audio=bool(slow_audio),
         )
         flow_out: Path | None = None
-        if render_flow and flow_video is not None and type(model).__name__ != "FLAVRNet":
+        if render_flow and getattr(model, "supports_flow", False):
             flow_out, _ = render_flow_video(
                 model,
                 input_video,
@@ -264,6 +295,9 @@ def _run_model_slowmo(
                 device=device,
                 amp_dtype=amp_dtype,
                 sync_4x=True,
+                output_fps=fps_override,
+                tile_size=tile_size,
+                scene_threshold=threshold,
             )
         return _SingleInferenceArtifact(
             arch=resolved_arch,
@@ -274,6 +308,10 @@ def _run_model_slowmo(
             flow_path=flow_out,
             mismatch_note=mismatch_note,
         )
+    except gr.Error:
+        raise
+    except Exception as exc:
+        raise gr.Error(f"Inference failed: {exc}") from exc
     finally:
         release_model(model)
 
@@ -291,20 +329,19 @@ def run_single_slowmo(
     output_fps: float = 0.0,
     render_flow: bool = True,
     session_manager: DemoSessionManager | None = None,
+    session_key: str = "default",
     device: torch.device | str | None = None,
 ) -> tuple[str, str | None, str, list[list[Any]]]:
-    """Generate a 4x slow-motion MP4 (+ optional optical flow MP4) for one model."""
+    """Generate a 4x slow-motion MP4 (+ optional IFNet optical flow MP4) for one model."""
     src_video = _normalize_video_input(video_input)
     manager = session_manager or DemoSessionManager(max_kept_runs=2)
-    run_dir = manager.new_run_dir("single")
+    run_dir = manager.new_run_dir("single", session_key=session_key)
     dev = resolve_device(device)
 
-    out_video = run_dir / f"slowmo_{arch}_k{int(context_frames)}.mp4"
-    flow_video = run_dir / f"flow_{arch}_k{int(context_frames)}.mp4"
     artifact = _run_model_slowmo(
         input_video=src_video,
-        output_video=out_video,
-        flow_video=flow_video,
+        run_dir=run_dir,
+        filename_prefix="slowmo",
         arch=arch,
         context_frames=int(context_frames),
         checkpoint_path=checkpoint_path,
@@ -331,7 +368,8 @@ def run_single_slowmo(
         notes.append(f"- *Note*: {artifact.mismatch_note}")
     if render_flow and artifact.flow_path is None:
         notes.append(
-            "- *Flow View*: FLAVR is flow-free (3D U-Net), so optical flow visualization is omitted."
+            f"- *Flow View*: `{artifact.arch}` does not expose explicit optical flow tensors "
+            "(HSV flow rendering is available for `ifnet`)."
         )
 
     rows = [
@@ -365,6 +403,7 @@ def run_architecture_race(
     slow_audio: bool = False,
     output_fps: float = 0.0,
     session_manager: DemoSessionManager | None = None,
+    session_key: str = "default",
     device: torch.device | str | None = None,
 ) -> tuple[str, str, list[list[Any]]]:
     """Run FLAVR, IFNet, and EMA-VFI sequentially on the same input clip and build a grid MP4."""
@@ -374,20 +413,20 @@ def run_architecture_race(
         raise gr.Error(f"context_frames must be one of {VALID_CONTEXT_FRAMES}, got {k}.")
 
     manager = session_manager or DemoSessionManager(max_kept_runs=2)
-    run_dir = manager.new_run_dir("race")
+    run_dir = manager.new_run_dir("race", session_key=session_key)
     dev = resolve_device(device)
     ckpts = checkpoint_map or {}
 
     panel_videos: dict[str, Path] = {}
+    seen_labels: dict[str, int] = {}
     rows: list[list[Any]] = []
     notes: list[str] = [f"**3-Architecture Race** (`K={k}` on `{dev}`):"]
 
-    for arch in SUPPORTED_ARCHS:
-        panel_out = run_dir / f"race_{arch}_k{k}.mp4"
+    for slot_idx, arch in enumerate(SUPPORTED_ARCHS):
         artifact = _run_model_slowmo(
             input_video=src_video,
-            output_video=panel_out,
-            flow_video=None,
+            run_dir=run_dir,
+            filename_prefix=f"race_slot{slot_idx}",
             arch=arch,
             context_frames=k,
             checkpoint_path=ckpts.get(arch),
@@ -400,30 +439,38 @@ def run_architecture_race(
             device=dev,
         )
         res = artifact.result
-        label = _ARCH_SHORT_LABELS.get(artifact.arch, artifact.arch.upper())
-        panel_videos[label] = res.output_path
+        base_label = _ARCH_SHORT_LABELS.get(artifact.arch, artifact.arch.upper())
+        seen_count = seen_labels.get(base_label, 0) + 1
+        seen_labels[base_label] = seen_count
+        panel_label = base_label if seen_count == 1 else f"{base_label} #{seen_count}"
+
+        panel_videos[panel_label] = res.output_path
         rows.append(
             [
-                label,
-                artifact.context_frames,
-                round(artifact.params / 1e6, 3),
+                panel_label,
+                str(artifact.context_frames),
+                f"{artifact.params / 1e6:.3f}",
                 artifact.weight_source,
-                res.input_frames,
-                res.output_frames,
-                round(res.output_fps, 2),
-                res.scene_cuts,
-                res.tiles_per_interval,
-                round(res.elapsed_sec, 2),
-                round(res.peak_vram_mb, 1),
+                str(res.input_frames),
+                str(res.output_frames),
+                f"{res.output_fps:.2f}",
+                str(res.scene_cuts),
+                str(res.tiles_per_interval),
+                f"{res.elapsed_sec:.2f}",
+                f"{res.peak_vram_mb:.1f}",
             ]
         )
         if artifact.mismatch_note:
-            notes.append(f"- `{label}`: {artifact.mismatch_note}")
+            notes.append(f"- `{panel_label}`: {artifact.mismatch_note}")
 
-    grid_out = render_comparison_grid_video(
-        panel_videos,
-        run_dir / f"race_comparison_grid_k{k}.mp4",
-    )
+    try:
+        grid_out = render_comparison_grid_video(
+            panel_videos,
+            run_dir / f"race_comparison_grid_k{k}.mp4",
+        )
+    except Exception as exc:
+        raise gr.Error(f"Failed to render comparison grid video: {exc}") from exc
+
     if any(str(row[3]).startswith("untrained") for row in rows):
         notes.append("- *Notice*: Models without checkpoints used random-init demo weights.")
     return str(grid_out), "\n".join(notes), rows
@@ -434,25 +481,41 @@ def discover_default_checkpoints(
     *,
     context_frames: int = 4,
 ) -> tuple[str, str, str]:
-    """Scan `runs/` for `best_psnr.pt` (fallback `last.pt`) matching each architecture."""
+    """Scan `runs/` and inspect checkpoint metadata to match each `(arch, K)` slot."""
     base = Path(runs_dir)
-    resolved: list[str] = []
-    for arch in SUPPORTED_ARCHS:
-        found = ""
-        if base.is_dir():
-            preferred = base / f"{arch}_k{context_frames}"
-            candidates = [preferred] if preferred.is_dir() else []
-            candidates.extend(sorted(p for p in base.glob(f"*{arch}*") if p.is_dir()))
-            for folder in candidates:
-                for name in ("best_psnr.pt", "best_lpips.pt", "last.pt"):
-                    ckpt = folder / name
-                    if ckpt.is_file():
-                        found = str(ckpt)
-                        break
-                if found:
-                    break
-        resolved.append(found)
-    return resolved[0], resolved[1], resolved[2]
+    by_arch: dict[str, str] = {arch: "" for arch in SUPPORTED_ARCHS}
+    if not base.is_dir():
+        return "", "", ""
+
+    try:
+        candidates = discover_run_checkpoints(base)
+    except FileNotFoundError:
+        return "", "", ""
+
+    # Prioritize exact `<arch>_k<K>` directory matches first when present.
+    def _priority(path: Path) -> tuple[int, str]:
+        parent_name = path.parent.name.lower()
+        exact = any(parent_name == f"{a}_k{int(context_frames)}" for a in SUPPORTED_ARCHS)
+        return (0 if exact else 1, str(path))
+
+    for ckpt in sorted(candidates, key=_priority):
+        try:
+            ckpt_arch, ckpt_k = read_checkpoint_model_spec(ckpt)
+        except Exception:
+            continue
+        if ckpt_k == int(context_frames) and ckpt_arch in by_arch and not by_arch[ckpt_arch]:
+            by_arch[ckpt_arch] = str(ckpt)
+
+    return by_arch["flavr"], by_arch["ifnet"], by_arch["emavfi"]
+
+
+def _guard_ui_call[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    try:
+        return fn(*args, **kwargs)
+    except gr.Error:
+        raise
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
 
 
 def build_demo(
@@ -460,18 +523,21 @@ def build_demo(
     workspace_dir: str | Path | None = None,
 ) -> gr.Blocks:
     """Construct the interactive Gradio 6 Blocks application for 4x VFI."""
-    session_manager = DemoSessionManager(workspace_dir=workspace_dir)
+    session_manager = DemoSessionManager(workspace_dir=workspace_dir, max_kept_runs=6)
     default_ckpt_str = str(default_checkpoint) if default_checkpoint else ""
     default_race_ckpts = {"flavr": "", "ifnet": "", "emavfi": ""}
     if default_ckpt_str and Path(default_ckpt_str).is_file():
-        lower = Path(default_ckpt_str).name.lower() + str(Path(default_ckpt_str).parent).lower()
-        for arch in SUPPORTED_ARCHS:
-            if arch in lower:
-                default_race_ckpts[arch] = default_ckpt_str
+        try:
+            ckpt_arch, _ = read_checkpoint_model_spec(default_ckpt_str)
+            if ckpt_arch in default_race_ckpts:
+                default_race_ckpts[ckpt_arch] = default_ckpt_str
+        except Exception:
+            pass
 
     def _on_load_sample() -> str:
-        run_dir = session_manager.new_run_dir("sample")
-        return str(create_demo_sample_video(run_dir / "sample_motion.mp4"))
+        return _guard_ui_call(
+            lambda: str(create_demo_sample_video(session_manager.new_sample_path()))
+        )
 
     def _on_single_run(
         video_in: Any,
@@ -484,8 +550,10 @@ def build_demo(
         slow_audio: bool,
         out_fps: float,
         show_flow: bool,
+        session_id: str,
     ) -> tuple[str, str | None, str, list[list[Any]]]:
-        return run_single_slowmo(
+        return _guard_ui_call(
+            run_single_slowmo,
             video_in,
             arch=arch,
             context_frames=int(k),
@@ -497,6 +565,7 @@ def build_demo(
             output_fps=out_fps,
             render_flow=show_flow,
             session_manager=session_manager,
+            session_key=session_id or "default",
         )
 
     def _on_race_run(
@@ -510,8 +579,10 @@ def build_demo(
         scene_thresh: float,
         slow_audio: bool,
         out_fps: float,
+        session_id: str,
     ) -> tuple[str, str, list[list[Any]]]:
-        return run_architecture_race(
+        return _guard_ui_call(
+            run_architecture_race,
             video_in,
             context_frames=int(k),
             checkpoint_map={"flavr": flavr_ckpt, "ifnet": ifnet_ckpt, "emavfi": emavfi_ckpt},
@@ -521,9 +592,11 @@ def build_demo(
             slow_audio=slow_audio,
             output_fps=out_fps,
             session_manager=session_manager,
+            session_key=session_id or "default",
         )
 
     with gr.Blocks(title="Deep Frame Generation (dfg) — 4x Slow-Mo Studio") as demo:
+        session_id_state = gr.State(value=lambda: uuid.uuid4().hex[:8])
         gr.Markdown(
             "# Deep Frame Generation (`dfg`) — 4x Slow-Motion VFI Studio\n"
             "Compare **FLAVR** (3D U-Net), **IFNet** (Coarse-to-Fine Optical Flow), and "
@@ -578,14 +651,14 @@ def build_demo(
                         with gr.Row():
                             s_slow_audio = gr.Checkbox(value=False, label="Slow Audio 0.25x")
                             s_render_flow = gr.Checkbox(
-                                value=True, label="Render HSV Flow (IFNet/EMA-VFI)"
+                                value=True, label="Render HSV Flow (IFNet only)"
                             )
                         s_run_btn = gr.Button("Generate 4x Slow-Mo", variant="primary")
 
                     with gr.Column(scale=1):
                         s_video_out = gr.Video(label="4x Slow-Motion Output", include_audio=True)
                         s_flow_out = gr.Video(
-                            label="Bidirectional Optical Flow (HSV)", include_audio=False
+                            label="Optical Flow t->0 (IFNet HSV)", include_audio=False
                         )
                         s_status = gr.Markdown(
                             "Upload a clip or load the sample clip to run 4x interpolation."
@@ -612,6 +685,7 @@ def build_demo(
                         s_slow_audio,
                         s_fps,
                         s_render_flow,
+                        session_id_state,
                     ],
                     outputs=[s_video_out, s_flow_out, s_status, s_table],
                 )
@@ -687,7 +761,9 @@ def build_demo(
 
                 r_sample_btn.click(fn=_on_load_sample, outputs=[r_video_in])
                 r_discover_btn.click(
-                    fn=lambda k: discover_default_checkpoints("runs", context_frames=int(k)),
+                    fn=lambda k: _guard_ui_call(
+                        discover_default_checkpoints, "runs", context_frames=int(k)
+                    ),
                     inputs=[r_k],
                     outputs=[r_flavr_ckpt, r_ifnet_ckpt, r_emavfi_ckpt],
                 )
@@ -704,6 +780,7 @@ def build_demo(
                         r_scene_thresh,
                         r_slow_audio,
                         r_fps,
+                        session_id_state,
                     ],
                     outputs=[r_grid_out, r_status, r_table],
                 )
@@ -731,6 +808,7 @@ def launch_demo(
         share=share,
         quiet=quiet,
         prevent_thread_lock=prevent_thread_lock,
+        show_error=True,
         theme=gr.themes.Soft(),
         allowed_paths=[str(session_manager.root_dir)],
     )

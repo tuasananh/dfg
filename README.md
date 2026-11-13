@@ -20,7 +20,7 @@
 ## Quickstart
 
 ### 1. Environment
-System dependencies (Arch Linux): Python 3.12+, `uv`, `ffmpeg` (with `ffprobe`), and NVIDIA CUDA drivers for GPU acceleration.
+System dependencies (Arch Linux): Python 3.12 (`<3.13`), `uv`, `ffmpeg` (with `ffprobe`), and NVIDIA CUDA drivers for GPU acceleration.
 
 ```bash
 uv sync
@@ -76,8 +76,8 @@ uv run dfg compare \
 
 Generated report artifacts under `--out-dir`:
 - `benchmark_summary.csv` and `benchmark_summary.md`
-- `quality_vs_latency.png` (PSNR vs per-interval latency with marker size encoding LPIPS)
-- Optional `compare_grid.mp4`, `ifnet_flow.mp4` (HSV bidirectional optical flow), and `error_heatmap.mp4` (when `--gt-video` is supplied)
+- `quality_vs_latency.png` (side-by-side `PSNR` vs `4x Output FPS` and `LPIPS` vs `4x Output FPS` scatter charts, colored by architecture and shaped by context `K`)
+- Optional `compare_grid.mp4`, `ifnet_flow.mp4` (`t->0` HSV optical flow for `IFNet`), and `error_heatmap.mp4` (when `--gt-video` is supplied)
 
 ### 5. Render 4x Slow-Motion Videos
 
@@ -97,7 +97,7 @@ uv run dfg demo --checkpoint runs/ifnet_k4/best_psnr.pt --port 7860
 ```
 
 ## Agent Tooling (`dfg-lab` MCP & Skills)
-- **MCP Server** (`uv run dfg mcp` / `dfg-mcp`): Exposes `inspect_gpu_status`, `inspect_model_profile`, `list_experiment_runs`, and `probe_video_clip` in [`src/dfg/mcp_server.py`](src/dfg/mcp_server.py) (configured in [`.agents/plugins/dfg-dev/`](.agents/plugins/dfg-dev/plugin.json)).
+- **MCP Server** (`uv run dfg mcp` / `dfg-mcp`): Exposes `inspect_gpu_status`, `inspect_model_profile`, `list_experiment_runs`, and `probe_video_clip` in [`src/dfg/mcp_server.py`](src/dfg/mcp_server.py) (plugin manifest in [`plugin.json`](.agents/plugins/dfg-dev/plugin.json) and MCP launcher in [`mcp_config.json`](.agents/plugins/dfg-dev/mcp_config.json)).
 - **Project Skills**:
   - [`.agents/skills/vfi-architecture-contracts/SKILL.md`](.agents/skills/vfi-architecture-contracts/SKILL.md)
   - [`.agents/skills/ffmpeg-video-qa/SKILL.md`](.agents/skills/ffmpeg-video-qa/SKILL.md)

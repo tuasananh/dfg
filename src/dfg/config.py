@@ -337,10 +337,21 @@ def _load_raw_yaml(path: Path, _visited: set[Path] | None = None) -> dict[str, A
     return raw
 
 
-def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> ExperimentConfig:
-    """Load an ExperimentConfig from YAML with optional _base_ inheritance and dot-path overrides."""
+def merge_raw_config(path: str | Path, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load raw YAML with `_base_` inheritance and optional dot-path overrides without validating."""
     raw = _load_raw_yaml(Path(path))
     if overrides:
         expanded_overrides = _expand_dot_overrides(overrides)
         raw = _deep_merge(raw, expanded_overrides)
+    return raw
+
+
+def expand_dot_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Expand flat dot-separated keys (e.g. {'train.lr': 1e-4}) into nested dicts."""
+    return _expand_dot_overrides(overrides)
+
+
+def load_config(path: str | Path, overrides: dict[str, Any] | None = None) -> ExperimentConfig:
+    """Load an ExperimentConfig from YAML with optional _base_ inheritance and dot-path overrides."""
+    raw = merge_raw_config(path, overrides=overrides)
     return ExperimentConfig.from_dict(raw, source=str(path))

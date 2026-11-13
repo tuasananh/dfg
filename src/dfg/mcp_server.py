@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import gc
 import time
 from pathlib import Path
 from typing import Any
@@ -93,6 +91,12 @@ def inspect_model_profile(
         }
 
     try:
+        from dfg.engine.inferencer import (
+            autocast_context,
+            release_model,
+            resolve_amp_dtype,
+            resolve_device,
+        )
         from dfg.models import build_model
         from dfg.models.base import count_parameters
     except ImportError as exc:
@@ -101,7 +105,8 @@ def inspect_model_profile(
             "message": f"Model registry not available yet: {exc}",
         }
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(None)
+    amp_dtype = resolve_amp_dtype("bf16", device)
     model = None
     anchors = None
     out = None
@@ -115,12 +120,7 @@ def inspect_model_profile(
         params = count_parameters(model)
         anchors = torch.rand(1, context_frames, 3, height, width, device=device)
 
-        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-        amp_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if use_bf16
-            else contextlib.nullcontext()
-        )
+        amp_ctx = autocast_context(device, amp_dtype)
 
         # Warmup pass so kernel JIT/allocation does not skew latency.
         with torch.no_grad(), amp_ctx:
@@ -154,10 +154,8 @@ def inspect_model_profile(
     except Exception as exc:
         return {"status": "error", "message": str(exc)}
     finally:
-        del out, anchors, model
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        del out, anchors
+        release_model(model)
 
 
 @mcp.tool()

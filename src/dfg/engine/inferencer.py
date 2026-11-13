@@ -16,7 +16,7 @@ import torch
 
 from dfg.config import ExperimentConfig
 from dfg.models import build_model
-from dfg.models.base import BaseFrameGenerator, pad_to_multiple, unpad
+from dfg.models.base import BaseFrameGenerator, get_model_device, pad_to_multiple, unpad
 from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter
 
 
@@ -116,6 +116,68 @@ def release_model(model: BaseFrameGenerator | None) -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def resolve_effective_tile_size(
+    tile_size: int | str | None,
+    height: int,
+    width: int,
+) -> int | None:
+    """Resolve explicit or `'auto'` spatial tile size (`768px` when max dim > `960px`)."""
+    if tile_size == "auto":
+        return 768 if max(height, width) > 960 else None
+    assert not isinstance(tile_size, str)
+    return tile_size
+
+
+def discover_run_checkpoints(runs_dir: str | Path) -> list[Path]:
+    """Resolve one checkpoint per run subdir (`best_psnr.pt` > `best_lpips.pt` > `last.pt`)."""
+    base = Path(runs_dir)
+    if not base.is_dir():
+        raise FileNotFoundError(f"Runs directory not found: {base}")
+
+    discovered: list[Path] = []
+    priority_names = ("best_psnr.pt", "best_lpips.pt", "last.pt")
+    for sub in sorted(p for p in base.iterdir() if p.is_dir()):
+        for name in priority_names:
+            candidate = sub / name
+            if candidate.is_file():
+                discovered.append(candidate)
+                break
+
+    if not discovered:
+        for name in priority_names:
+            candidate = base / name
+            if candidate.is_file():
+                discovered.append(candidate)
+                break
+    if not discovered:
+        discovered.extend(sorted(base.glob("*.pt")))
+
+    if not discovered:
+        raise FileNotFoundError(
+            f"No checkpoints found in {base} "
+            "(expected <run_dir>/{best_psnr.pt,best_lpips.pt,last.pt})."
+        )
+    return discovered
+
+
+def read_checkpoint_model_spec(checkpoint_path: str | Path) -> tuple[str, int]:
+    """Read `(arch, context_frames)` from checkpoint metadata without instantiating GPU tensors."""
+    path = Path(checkpoint_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict) or not isinstance(ckpt.get("config"), dict):
+        raise ValueError(f"Checkpoint {checkpoint_path} is missing config metadata")
+    model_cfg = ckpt["config"].get("model")
+    if (
+        not isinstance(model_cfg, dict)
+        or "arch" not in model_cfg
+        or "context_frames" not in model_cfg
+    ):
+        raise ValueError(f"Checkpoint {checkpoint_path} is missing config.model metadata")
+    return str(model_cfg["arch"]), int(model_cfg["context_frames"])
 
 
 def load_model_from_checkpoint(
@@ -386,11 +448,11 @@ class VideoSlowMoInferencer:
         scene_threshold: float | None = 0.35,
     ) -> None:
         if device is None:
-            try:
-                model_device = next(model.parameters()).device
-            except StopIteration:
-                model_device = resolve_device(None)
-            self.device = model_device
+            has_tensors = (
+                next(model.parameters(), None) is not None
+                or next(model.buffers(), None) is not None
+            )
+            self.device = get_model_device(model) if has_tensors else resolve_device(None)
         else:
             self.device = resolve_device(device)
             model.to(self.device)
@@ -422,10 +484,7 @@ class VideoSlowMoInferencer:
         self.scene_threshold = scene_threshold
 
     def _resolve_tile_size(self, height: int, width: int) -> int | None:
-        if self.tile_size == "auto":
-            return 768 if max(height, width) > 960 else None
-        assert not isinstance(self.tile_size, str)
-        return self.tile_size
+        return resolve_effective_tile_size(self.tile_size, height, width)
 
     def interpolate_interval(self, anchors: torch.Tensor) -> tuple[torch.Tensor, bool]:
         """Interpolate [t=0.25, 0.50, 0.75] for a single (K, 3, H, W) or (1, K, 3, H, W) window."""

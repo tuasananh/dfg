@@ -9,10 +9,12 @@ from dfg.engine.inferencer import (
     build_tile_weight_2d,
     compute_scene_cut_score,
     compute_tile_grid,
+    discover_run_checkpoints,
     is_scene_cut,
     iter_context_windows,
     load_model_from_checkpoint,
     parse_tile_size,
+    read_checkpoint_model_spec,
     release_model,
 )
 from dfg.engine.trainer import Trainer, TrainResult, train_from_config
@@ -26,10 +28,12 @@ __all__ = [
     "build_tile_weight_2d",
     "compute_scene_cut_score",
     "compute_tile_grid",
+    "discover_run_checkpoints",
     "is_scene_cut",
     "iter_context_windows",
     "load_model_from_checkpoint",
     "parse_tile_size",
+    "read_checkpoint_model_spec",
     "release_model",
     "train_from_config",
 ]

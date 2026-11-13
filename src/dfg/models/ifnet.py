@@ -179,6 +179,7 @@ class IFNet(BaseFrameGenerator):
     """Coarse-to-fine optical flow, backward warping, occlusion mask, and U-Net refinement."""
 
     supports_arbitrary_t: bool = True
+    supports_flow: bool = True
 
     def __init__(self, context_frames: int = 4, base_channels: int | None = None) -> None:
         super().__init__(context_frames=context_frames, base_channels=base_channels)

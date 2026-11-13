@@ -387,10 +387,11 @@ def test_visualizers_flow_heatmap_grid_and_reports(tmp_path: Path) -> None:
     assert probe_video(flow_mp4).nb_frames == 4 * 6 - 3
     assert mask_mp4 is not None and probe_video(mask_mp4).nb_frames == 4 * 6 - 3
 
-    bad_flow = tmp_path / "should_not_exist.mp4"
-    with pytest.raises(ValueError, match="FLAVRNet"):
-        render_flow_video(build_model("flavr", context_frames=2), in_mp4, bad_flow)
-    assert not bad_flow.exists()
+    for no_flow_arch in ("flavr", "emavfi"):
+        bad_flow = tmp_path / f"should_not_exist_{no_flow_arch}.mp4"
+        with pytest.raises(ValueError, match="does not expose optical flow tensors"):
+            render_flow_video(build_model(no_flow_arch, context_frames=2), in_mp4, bad_flow)
+        assert not bad_flow.exists()
 
     # Multi-panel comparison grid & error heatmap MP4.
     grid_mp4 = render_comparison_grid_video(

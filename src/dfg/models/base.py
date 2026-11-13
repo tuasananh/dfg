@@ -197,6 +197,14 @@ def count_parameters(model: nn.Module, trainable_only: bool = True) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
+def get_model_device(model: nn.Module) -> torch.device:
+    """Return device of the first parameter or buffer in `model`, defaulting to CPU."""
+    first_tensor = next(model.parameters(), None)
+    if first_tensor is None:
+        first_tensor = next(model.buffers(), None)
+    return first_tensor.device if first_tensor is not None else torch.device("cpu")
+
+
 def estimate_macs(
     model: BaseFrameGenerator,
     height: int = 256,
@@ -210,7 +218,7 @@ def estimate_macs(
     first_tensor = next(model.parameters(), None)
     if first_tensor is None:
         first_tensor = next(model.buffers(), None)
-    orig_device = first_tensor.device if first_tensor is not None else torch.device("cpu")
+    orig_device = get_model_device(model)
     model_dtype = first_tensor.dtype if first_tensor is not None else torch.float32
     target_device = torch.device(device) if device is not None else orig_device
 
@@ -283,6 +291,7 @@ class BaseFrameGenerator(nn.Module, ABC):
     """Abstract base class enforcing standardized 4x and arbitrary-t VFI contracts."""
 
     supports_arbitrary_t: bool = True
+    supports_flow: bool = False
 
     def __init__(self, context_frames: int, base_channels: int | None = None) -> None:
         super().__init__()

@@ -18,12 +18,23 @@ from matplotlib.figure import Figure
 
 from dfg.engine.inferencer import (
     autocast_context,
+    build_tile_weight_2d,
+    compute_tile_grid,
+    is_scene_cut,
     iter_context_windows,
+    parse_tile_size,
     resolve_amp_dtype,
     resolve_device,
+    resolve_effective_tile_size,
 )
 from dfg.eval.metrics import EvalMetrics
-from dfg.models.base import BaseFrameGenerator, pad_to_multiple, unpad
+from dfg.models.base import (
+    BaseFrameGenerator,
+    extract_central_pair,
+    get_model_device,
+    pad_to_multiple,
+    unpad,
+)
 from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter
 
 
@@ -259,6 +270,69 @@ def _write_interval_frames(
         writer.write_frame(frames_rgb[0])
 
 
+def _predict_flows_and_masks(
+    model: BaseFrameGenerator,
+    interval_anchors: torch.Tensor,
+    *,
+    dev: torch.device,
+    dtype: torch.dtype,
+    sync_4x: bool,
+    need_mask: bool,
+    tile_size: int | str | None,
+    tile_overlap: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run flow (t->0) and optional occlusion mask inference with optional tiled blending."""
+    _, _, height, width = interval_anchors.shape
+    eff_tile = resolve_effective_tile_size(tile_size, height, width)
+    tiles = compute_tile_grid(height, width, tile_size=eff_tile, overlap=tile_overlap)
+    t_mid = torch.tensor([[0.5]], dtype=torch.float32, device=dev) if not sync_4x else None
+
+    def _run_patch(anchors_4d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        batch = anchors_4d.unsqueeze(0).to(dev, non_blocking=True)
+        padded, orig_hw = pad_to_multiple(batch, multiple=64)
+        with autocast_context(dev, dtype):
+            out = model.predict_interval(padded) if sync_4x else model.predict_at_t(padded, t_mid)
+        if out.flows is None:
+            raise ValueError(
+                f"Model architecture {type(model).__name__} does not expose optical flow tensors"
+            )
+        flow_f32 = unpad(out.flows, orig_hw)[0, :, :2].float()
+        mask_f32 = (
+            unpad(out.masks, orig_hw)[0, :, :1].float().clamp(0.0, 1.0)
+            if (need_mask and out.masks is not None)
+            else None
+        )
+        return flow_f32, mask_f32
+
+    if len(tiles) == 1 and tiles[0] == (0, height, 0, width):
+        flow_f32, mask_f32 = _run_patch(interval_anchors)
+        return flow_f32.cpu(), (mask_f32[:, 0].cpu() if mask_f32 is not None else None)
+
+    n_steps = 3 if sync_4x else 1
+    flow_accum = torch.zeros(n_steps, 2, height, width, dtype=torch.float32, device=dev)
+    mask_accum = (
+        torch.zeros(n_steps, 1, height, width, dtype=torch.float32, device=dev)
+        if need_mask
+        else None
+    )
+    weight_sum = torch.zeros(1, 1, height, width, dtype=torch.float32, device=dev)
+    saw_mask = False
+
+    for y0, y1, x0, x1 in tiles:
+        t_flow, t_mask = _run_patch(interval_anchors[:, :, y0:y1, x0:x1])
+        w2d = build_tile_weight_2d(y0, y1, x0, x1, height, width, tile_overlap, device=dev)
+        flow_accum[:, :, y0:y1, x0:x1] += t_flow * w2d
+        if mask_accum is not None and t_mask is not None:
+            mask_accum[:, :, y0:y1, x0:x1] += t_mask * w2d
+            saw_mask = True
+        weight_sum[:, :, y0:y1, x0:x1] += w2d
+
+    norm = weight_sum.clamp_min(1e-6)
+    flows_out = (flow_accum / norm).cpu()
+    masks_out = (mask_accum / norm)[:, 0].cpu() if (mask_accum is not None and saw_mask) else None
+    return flows_out, masks_out
+
+
 def render_flow_video(
     model: BaseFrameGenerator,
     input_video: str | Path,
@@ -270,15 +344,27 @@ def render_flow_video(
     max_flow: float | None = 20.0,
     sync_4x: bool = True,
     crf: int = 18,
+    codec: str = "libx264",
+    output_fps: float | None = None,
+    tile_size: int | str | None = "auto",
+    tile_overlap: int = 64,
+    scene_threshold: float | None = 0.35,
 ) -> tuple[Path, Path | None]:
-    """Visualize bidirectional flow (and optional occlusion mask) predicted on each interval."""
-    if type(model).__name__ == "FLAVRNet":
-        raise ValueError("Model architecture FLAVRNet does not expose optical flow tensors")
+    """Render t->0 HSV optical flow (and optional occlusion mask) for flow-capable models (IFNet)."""
+    if not getattr(model, "supports_flow", False):
+        raise ValueError(
+            f"Model architecture {type(model).__name__} does not expose optical flow tensors"
+        )
+    parsed_tile = parse_tile_size(tile_size) if tile_size is not None else None
+    if tile_overlap < 0:
+        raise ValueError(f"tile_overlap must be non-negative; got {tile_overlap}")
+    tile_limit = 768 if parsed_tile == "auto" else parsed_tile
+    if isinstance(tile_limit, int) and tile_overlap >= tile_limit:
+        raise ValueError(
+            f"tile_overlap ({tile_overlap}) must be strictly less than tile_size ({tile_limit})"
+        )
 
-    try:
-        orig_device = next(model.parameters()).device
-    except StopIteration:
-        orig_device = torch.device("cpu")
+    orig_device = get_model_device(model)
     was_training = model.training
     dev = resolve_device(device)
     moved = dev != orig_device
@@ -291,6 +377,11 @@ def render_flow_video(
         with contextlib.ExitStack() as stack:
             reader = stack.enter_context(VideoFrameReader(input_video, as_float=True))
             meta = reader.meta
+            fps_out = (
+                float(output_fps)
+                if output_fps is not None and float(output_fps) > 0.0
+                else float(meta.fps)
+            )
             flow_writer: VideoFrameWriter | None = None
             mask_writer: VideoFrameWriter | None = None
 
@@ -302,7 +393,8 @@ def render_flow_video(
                             out_flow_path,
                             width=meta.width,
                             height=meta.height,
-                            fps=meta.fps,
+                            fps=fps_out,
+                            codec=codec,
                             crf=crf,
                         )
                     )
@@ -312,7 +404,8 @@ def render_flow_video(
                             out_mask_path,
                             width=meta.width,
                             height=meta.height,
-                            fps=meta.fps,
+                            fps=fps_out,
+                            codec=codec,
                             crf=crf,
                         )
                     )
@@ -320,12 +413,13 @@ def render_flow_video(
 
             black = np.zeros((meta.height, meta.width, 3), dtype=np.uint8)
             neutral_mask = np.full((meta.height, meta.width, 3), fill_value=128, dtype=np.uint8)
+            n_slots = 3 if sync_4x else 1
 
             with torch.inference_mode():
                 for _anchor, interval_anchors in iter_context_windows(
                     reader,
                     context_frames=model.context_frames,
-                    scene_threshold=None,
+                    scene_threshold=scene_threshold,
                 ):
                     if interval_anchors is None:
                         if sync_4x or flow_writer is None:
@@ -335,30 +429,26 @@ def render_flow_video(
                                 mw.write_frame(neutral_mask)
                         continue
 
-                    batch_anchors = interval_anchors.unsqueeze(0).to(dev, non_blocking=True)
-                    padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
-                    if sync_4x:
-                        with autocast_context(dev, dtype):
-                            out = model.predict_interval(padded)
-                    else:
-                        t_mid = torch.tensor([[0.5]], dtype=torch.float32, device=dev)
-                        with autocast_context(dev, dtype):
-                            out = model.predict_at_t(padded, t_mid)
+                    f0, f1 = extract_central_pair(interval_anchors.unsqueeze(0))
+                    if is_scene_cut(f0[0], f1[0], threshold=scene_threshold):
+                        fw, mw = _ensure_writers()
+                        _write_interval_frames(fw, [black] * n_slots, sync_4x=sync_4x)
+                        if mw is not None:
+                            _write_interval_frames(mw, [neutral_mask] * n_slots, sync_4x=sync_4x)
+                        continue
 
-                    if out.flows is None:
-                        raise ValueError(
-                            f"Model architecture {type(model).__name__} "
-                            "does not expose optical flow tensors"
-                        )
-
-                    fw, mw = _ensure_writers()
-                    flows = unpad(out.flows, orig_hw)[0, :, :2].float().cpu()
-                    masks = (
-                        unpad(out.masks, orig_hw)[0, :, 0].float().clamp(0.0, 1.0).cpu()
-                        if out.masks is not None
-                        else None
+                    flows, masks = _predict_flows_and_masks(
+                        model,
+                        interval_anchors,
+                        dev=dev,
+                        dtype=dtype,
+                        sync_4x=sync_4x,
+                        need_mask=out_mask_path is not None,
+                        tile_size=parsed_tile,
+                        tile_overlap=tile_overlap,
                     )
 
+                    fw, mw = _ensure_writers()
                     flow_rgb_list = [
                         flow_to_rgb(flows[t], max_flow=max_flow) for t in range(flows.shape[0])
                     ]

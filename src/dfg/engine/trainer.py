@@ -165,7 +165,9 @@ class Trainer:
     ) -> None:
         cfg.validate()
         self.cfg = cfg
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from dfg.engine.inferencer import resolve_device
+
+        self.device = resolve_device(device)
         self.eval_lpips = eval_lpips
         seed_everything(cfg.train.seed)
 
