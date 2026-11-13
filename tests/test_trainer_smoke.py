@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from pathlib import Path
 
 import pytest
 import torch
+from rich.console import Console
 
 from dfg.config import load_config
 from dfg.data.prepare import generate_synthetic_dataset
@@ -312,3 +314,73 @@ def test_rtx4080_emavfi_k4_full_patch_train_vram(tmp_path: Path) -> None:
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
     assert res.epochs_completed == 1
     assert peak_mb < 5500.0, f"Peak VRAM {peak_mb:.1f} MB exceeded 5500 MB budget"
+
+
+def test_trainer_progress_bar_and_quiet_modes(
+    tmp_path: Path,
+    synthetic_smoke_manifest: Path,
+) -> None:
+    buf = io.StringIO()
+    term_console = Console(file=buf, force_terminal=True, width=140)
+    cfg_on = load_config(
+        "configs/smoke.yaml",
+        overrides={
+            "model.arch": "flavr",
+            "model.context_frames": 2,
+            "data.manifest_path": str(synthetic_smoke_manifest),
+            "data.patch_size": 64,
+            "data.num_workers": 0,
+            "loss.perceptual_weight": 0.0,
+            "train.epochs": 2,
+            "train.batch_size": 2,
+            "train.grad_accum_steps": 1,
+            "train.max_train_batches": 2,
+            "train.max_val_batches": 1,
+            "train.warmup_epochs": 0,
+            "train.amp_dtype": "fp32",
+            "train.output_dir": str(tmp_path / "prog_on"),
+        },
+    )
+    res_on = Trainer(
+        cfg_on,
+        device=torch.device("cpu"),
+        eval_lpips=False,
+        show_progress=True,
+        progress_console=term_console,
+    ).run()
+    rendered = buf.getvalue()
+    assert res_on.epochs_completed == 2
+    assert "Epoch 01/02" in rendered
+    assert "Epoch 02/02" in rendered
+    assert "val_psnr=" in rendered
+
+    quiet_buf = io.StringIO()
+    quiet_console = Console(file=quiet_buf, force_terminal=True, width=140)
+    cfg_off = load_config(
+        "configs/smoke.yaml",
+        overrides={
+            "model.arch": "flavr",
+            "model.context_frames": 2,
+            "data.manifest_path": str(synthetic_smoke_manifest),
+            "data.patch_size": 64,
+            "data.num_workers": 0,
+            "loss.perceptual_weight": 0.0,
+            "train.epochs": 1,
+            "train.batch_size": 2,
+            "train.grad_accum_steps": 1,
+            "train.max_train_batches": 2,
+            "train.max_val_batches": 1,
+            "train.warmup_epochs": 0,
+            "train.amp_dtype": "fp32",
+            "train.output_dir": str(tmp_path / "prog_off"),
+        },
+    )
+    res_off = Trainer(
+        cfg_off,
+        device=torch.device("cpu"),
+        eval_lpips=False,
+        show_progress=False,
+        progress_console=quiet_console,
+    ).run()
+    assert res_off.epochs_completed == 1
+    assert quiet_buf.getvalue() == ""

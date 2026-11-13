@@ -298,6 +298,13 @@ def train(
     no_lpips: Annotated[
         bool, typer.Option("--no-lpips", help="Skip LPIPS during validation.")
     ] = False,
+    progress: Annotated[
+        bool | None,
+        typer.Option(
+            "--progress/--no-progress",
+            help="Show live Rich training progress bars (auto-detected on TTY by default).",
+        ),
+    ] = None,
 ) -> None:
     """Train FLAVR, IFNet, or EMA-VFI from a YAML config with AMP bf16 and checkpoints."""
     from dfg.config import expand_dot_overrides, merge_raw_config
@@ -348,6 +355,7 @@ def train(
             overrides=overrides or None,
             resume_from=resume,
             eval_lpips=not no_lpips,
+            show_progress=progress,
         )
 
     table = Table(title="Training Complete")

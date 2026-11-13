@@ -8,6 +8,7 @@ import math
 import os
 import random
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -18,6 +19,18 @@ import numpy as np
 import torch
 import torch.nn as nn
 import yaml
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
@@ -154,6 +167,65 @@ def _atomic_write_text(text: str, target_path: Path) -> None:
         raise
 
 
+def _format_overall_metrics(best_psnr: float, best_lpips: float) -> str:
+    """Render concise best-so-far validation metrics for the overall epoch progress bar."""
+    parts: list[str] = []
+    if math.isfinite(best_psnr):
+        parts.append(f"best PSNR={best_psnr:.2f}dB")
+    if math.isfinite(best_lpips):
+        parts.append(f"best LPIPS={best_lpips:.4f}")
+    return " ".join(parts) if parts else "training..."
+
+
+def _format_epoch_log(
+    epoch: int,
+    target_epoch: int,
+    train_metrics: dict[str, float],
+    val_metrics: dict[str, float],
+    lr: float,
+    elapsed_sec: float,
+) -> str:
+    """Format a compact single-line per-epoch summary string."""
+    width = max(2, len(str(target_epoch)))
+    parts = [
+        f"[bold cyan]Epoch {epoch:0{width}d}/{target_epoch:0{width}d}[/bold cyan]",
+        f"loss={train_metrics.get('loss/total', 0.0):.4f}",
+    ]
+    if "val/loss" in val_metrics:
+        parts.append(f"val_loss={val_metrics['val/loss']:.4f}")
+    if "val/psnr" in val_metrics:
+        parts.append(f"val_psnr={val_metrics['val/psnr']:.2f}dB")
+    if "val/lpips" in val_metrics:
+        parts.append(f"val_lpips={val_metrics['val/lpips']:.4f}")
+    parts.append(f"lr={lr:.2e}")
+    parts.append(f"{elapsed_sec:.1f}s")
+    return " | ".join(parts)
+
+
+def _build_training_progress(
+    *, enabled: bool, console: Console | None = None
+) -> tuple[Progress, Console]:
+    """Create a Rich multi-bar Progress instance bound to stderr (or a custom Console)."""
+    prog_console = console if console is not None else Console(stderr=True)
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold blue]{task.description}"),
+        BarColumn(bar_width=28),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TextColumn("•"),
+        TimeElapsedColumn(),
+        TextColumn("/"),
+        TimeRemainingColumn(),
+        TextColumn("{task.fields[metrics]}"),
+        console=prog_console,
+        transient=True,
+        disable=not enabled,
+        refresh_per_second=4,
+    )
+    return progress, prog_console
+
+
 class Trainer:
     """End-to-end trainer managing AMP bf16/fp16, accum steps, validation, TB, and resume."""
 
@@ -162,6 +234,8 @@ class Trainer:
         cfg: ExperimentConfig,
         device: torch.device | None = None,
         eval_lpips: bool = True,
+        show_progress: bool | None = None,
+        progress_console: Console | None = None,
     ) -> None:
         cfg.validate()
         self.cfg = cfg
@@ -169,6 +243,8 @@ class Trainer:
 
         self.device = resolve_device(device)
         self.eval_lpips = eval_lpips
+        self.show_progress = show_progress
+        self._progress_console = progress_console
         seed_everything(cfg.train.seed)
 
         self.output_dir = Path(cfg.train.output_dir)
@@ -434,7 +510,13 @@ class Trainer:
                 )
             writer.add_scalar("train/lr", step_lr, self.global_step)
 
-    def _train_epoch(self, epoch: int, writer: SummaryWriter) -> dict[str, float]:
+    def _train_epoch(
+        self,
+        epoch: int,
+        writer: SummaryWriter,
+        progress: Progress | None = None,
+        step_task: TaskID | None = None,
+    ) -> dict[str, float]:
         self.model.train()
         accum = self.cfg.train.grad_accum_steps
         max_batches = self.batches_per_epoch
@@ -482,6 +564,15 @@ class Trainer:
                 window_totals = dict.fromkeys(_LOSS_KEYS, 0.0)
                 window_count = 0
 
+            if progress is not None and step_task is not None:
+                avg_total = running_totals["loss/total"] / float(processed_batches)
+                cur_lr = float(self.optimizer.param_groups[0]["lr"])
+                progress.update(
+                    step_task,
+                    advance=1,
+                    metrics=f"loss={avg_total:.4f} lr={cur_lr:.2e}",
+                )
+
         denom = float(max(1, processed_batches))
         return {k: v / denom for k, v in running_totals.items()}
 
@@ -497,7 +588,13 @@ class Trainer:
         return step_sum / float(max(1, n_steps))
 
     @torch.no_grad()
-    def _validate_epoch(self, epoch: int, writer: SummaryWriter) -> dict[str, float]:
+    def _validate_epoch(
+        self,
+        epoch: int,
+        writer: SummaryWriter,
+        progress: Progress | None = None,
+        step_task: TaskID | None = None,
+    ) -> dict[str, float]:
         if self.val_loader is None:
             return {}
 
@@ -557,6 +654,10 @@ class Trainer:
                     sample_grid = torch.cat((gt_row, pr_row), dim=-2)
 
                 del frames, targets, val_loss
+
+                if progress is not None and step_task is not None and total_frames > 0:
+                    cur_psnr = total_psnr / float(total_frames)
+                    progress.update(step_task, advance=1, metrics=f"psnr={cur_psnr:.2f}dB")
         finally:
             if lpips_moved and self._standalone_val_lpips is not None:
                 self._standalone_val_lpips.to("cpu")
@@ -682,32 +783,94 @@ class Trainer:
             self._materialize_resumed_artifacts(last_ckpt, best_psnr_ckpt, best_lpips_ckpt)
             if self.start_epoch <= target_epoch:
                 writer = SummaryWriter(log_dir=str(self.output_dir / "tb"))
-                for epoch in range(self.start_epoch, target_epoch + 1):
-                    t0 = time.perf_counter()
-                    train_metrics = self._train_epoch(epoch, writer)
+                bars_enabled = (
+                    sys.stderr.isatty() if self.show_progress is None else bool(self.show_progress)
+                )
+                emit_epoch_logs = self.show_progress is not False
+                progress, prog_console = _build_training_progress(
+                    enabled=bars_enabled, console=self._progress_console
+                )
+                with progress:
+                    epoch_task = progress.add_task(
+                        f"{self.cfg.model.arch} (K={self.cfg.model.context_frames})",
+                        total=target_epoch,
+                        completed=max(0, self.start_epoch - 1),
+                        metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
+                    )
+                    step_task = progress.add_task(
+                        f"Epoch {self.start_epoch}/{target_epoch} [train]",
+                        total=self.batches_per_epoch,
+                        completed=0,
+                        metrics="",
+                        visible=False,
+                    )
 
-                    val_metrics: dict[str, float] = {}
-                    should_val = self.val_loader is not None and (
-                        epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
-                    )
-                    if should_val:
-                        val_metrics = self._validate_epoch(epoch, writer)
+                    for epoch in range(self.start_epoch, target_epoch + 1):
+                        t0 = time.perf_counter()
+                        init_lr = float(self.optimizer.param_groups[0]["lr"])
+                        progress.reset(
+                            step_task,
+                            total=self.batches_per_epoch,
+                            completed=0,
+                            description=f"Epoch {epoch}/{target_epoch} [train]",
+                            metrics=f"lr={init_lr:.2e}",
+                            visible=True,
+                        )
+                        train_metrics = self._train_epoch(
+                            epoch, writer, progress=progress, step_task=step_task
+                        )
 
-                    elapsed = time.perf_counter() - t0
-                    self.history.append(
-                        {
-                            "epoch": float(epoch),
-                            "global_step": float(self.global_step),
-                            "lr": self.last_lr,
-                            "epoch_sec": elapsed,
-                            **train_metrics,
-                            **val_metrics,
-                        }
-                    )
-                    self._save_epoch_checkpoints(
-                        epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
-                    )
-                    writer.flush()
+                        val_metrics: dict[str, float] = {}
+                        should_val = self.val_loader is not None and (
+                            epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
+                        )
+                        if should_val and self.val_loader is not None:
+                            val_total = len(self.val_loader)
+                            if self.cfg.train.max_val_batches is not None:
+                                val_total = min(val_total, self.cfg.train.max_val_batches)
+                            progress.reset(
+                                step_task,
+                                total=max(1, val_total),
+                                completed=0,
+                                description=f"Epoch {epoch}/{target_epoch} [val]  ",
+                                metrics="evaluating...",
+                                visible=True,
+                            )
+                            val_metrics = self._validate_epoch(
+                                epoch, writer, progress=progress, step_task=step_task
+                            )
+
+                        elapsed = time.perf_counter() - t0
+                        self.history.append(
+                            {
+                                "epoch": float(epoch),
+                                "global_step": float(self.global_step),
+                                "lr": self.last_lr,
+                                "epoch_sec": elapsed,
+                                **train_metrics,
+                                **val_metrics,
+                            }
+                        )
+                        self._save_epoch_checkpoints(
+                            epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
+                        )
+                        writer.flush()
+                        progress.update(
+                            epoch_task,
+                            advance=1,
+                            metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
+                        )
+                        if emit_epoch_logs:
+                            prog_console.print(
+                                _format_epoch_log(
+                                    epoch,
+                                    target_epoch,
+                                    train_metrics,
+                                    val_metrics,
+                                    self.last_lr,
+                                    elapsed,
+                                )
+                            )
         finally:
             if writer is not None:
                 writer.close()
@@ -734,8 +897,14 @@ def train_from_config(
     resume_from: str | Path | None = None,
     device: torch.device | None = None,
     eval_lpips: bool = True,
+    show_progress: bool | None = None,
 ) -> TrainResult:
     """Load `config_path` with optional dot overrides and execute training."""
     cfg = load_config(config_path, overrides=overrides)
-    trainer = Trainer(cfg=cfg, device=device, eval_lpips=eval_lpips)
+    trainer = Trainer(
+        cfg=cfg,
+        device=device,
+        eval_lpips=eval_lpips,
+        show_progress=show_progress,
+    )
     return trainer.run(resume_from=resume_from)

@@ -57,6 +57,11 @@ def test_cli_help_and_version() -> None:
     ):
         assert cmd in res_help.stdout
 
+    res_train_help = runner.invoke(app, ["train", "--help"])
+    assert res_train_help.exit_code == 0, res_train_help.output
+    assert "--progress" in res_train_help.stdout
+    assert "--no-progress" in res_train_help.stdout
+
 
 def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Path) -> None:
     runner = CliRunner()
@@ -93,12 +98,19 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
         cfg_path = Path(f"configs/experiments/{arch}_k4.yaml")
         out_dir = runs_dir / f"{arch}_k4"
         # Exercise `--override train.epochs=1` + scientific float `train.lr=1e-4` on FLAVR,
-        # and `--epochs 1` flag on IFNet/EMA-VFI.
-        extra_args = (
-            ["--override", "train.epochs=1", "--override", "train.lr=1e-4"]
-            if arch == "flavr"
-            else ["--epochs", "1", "--override", "train.lr=2e-4"]
-        )
+        # and `--epochs 1` flag on IFNet/EMA-VFI plus `--progress`/`--no-progress`.
+        if arch == "flavr":
+            extra_args = [
+                "--override",
+                "train.epochs=1",
+                "--override",
+                "train.lr=1e-4",
+                "--progress",
+            ]
+        elif arch == "ifnet":
+            extra_args = ["--epochs", "1", "--override", "train.lr=2e-4", "--no-progress"]
+        else:
+            extra_args = ["--epochs", "1", "--override", "train.lr=2e-4"]
         res_train = runner.invoke(
             app,
             [
