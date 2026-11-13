@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import zipfile
@@ -18,7 +21,6 @@ import numpy as np
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 
-# Public dataset mirror metadata (official GoPro Large deblurring/240fps archive + Adobe240 notes).
 _DATASET_SOURCES: dict[str, dict[str, str]] = {
     "gopro": {
         "gdrive_id": "1H0PIXvJH4c40pk7ou6nAwoxuR4Qh_Sa2",
@@ -33,10 +35,32 @@ _DATASET_SOURCES: dict[str, dict[str, str]] = {
 }
 
 
+def _natural_sort_key(path: Path) -> tuple[Any, ...]:
+    """Return a sort key comparing embedded integers numerically (e.g. frame_9 < frame_10)."""
+    parts = re.split(r"(\d+)", path.stem)
+    return tuple(int(p) if p.isdigit() else p.lower() for p in parts) + (path.suffix.lower(),)
+
+
 def _natural_frame_paths(clip_dir: Path) -> list[Path]:
-    """Return sorted frame paths inside a clip directory."""
-    frames = [p for p in clip_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    return sorted(frames)
+    """Return naturally sorted frame paths inside a clip directory, skipping hidden/AppleDouble files."""
+    frames = [
+        p
+        for p in clip_dir.iterdir()
+        if p.is_file()
+        and not p.name.startswith("._")
+        and not p.name.startswith(".")
+        and p.suffix.lower() in IMAGE_EXTS
+    ]
+    return sorted(frames, key=_natural_sort_key)
+
+
+def _clear_existing_frames(clip_dir: Path) -> None:
+    """Remove stale image frames before regenerating/re-extracting a clip."""
+    if not clip_dir.is_dir():
+        return
+    for p in clip_dir.iterdir():
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+            p.unlink()
 
 
 def _render_synthetic_clip(
@@ -48,6 +72,8 @@ def _render_synthetic_clip(
 ) -> None:
     """Render an anti-aliased multi-object clip with curved acceleration and occlusions."""
     clip_dir.mkdir(parents=True, exist_ok=True)
+    _clear_existing_frames(clip_dir)
+
     y_grad = np.linspace(0.12, 0.35, height, dtype=np.float32)[:, None]
     x_grad = np.linspace(0.10, 0.40, width, dtype=np.float32)[None, :]
     base_bg = np.stack(
@@ -58,12 +84,10 @@ def _render_synthetic_clip(
         ],
         axis=-1,
     )
-    # Subtle static textured background grid to make warping/blur clearly measurable.
     yy, xx = np.mgrid[0:height, 0:width]
     grid_pattern = 0.06 * (np.sin(xx * 0.14) * np.cos(yy * 0.14))[..., None]
     bg_uint8 = np.clip((base_bg + grid_pattern) * 255.0, 0, 255).astype(np.uint8)
 
-    # Accelerating / curved foreground objects (circle + rotating checkerboard rectangle).
     cx0 = rng.uniform(0.20, 0.35) * width
     cy0 = rng.uniform(0.25, 0.45) * height
     vx0 = rng.uniform(1.0, 2.2)
@@ -73,7 +97,6 @@ def _render_synthetic_clip(
     radius = max(14, min(height, width) // 11)
     circle_color = (rng.randint(170, 255), rng.randint(60, 160), rng.randint(40, 120))
 
-    # Second occluding bar moving across opposite direction.
     bx0 = rng.uniform(0.65, 0.85) * width
     by0 = rng.uniform(0.45, 0.70) * height
     bvx = -rng.uniform(1.4, 2.6)
@@ -85,7 +108,6 @@ def _render_synthetic_clip(
         frame = bg_uint8.copy()
         t = float(t_idx)
 
-        # Curved/accelerating motion: x(t) = x0 + v0*t + 0.5*a*t^2 + sinusoidal wobble.
         cx = int(round((cx0 + vx0 * t + 0.5 * ax * t * t) % width))
         cy = int(round((cy0 + vy0 * t + 0.5 * ay * t * t + 8.0 * math.sin(0.2 * t)) % height))
         cv2.circle(frame, (cx, cy), radius, circle_color, thickness=-1, lineType=cv2.LINE_AA)
@@ -98,7 +120,6 @@ def _render_synthetic_clip(
             lineType=cv2.LINE_AA,
         )
 
-        # Rotating textured box occluding background/circle.
         bx = int(round((bx0 + bvx * t) % width))
         by = int(round((by0 + bvy * t) % height))
         angle = t * 4.5
@@ -118,14 +139,19 @@ def build_manifest_from_clips(
     min_frames: int = 13,
 ) -> Path:
     """Validate strict clip-level disjointness and write dataset manifest.json."""
+    allowed_splits = ("train", "val", "test")
+    unknown_splits = sorted(set(clip_splits.keys()) - set(allowed_splits))
+    if unknown_splits:
+        raise ValueError(f"Unknown split key(s) in clip_splits: {unknown_splits}")
+
     root = Path(root_dir).resolve()
-    manifest_out = Path(manifest_path)
+    manifest_out = Path(manifest_path).resolve()
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
 
     seen_clips: dict[str, str] = {}
     splits_payload: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
 
-    for split_name in ("train", "val", "test"):
+    for split_name in allowed_splits:
         for clip_dir in sorted(clip_splits.get(split_name, [])):
             resolved_clip = clip_dir.resolve()
             clip_id = str(resolved_clip.relative_to(root))
@@ -155,9 +181,10 @@ def build_manifest_from_clips(
                 }
             )
 
+    rel_root = os.path.relpath(root, manifest_out.parent)
     payload = {
         "version": 1,
-        "root_dir": str(root),
+        "root_dir": rel_root,
         "splits": splits_payload,
     }
     manifest_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -177,6 +204,10 @@ def generate_synthetic_dataset(
     """Generate an offline synthetic 240fps-like multi-object dataset and manifest.json."""
     if num_frames < 13:
         raise ValueError(f"num_frames must be >= 13 for K=4, stride=4 windows; got {num_frames}")
+    if num_train < 0 or num_val < 0 or num_test < 0 or (num_train + num_val + num_test) == 0:
+        raise ValueError("num_train/num_val/num_test must be >= 0 with positive total count")
+    if height <= 0 or width <= 0:
+        raise ValueError(f"height and width must be positive, got ({height}, {width})")
 
     root = Path(out_dir).resolve()
     clips_root = root / "clips"
@@ -207,21 +238,24 @@ def _assign_clip_splits(
     """Deterministically partition unique clip directories into train/val/test."""
     if not clip_dirs:
         raise ValueError("No valid video clips found to partition")
+    if val_ratio < 0.0 or test_ratio < 0.0 or (val_ratio + test_ratio) >= 1.0:
+        raise ValueError(
+            f"Split ratios must satisfy val_ratio >= 0, test_ratio >= 0, and val+test < 1.0; "
+            f"got ({val_ratio}, {test_ratio})"
+        )
 
     shuffled = list(clip_dirs)
     random.Random(seed).shuffle(shuffled)
     n = len(shuffled)
     if n == 1:
         return {"train": shuffled, "val": [], "test": []}
-    if n == 2:
-        return {"train": [shuffled[0]], "val": [shuffled[1]], "test": []}
 
-    n_test = max(1, round(n * test_ratio))
-    n_val = max(1, round(n * val_ratio))
+    n_test = max(1, round(n * test_ratio)) if test_ratio > 0.0 else 0
+    n_val = max(1, round(n * val_ratio)) if val_ratio > 0.0 else 0
     while n_test + n_val >= n:
-        if n_test >= n_val and n_test > 1:
+        if n_test >= n_val and n_test > 0:
             n_test -= 1
-        elif n_val > 1:
+        elif n_val > 0:
             n_val -= 1
         else:
             break
@@ -263,6 +297,7 @@ def prepare_from_mp4(
         clip_name = f"{idx:03d}_{vid_path.stem}"
         clip_dir = clips_root / clip_name
         clip_dir.mkdir(parents=True, exist_ok=True)
+        _clear_existing_frames(clip_dir)
         cmd = [
             "ffmpeg",
             "-y",
@@ -282,47 +317,126 @@ def prepare_from_mp4(
         if len(_natural_frame_paths(clip_dir)) >= min_frames:
             extracted_dirs.append(clip_dir)
 
-    splits = _assign_clip_splits(extracted_dirs, val_ratio=val_ratio, test_ratio=test_ratio, seed=seed)
-    return build_manifest_from_clips(splits, root / "manifest.json", root_dir=root, min_frames=min_frames)
+    splits = _assign_clip_splits(
+        extracted_dirs, val_ratio=val_ratio, test_ratio=test_ratio, seed=seed
+    )
+    return build_manifest_from_clips(
+        splits, root / "manifest.json", root_dir=root, min_frames=min_frames
+    )
 
 
 def _extract_archive(archive_path: Path, target_dir: Path) -> None:
+    """Safely extract zip or tar archives, rejecting path traversal and symlinks."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_target = target_dir.resolve()
     suffix = archive_path.suffix.lower()
+
     if suffix == ".zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(target_dir)
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                mode = (info.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Refusing symlink in zip archive: {info.filename!r}")
+                dest = (resolved_target / info.filename).resolve()
+                if not dest.is_relative_to(resolved_target):
+                    raise ValueError(f"Unsafe zip member path (Zip Slip): {info.filename!r}")
+            zf.extractall(resolved_target)
     elif suffix in {".tar", ".gz", ".tgz", ".bz2", ".xz"}:
         with tarfile.open(archive_path, "r:*") as tf:
-            tf.extractall(target_dir)
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise ValueError(f"Refusing link member in tar archive: {member.name!r}")
+                dest = (resolved_target / member.name).resolve()
+                if not dest.is_relative_to(resolved_target):
+                    raise ValueError(f"Unsafe tar member path (Tar Slip): {member.name!r}")
+            tf.extractall(resolved_target, filter="data")
     else:
         raise ValueError(f"Unsupported archive format: {archive_path}")
 
 
-def _discover_gopro_clips(root: Path) -> dict[str, list[Path]]:
+def _discover_gopro_clips(
+    root: Path, min_frames: int = 13, seed: int = 42
+) -> dict[str, list[Path]]:
     """Organize GoPro Large train/test sequence folders into strict clip-level train/val/test."""
-    train_candidates = sorted(
-        p for p in root.rglob("*") if p.is_dir() and "train" in p.parts and _natural_frame_paths(p)
+    resolved_root = root.resolve()
+    frame_dirs = sorted(
+        {
+            p.parent
+            for p in resolved_root.rglob("*")
+            if p.is_file()
+            and not p.name.startswith("._")
+            and not p.name.startswith(".")
+            and "__MACOSX" not in p.relative_to(resolved_root).parts
+            and p.suffix.lower() in IMAGE_EXTS
+        }
     )
-    test_candidates = sorted(
-        p for p in root.rglob("*") if p.is_dir() and "test" in p.parts and _natural_frame_paths(p)
-    )
-    # GoPro Large ships both sharp/ and blur/ folders; prefer sharp/ when present.
-    train_sharp = [p for p in train_candidates if p.name == "sharp"] or train_candidates
-    test_sharp = [p for p in test_candidates if p.name == "sharp"] or test_candidates
 
-    if not train_sharp and not test_sharp:
-        raise ValueError(f"No GoPro image sequence folders found under {root}")
+    train_by_seq: dict[Path, list[Path]] = {}
+    test_by_seq: dict[Path, list[Path]] = {}
+    for fdir in frame_dirs:
+        if len(_natural_frame_paths(fdir)) < min_frames:
+            continue
+        rel_parts = fdir.relative_to(resolved_root).parts
+        seq_key = fdir.parent if fdir.name in {"sharp", "blur", "blur_gamma"} else fdir
+        if "train" in rel_parts and "test" not in rel_parts:
+            train_by_seq.setdefault(seq_key, []).append(fdir)
+        elif "test" in rel_parts and "train" not in rel_parts:
+            test_by_seq.setdefault(seq_key, []).append(fdir)
 
-    rng = random.Random(42)
-    shuffled_train = list(train_sharp)
-    rng.shuffle(shuffled_train)
+    def _pick_sharp(seq_map: dict[Path, list[Path]]) -> list[Path]:
+        chosen: list[Path] = []
+        for _seq, dirs in sorted(seq_map.items()):
+            sharp_dirs = [d for d in dirs if d.name == "sharp"]
+            chosen.append(sharp_dirs[0] if sharp_dirs else sorted(dirs)[0])
+        return chosen
+
+    train_clips = _pick_sharp(train_by_seq)
+    test_clips = _pick_sharp(test_by_seq)
+    if not train_clips and not test_clips:
+        raise ValueError(f"No valid GoPro image sequence folders found under {root}")
+
+    shuffled_train = list(train_clips)
+    random.Random(seed).shuffle(shuffled_train)
     n_val = max(1, len(shuffled_train) // 5) if len(shuffled_train) > 1 else 0
     return {
         "train": shuffled_train[n_val:],
         "val": shuffled_train[:n_val],
-        "test": test_sharp,
+        "test": test_clips,
     }
+
+
+def _discover_adobe240_clips(raw_dir: Path, min_frames: int = 13) -> list[Path]:
+    """Discover unique ground-truth frame sequence directories without splitting paired GT/input."""
+    resolved_raw = raw_dir.resolve()
+    frame_dirs = sorted(
+        {
+            p.parent
+            for p in resolved_raw.rglob("*")
+            if p.is_file()
+            and not p.name.startswith("._")
+            and not p.name.startswith(".")
+            and "__MACOSX" not in p.relative_to(resolved_raw).parts
+            and p.suffix.lower() in IMAGE_EXTS
+        }
+    )
+
+    by_seq: dict[Path, list[Path]] = {}
+    for fdir in frame_dirs:
+        if len(_natural_frame_paths(fdir)) < min_frames:
+            continue
+        if fdir.name.lower() in {"gt", "sharp", "input", "blur", "blur_gamma"}:
+            seq_key = fdir.parent
+        else:
+            seq_key = fdir
+        by_seq.setdefault(seq_key, []).append(fdir)
+
+    selected: list[Path] = []
+    for _seq, dirs in sorted(by_seq.items()):
+        preferred = [d for d in dirs if d.name.lower() in {"gt", "sharp"}]
+        selected.append(preferred[0] if preferred else sorted(dirs)[0])
+    return selected
 
 
 def download_and_prepare_dataset(
@@ -330,6 +444,7 @@ def download_and_prepare_dataset(
     out_dir: str | Path,
     archive_path: str | Path | None = None,
     seed: int = 42,
+    min_frames: int = 13,
 ) -> Path:
     """Download/extract GoPro or Adobe240fps and build a clip-disjoint manifest.json."""
     if name not in _DATASET_SOURCES:
@@ -337,18 +452,20 @@ def download_and_prepare_dataset(
 
     root = Path(out_dir).resolve()
     raw_dir = root / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    using_external_dir = False
     meta = _DATASET_SOURCES[name]
 
     if archive_path is not None:
         src = Path(archive_path).resolve()
         if src.is_dir():
             raw_dir = src
+            using_external_dir = True
         elif src.is_file():
             _extract_archive(src, raw_dir)
         else:
             raise FileNotFoundError(f"Provided archive_path does not exist: {archive_path}")
     else:
+        raw_dir.mkdir(parents=True, exist_ok=True)
         archive_file = root / meta["archive_name"]
         if not archive_file.exists():
             if name == "gopro":
@@ -360,7 +477,18 @@ def download_and_prepare_dataset(
                 if dl_bin is None:
                     raise RuntimeError("No downloader (aria2c/curl/wget) found in PATH")
                 if Path(dl_bin).name == "aria2c":
-                    cmd = [dl_bin, "-x", "8", "-s", "8", "-d", str(root), "-o", archive_file.name, meta["url"]]
+                    cmd = [
+                        dl_bin,
+                        "-x",
+                        "8",
+                        "-s",
+                        "8",
+                        "-d",
+                        str(root),
+                        "-o",
+                        archive_file.name,
+                        meta["url"],
+                    ]
                 elif Path(dl_bin).name == "curl":
                     cmd = [dl_bin, "-L", "-o", str(archive_file), meta["url"]]
                 else:
@@ -373,23 +501,24 @@ def download_and_prepare_dataset(
                     )
         _extract_archive(archive_file, raw_dir)
 
-    if name == "gopro":
-        splits = _discover_gopro_clips(raw_dir)
-        manifest_root = raw_dir if archive_path is not None and Path(archive_path).is_dir() else root
-        return build_manifest_from_clips(splits, root / "manifest.json", root_dir=manifest_root)
+    manifest_root = raw_dir if using_external_dir else root
 
-    # Adobe240fps: either extracted video clips or image frame directories.
+    if name == "gopro":
+        splits = _discover_gopro_clips(raw_dir, min_frames=min_frames, seed=seed)
+        return build_manifest_from_clips(
+            splits, root / "manifest.json", root_dir=manifest_root, min_frames=min_frames
+        )
+
     vid_files = sorted(
         p for p in raw_dir.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
     )
     if vid_files:
-        return prepare_from_mp4(raw_dir, out_dir=root, seed=seed)
+        return prepare_from_mp4(raw_dir, out_dir=root, seed=seed, min_frames=min_frames)
 
-    frame_dirs = sorted(
-        {p.parent for p in raw_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS}
+    adobe_clips = _discover_adobe240_clips(raw_dir, min_frames=min_frames)
+    if not adobe_clips:
+        raise ValueError(f"No clips or videos with >= {min_frames} frames found under {raw_dir}")
+    splits = _assign_clip_splits(adobe_clips, val_ratio=0.15, test_ratio=0.15, seed=seed)
+    return build_manifest_from_clips(
+        splits, root / "manifest.json", root_dir=manifest_root, min_frames=min_frames
     )
-    if not frame_dirs:
-        raise ValueError(f"No clips or videos discovered under {raw_dir}")
-    splits = _assign_clip_splits(frame_dirs, val_ratio=0.15, test_ratio=0.15, seed=seed)
-    manifest_root = raw_dir if raw_dir not in root.parents else root
-    return build_manifest_from_clips(splits, root / "manifest.json", root_dir=manifest_root)

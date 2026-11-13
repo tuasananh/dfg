@@ -17,13 +17,16 @@ from dfg.config import VALID_CONTEXT_FRAMES, is_strict_int
 
 @dataclass(frozen=True)
 class WindowSample:
-    """Index record pointing to one 4x interpolation gap inside a clip."""
+    """Index record pointing to one 4x interpolation gap inside a clip.
+
+    `anchor_idx` is the index of the left endpoint $I_0$ in the clip's frame list.
+    """
 
     clip_id: str
     clip_dir: Path
     anchor_files: tuple[str, ...]
     target_files: tuple[str, str, str]
-    center_idx: int
+    anchor_idx: int
 
 
 def _load_rgb_float(path: Path) -> np.ndarray:
@@ -52,11 +55,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             raise ValueError(f"split must be 'train', 'val', or 'test'; got {split!r}")
         if not is_strict_int(context_frames) or context_frames not in VALID_CONTEXT_FRAMES:
             raise ValueError(f"context_frames must be 2 or 4, got {context_frames!r}")
-        if (
-            not is_strict_int(temporal_stride)
-            or temporal_stride < 4
-            or temporal_stride % 4 != 0
-        ):
+        if not is_strict_int(temporal_stride) or temporal_stride < 4 or temporal_stride % 4 != 0:
             raise ValueError(
                 f"temporal_stride must be a positive multiple of 4, got {temporal_stride!r}"
             )
@@ -65,20 +64,36 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
 
         self.manifest_path = Path(manifest_path).resolve()
         payload = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        self.root_dir = Path(payload["root_dir"])
+        raw_root = Path(payload["root_dir"])
+        self.root_dir = (
+            raw_root if raw_root.is_absolute() else (self.manifest_path.parent / raw_root)
+        ).resolve()
         splits_map = payload["splits"]
 
-        # Verify strict zero clip overlap across all splits on load.
+        # Verify strict zero clip overlap across all splits on both clip_id and resolved clip_dir.
         seen_ids: dict[str, str] = {}
+        seen_dirs: dict[Path, str] = {}
         for s_name in ("train", "val", "test"):
             for entry in splits_map.get(s_name, []):
                 cid = entry["clip_id"]
+                raw_clip = Path(entry["clip_dir"])
+                if raw_clip.is_absolute():
+                    raise ValueError(f"clip_dir in manifest must be relative, got {raw_clip!r}")
+                resolved_clip = (self.root_dir / raw_clip).resolve()
+
                 if cid in seen_ids:
                     raise ValueError(
                         f"Data leakage in manifest {self.manifest_path}: "
-                        f"clip {cid!r} appears in both {seen_ids[cid]!r} and {s_name!r}"
+                        f"clip_id {cid!r} appears in both {seen_ids[cid]!r} and {s_name!r}"
+                    )
+                if resolved_clip in seen_dirs:
+                    raise ValueError(
+                        f"Data leakage in manifest {self.manifest_path}: "
+                        f"clip_dir {resolved_clip} appears in both "
+                        f"{seen_dirs[resolved_clip]!r} and {s_name!r}"
                     )
                 seen_ids[cid] = s_name
+                seen_dirs[resolved_clip] = s_name
 
         self.split = split
         self.context_frames = context_frames
@@ -95,7 +110,6 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             frames: list[str] = entry["frames"]
             n_frames = len(frames)
 
-            # Optionally align K=2 interval bounds with K=4 so K=2 vs K=4 compare identical gaps.
             use_k4_bounds = align_bounds_to_k4 or context_frames == 4
             start_min = stride if use_k4_bounds else 0
             start_max = n_frames - (2 * stride) if use_k4_bounds else n_frames - stride
@@ -116,9 +130,16 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
                         clip_dir=clip_dir,
                         anchor_files=anchors,
                         target_files=targets,
-                        center_idx=i,
+                        anchor_idx=i,
                     )
                 )
+
+        if not self.samples:
+            raise ValueError(
+                f"No valid 4x samples found for split={split!r} "
+                f"(context_frames={context_frames}, temporal_stride={temporal_stride}) "
+                f"in {self.manifest_path}"
+            )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -128,7 +149,15 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
         anchor_imgs = [_load_rgb_float(sample.clip_dir / name) for name in sample.anchor_files]
         target_imgs = [_load_rgb_float(sample.clip_dir / name) for name in sample.target_files]
 
-        h, w = anchor_imgs[0].shape[:2]
+        ref_shape = anchor_imgs[0].shape
+        for img in anchor_imgs[1:] + target_imgs:
+            if img.shape != ref_shape:
+                raise ValueError(
+                    f"Inconsistent frame shapes in clip {sample.clip_id}: "
+                    f"expected {ref_shape}, got {img.shape}"
+                )
+
+        h, w = ref_shape[:2]
         if self.patch_size is not None:
             ps = self.patch_size
             if h < ps or w < ps:
@@ -166,5 +195,5 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             "anchors": anchors_tensor,
             "targets": targets_tensor,
             "clip_id": sample.clip_id,
-            "center_idx": sample.center_idx,
+            "anchor_idx": sample.anchor_idx,
         }

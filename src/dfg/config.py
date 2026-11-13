@@ -106,9 +106,9 @@ class LossConfig:
             raise ValueError(f"charbonnier_eps must be > 0, got {self.charbonnier_eps!r}")
         if not is_strict_int(self.laplacian_levels) or self.laplacian_levels <= 0:
             raise ValueError(f"laplacian_levels must be >= 1, got {self.laplacian_levels!r}")
-        if (2**self.laplacian_levels) > patch_size:
+        if (2**self.laplacian_levels + 1) > patch_size:
             raise ValueError(
-                f"2**laplacian_levels ({2**self.laplacian_levels}) exceeds patch_size ({patch_size})"
+                f"2**laplacian_levels + 1 ({2**self.laplacian_levels + 1}) exceeds patch_size ({patch_size})"
             )
         if self.perceptual_weight > 0.0 and (
             not isinstance(self.perceptual_net, str) or self.perceptual_net not in {"vgg", "alex"}

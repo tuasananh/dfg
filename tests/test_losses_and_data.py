@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
+import cv2
 import lpips
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -14,7 +19,10 @@ import torch.nn as nn
 from dfg.config import LossConfig
 from dfg.data.dataset import HighFPSSequenceDataset
 from dfg.data.prepare import (
+    _extract_archive,
+    _natural_frame_paths,
     build_manifest_from_clips,
+    download_and_prepare_dataset,
     generate_synthetic_dataset,
     prepare_from_mp4,
 )
@@ -25,9 +33,90 @@ from dfg.losses.composite import (
 )
 
 
-def test_synthetic_dataset_and_clip_disjointness(tmp_path: Path) -> None:
+def test_natural_frame_sort_and_hidden_skip(tmp_path: Path) -> None:
+    clip = tmp_path / "clip"
+    clip.mkdir()
+    for name in ("frame_10.png", "frame_2.png", "frame_1.png", "._frame_1.png", ".hidden.png"):
+        (clip / name).write_bytes(b"0")
+    ordered = [p.name for p in _natural_frame_paths(clip)]
+    assert ordered == ["frame_1.png", "frame_2.png", "frame_10.png"]
+
+
+def test_archive_extraction_rejects_traversal(tmp_path: Path) -> None:
+    bad_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../../outside.txt", "evil")
+    with pytest.raises(ValueError, match="Zip Slip"):
+        _extract_archive(bad_zip, tmp_path / "out_zip")
+
+    bad_tar = tmp_path / "evil.tar"
+    with tarfile.open(bad_tar, "w") as tf:
+        info = tarfile.TarInfo(name="../outside.txt")
+        data = b"evil"
+        info.size = len(data)
+        import io
+
+        tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="Tar Slip"):
+        _extract_archive(bad_tar, tmp_path / "out_tar")
+
+
+def test_gopro_and_adobe240_discovery_isolation(tmp_path: Path) -> None:
+    # Nest GoPro under a directory literally named "test" to ensure ancestor path parts do not collide.
+    gopro_src = tmp_path / "test" / "gopro_raw"
+    for split, seq in (
+        ("train", "GOPR0372_07_00"),
+        ("train", "GOPR0374_11_00"),
+        ("test", "GOPR0384_11_00"),
+    ):
+        for sub in ("sharp", "blur"):
+            d = gopro_src / split / seq / sub
+            d.mkdir(parents=True)
+            for i in range(15):
+                img = np.full((64, 64, 3), 100 + i, dtype=np.uint8)
+                cv2.imwrite(str(d / f"{i + 1}.png"), img)
+        # Also include an AppleDouble file that must be ignored.
+        (gopro_src / split / seq / "sharp" / "._1.png").write_bytes(b"appledouble")
+
+    m_gopro = download_and_prepare_dataset(
+        "gopro", out_dir=tmp_path / "gopro_out", archive_path=gopro_src
+    )
+    gopro_payload = json.loads(m_gopro.read_text(encoding="utf-8"))
+    assert len(gopro_payload["splits"]["train"]) == 1
+    assert len(gopro_payload["splits"]["val"]) == 1
+    assert len(gopro_payload["splits"]["test"]) == 1
+    assert all(
+        "sharp" in e["clip_id"]
+        for s in ("train", "val", "test")
+        for e in gopro_payload["splits"][s]
+    )
+
+    # Paired Adobe240 GT/input subfolders under raw directory (parent of out_dir) must never leak across splits.
+    adobe_src = tmp_path / "adobe_raw"
+    for seq_idx in range(4):
+        for sub in ("GT", "input"):
+            d = adobe_src / f"seq_{seq_idx}" / sub
+            d.mkdir(parents=True)
+            for i in range(15):
+                img = np.full((64, 64, 3), 50 + seq_idx * 10 + i, dtype=np.uint8)
+                cv2.imwrite(str(d / f"frame_{i}.png"), img)
+    m_adobe = download_and_prepare_dataset(
+        "adobe240", out_dir=adobe_src / "prepared", archive_path=adobe_src
+    )
+    adobe_payload = json.loads(m_adobe.read_text(encoding="utf-8"))
+    total_adobe = sum(len(adobe_payload["splits"][s]) for s in ("train", "val", "test"))
+    assert total_adobe == 4
+    assert all(
+        "GT" in e["clip_id"] for s in ("train", "val", "test") for e in adobe_payload["splits"][s]
+    )
+
+
+def test_synthetic_dataset_cwd_portability_and_leakage_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_dir = tmp_path / "synth"
     manifest = generate_synthetic_dataset(
-        out_dir=tmp_path / "synth",
+        out_dir=ds_dir,
         num_train=4,
         num_val=2,
         num_test=2,
@@ -35,16 +124,24 @@ def test_synthetic_dataset_and_clip_disjointness(tmp_path: Path) -> None:
         height=128,
         width=128,
     )
+    # Regenerating with fewer frames cleans stale trailing PNGs.
+    manifest = generate_synthetic_dataset(
+        out_dir=ds_dir,
+        num_train=4,
+        num_val=2,
+        num_test=2,
+        num_frames=17,
+        height=128,
+        width=128,
+    )
     payload = json.loads(manifest.read_text(encoding="utf-8"))
-    train_ids = {e["clip_id"] for e in payload["splits"]["train"]}
-    val_ids = {e["clip_id"] for e in payload["splits"]["val"]}
-    test_ids = {e["clip_id"] for e in payload["splits"]["test"]}
-    assert len(train_ids) == 4
-    assert len(val_ids) == 2
-    assert len(test_ids) == 2
-    assert train_ids.isdisjoint(val_ids)
-    assert train_ids.isdisjoint(test_ids)
-    assert val_ids.isdisjoint(test_ids)
+    assert payload["root_dir"] == "."
+    assert payload["splits"]["train"][0]["num_frames"] == 17
+
+    # Load from a completely different working directory to verify relative root_dir portability.
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
 
     ds_k2 = HighFPSSequenceDataset(
         manifest, split="val", context_frames=2, patch_size=128, augment=False
@@ -59,13 +156,47 @@ def test_synthetic_dataset_and_clip_disjointness(tmp_path: Path) -> None:
     assert item2["anchors"].shape == (2, 3, 128, 128)
     assert item4["anchors"].shape == (4, 3, 128, 128)
     assert item4["targets"].shape == (3, 3, 128, 128)
-    # K=2 anchors match the central [I_0, I_1] of K=4 anchors.
     assert torch.allclose(item2["anchors"][0], item4["anchors"][1])
     assert torch.allclose(item2["anchors"][1], item4["anchors"][2])
     assert 0.0 <= item4["anchors"].min() <= item4["anchors"].max() <= 1.0
 
+    # Alias clip_dir leakage (different clip_id pointing to same physical directory via symlink).
+    alias_link = ds_dir / "clips" / "val_alias"
+    os.symlink(ds_dir / "clips" / "train_000", alias_link)
+    leaked = json.loads(manifest.read_text(encoding="utf-8"))
+    leaked["splits"]["val"].append(
+        {
+            "clip_id": "alias_id",
+            "clip_dir": "clips/val_alias",
+            "num_frames": 17,
+            "height": 128,
+            "width": 128,
+            "frames": leaked["splits"]["train"][0]["frames"],
+        }
+    )
+    leaked_path = ds_dir / "leaked_alias.json"
+    leaked_path.write_text(json.dumps(leaked), encoding="utf-8")
+    with pytest.raises(ValueError, match="Data leakage"):
+        HighFPSSequenceDataset(leaked_path, split="train", patch_size=128)
 
-def test_leakage_rejection_and_temporal_reversal(
+    with pytest.raises(ValueError, match="Data leakage"):
+        build_manifest_from_clips(
+            {
+                "train": [ds_dir / "clips/train_000"],
+                "val": [ds_dir / "clips/train_000"],
+            },
+            tmp_path / "m2.json",
+            root_dir=ds_dir,
+        )
+
+    # Empty sample error when temporal_stride exceeds clip length.
+    with pytest.raises(ValueError, match="No valid 4x samples"):
+        HighFPSSequenceDataset(
+            manifest, split="train", context_frames=4, temporal_stride=8, patch_size=128
+        )
+
+
+def test_temporal_reversal_and_spatial_augmentations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = generate_synthetic_dataset(
@@ -74,29 +205,9 @@ def test_leakage_rejection_and_temporal_reversal(
         num_val=1,
         num_test=1,
         num_frames=17,
-        height=64,
-        width=64,
+        height=96,
+        width=96,
     )
-
-    # Inject duplicate clip across splits and verify rejection.
-    leaked_payload = json.loads(manifest.read_text(encoding="utf-8"))
-    leaked_payload["splits"]["val"].append(leaked_payload["splits"]["train"][0])
-    leaked_manifest = tmp_path / "leaked.json"
-    leaked_manifest.write_text(json.dumps(leaked_payload), encoding="utf-8")
-    with pytest.raises(ValueError, match="Data leakage"):
-        HighFPSSequenceDataset(leaked_manifest, split="train", patch_size=64)
-
-    with pytest.raises(ValueError, match="Data leakage"):
-        build_manifest_from_clips(
-            {
-                "train": [tmp_path / "synth/clips/train_000"],
-                "val": [tmp_path / "synth/clips/train_000"],
-            },
-            tmp_path / "m2.json",
-            root_dir=tmp_path / "synth",
-        )
-
-    # Verify temporal reversal reverses both anchors and targets synchronously.
     ds_noaug = HighFPSSequenceDataset(
         manifest, split="train", context_frames=4, patch_size=64, augment=False
     )
@@ -104,10 +215,10 @@ def test_leakage_rejection_and_temporal_reversal(
         manifest, split="train", context_frames=4, patch_size=64, augment=True
     )
 
-    # Force only temporal reversal (skip H/V flips: 0.9, 0.9; trigger temporal reversal: 0.1).
-    seq = iter([0.9, 0.9, 0.1])
-    monkeypatch.setattr(torch, "rand", lambda *a, **k: torch.tensor(next(seq)))
-    monkeypatch.setattr(torch, "randint", lambda low, high, *a, **k: torch.tensor(0))
+    # Force center crop (top=16, left=16), no H/V flips (0.9, 0.9), and temporal reversal (0.1).
+    rand_vals = iter([0.9, 0.9, 0.1])
+    monkeypatch.setattr(torch, "rand", lambda *a, **k: torch.tensor(next(rand_vals)))
+    monkeypatch.setattr(torch, "randint", lambda low, high, *a, **k: torch.tensor(16))
 
     orig = ds_noaug[0]
     rev = ds_aug[0]
@@ -115,7 +226,7 @@ def test_leakage_rejection_and_temporal_reversal(
     assert torch.allclose(rev["targets"], torch.flip(orig["targets"], dims=[0]))
 
 
-def test_prepare_from_mp4_roundtrip(tmp_path: Path) -> None:
+def test_prepare_from_mp4_roundtrip_and_load(tmp_path: Path) -> None:
     vid_dir = tmp_path / "videos"
     vid_dir.mkdir()
     for i in range(3):
@@ -141,8 +252,16 @@ def test_prepare_from_mp4_roundtrip(tmp_path: Path) -> None:
     assert len(payload["splits"]["val"]) == 1
     assert len(payload["splits"]["test"]) == 1
 
+    ds = HighFPSSequenceDataset(
+        manifest, split="train", context_frames=4, patch_size=64, augment=False
+    )
+    sample = ds[0]
+    assert sample["anchors"].shape == (4, 3, 64, 64)
+    assert sample["targets"].shape == (3, 3, 64, 64)
 
-def test_composite_loss_gradients_and_perceptual_fp32(monkeypatch: pytest.MonkeyPatch) -> None:
+
+def test_composite_loss_autocast_odd_dims_and_perceptual(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(0)
     target = torch.rand(2, 3, 3, 64, 64)
     clean_pred = target.clone().requires_grad_(True)
     noisy_pred = (target + 0.2 * torch.randn_like(target)).clamp(0.0, 1.0).requires_grad_(True)
@@ -150,7 +269,23 @@ def test_composite_loss_gradients_and_perceptual_fp32(monkeypatch: pytest.Monkey
     c_loss = CharbonnierLoss(eps=1e-3)
     l_loss = LaplacianPyramidLoss(levels=4)
     assert c_loss(target, target) < c_loss(noisy_pred, target)
+    assert l_loss(target, target).item() == pytest.approx(0.0, abs=1e-6)
     assert l_loss(target, target) < l_loss(noisy_pred, target)
+
+    # Constant image unit DC gain & odd spatial dimension test.
+    const_img = torch.full((1, 3, 65, 63), 0.42)
+    down = l_loss._downsample(const_img)
+    up = l_loss._upsample(down, target_hw=(65, 63))
+    assert up.shape == const_img.shape
+    assert torch.allclose(up, const_img, atol=1e-5)
+
+    # Small tensor fallback (< 3x3 at deep pyramid level) must not crash.
+    small = torch.rand(1, 3, 16, 16)
+    assert torch.isfinite(l_loss(small, small * 0.5))
+
+    # Shape mismatch must raise ValueError instead of silently broadcasting.
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        c_loss(torch.rand(1, 1, 3, 32, 32), torch.rand(1, 3, 3, 32, 32))
 
     comp = CompositeLoss(
         LossConfig(charbonnier_weight=1.0, laplacian_weight=0.5, perceptual_weight=0.0)
@@ -159,33 +294,48 @@ def test_composite_loss_gradients_and_perceptual_fp32(monkeypatch: pytest.Monkey
     val_noisy, stats_noisy = comp(noisy_pred, target)
     assert val_clean < val_noisy
     assert stats_clean["loss/perceptual"] == 0.0
-    assert stats_noisy["loss/total"] > 0.0
+    assert stats_noisy["loss/total"] == pytest.approx(
+        stats_noisy["loss/charbonnier"] + 0.5 * stats_noisy["loss/laplacian"], rel=1e-5
+    )
 
     val_noisy.backward()
-    assert noisy_pred.grad is not None
-    assert torch.isfinite(noisy_pred.grad).all()
+    assert noisy_pred.grad is not None and torch.isfinite(noisy_pred.grad).all()
 
-    # Verify PerceptualLoss enforces eval mode and float32 inputs without downloading weights.
+    # Verify PerceptualLoss & Laplacian run strictly in float32 under active bf16 autocast and clamp [-1, 1].
     class _DummyLPIPS(nn.Module):
         def __init__(self, **kwargs: object) -> None:
             super().__init__()
             self.dummy_param = nn.Parameter(torch.ones(1))
             self.last_dtype: torch.dtype | None = None
+            self.last_range: tuple[float, float] | None = None
 
         def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             self.last_dtype = x.dtype
-            return (x - y).abs().mean()
+            self.last_range = (float(x.min().item()), float(x.max().item()))
+            return ((x - y) * self.dummy_param).abs().mean()
 
     monkeypatch.setattr(lpips, "LPIPS", _DummyLPIPS)
     comp_p = CompositeLoss(LossConfig(perceptual_weight=0.1))
     comp_p.train(True)
     assert comp_p.perceptual is not None
+    assert comp_p.perceptual.training is False
     assert comp_p.perceptual.lpips_fn.training is False
     assert all(not p.requires_grad for p in comp_p.perceptual.lpips_fn.parameters())
 
-    pred_bf16 = torch.rand(1, 3, 3, 64, 64, dtype=torch.bfloat16, requires_grad=True)
-    targ_bf16 = torch.rand(1, 3, 3, 64, 64, dtype=torch.bfloat16)
-    loss_p, stats_p = comp_p(pred_bf16, targ_bf16)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    comp_p = comp_p.to(device)
+    pred_oob = torch.linspace(-0.5, 1.5, steps=1 * 3 * 3 * 64 * 64, device=device).reshape(
+        1, 3, 3, 64, 64
+    )
+    pred_oob = pred_oob.detach().requires_grad_(True)
+    targ_oob = torch.rand(1, 3, 3, 64, 64, device=device)
+
+    with torch.amp.autocast(device, dtype=torch.bfloat16):
+        loss_p, stats_p = comp_p(pred_oob, targ_oob)
     loss_p.backward()
+
+    assert loss_p.dtype == torch.float32
     assert comp_p.perceptual.lpips_fn.last_dtype == torch.float32
+    assert comp_p.perceptual.lpips_fn.last_range == pytest.approx((-1.0, 1.0), abs=1e-5)
+    assert comp_p.perceptual.lpips_fn.dummy_param.grad is None
     assert stats_p["loss/perceptual"] > 0.0

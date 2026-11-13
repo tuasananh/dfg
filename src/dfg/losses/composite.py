@@ -2,44 +2,71 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dfg.config import LossConfig
+from dfg.config import LossConfig, is_strict_int
 
 
-def _flatten_frames(tensor: torch.Tensor) -> torch.Tensor:
-    """Flatten (B, N, C, H, W) -> (B*N, C, H, W) or pass through (B, C, H, W)."""
-    if tensor.ndim == 5:
-        b, n, c, h, w = tensor.shape
-        return tensor.reshape(b * n, c, h, w)
-    if tensor.ndim == 4:
-        return tensor
-    raise ValueError(f"Expected 4D or 5D tensor, got shape {tuple(tensor.shape)}")
+def _prepare_frame_pair(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    channels: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate matching shapes/ranks and flatten (B, N, C, H, W) -> (B*N, C, H, W)."""
+    if pred.shape != target.shape:
+        raise ValueError(
+            f"Shape mismatch: pred {tuple(pred.shape)} != target {tuple(target.shape)}"
+        )
+    if pred.ndim == 5:
+        b, n, c, h, w = pred.shape
+        pred_4d = pred.reshape(b * n, c, h, w)
+        target_4d = target.reshape(b * n, c, h, w)
+    elif pred.ndim == 4:
+        pred_4d = pred
+        target_4d = target
+    else:
+        raise ValueError(f"Expected 4D or 5D tensor, got shape {tuple(pred.shape)}")
+
+    if channels is not None and pred_4d.shape[1] != channels:
+        raise ValueError(f"Expected {channels} channels, got {pred_4d.shape[1]}")
+    return pred_4d, target_4d
 
 
 class CharbonnierLoss(nn.Module):
-    """Smooth robust L1 loss: sqrt((pred - target)^2 + eps^2)."""
+    """Smooth robust L1 loss evaluated in float32: sqrt((pred - target)^2 + eps^2)."""
 
     def __init__(self, eps: float = 1e-3) -> None:
         super().__init__()
-        if eps <= 0.0:
-            raise ValueError(f"Charbonnier eps must be > 0, got {eps}")
+        if (
+            not isinstance(eps, (int, float))
+            or isinstance(eps, bool)
+            or not math.isfinite(eps)
+            or eps <= 0.0
+        ):
+            raise ValueError(f"Charbonnier eps must be a finite float > 0, got {eps!r}")
         self.eps_sq = float(eps) ** 2
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        diff = _flatten_frames(pred) - _flatten_frames(target)
+        pred_4d, target_4d = _prepare_frame_pair(pred, target)
+        diff = pred_4d.float() - target_4d.float()
         return torch.sqrt(diff * diff + self.eps_sq).mean()
 
 
 class LaplacianPyramidLoss(nn.Module):
-    """Multi-scale Laplacian pyramid L1 loss preserving high-frequency image edges."""
+    """Multi-scale Laplacian pyramid L1 loss preserving high-frequency image edges in float32."""
+
+    kernel: torch.Tensor
 
     def __init__(self, levels: int = 4, channels: int = 3) -> None:
         super().__init__()
-        if levels <= 0:
-            raise ValueError(f"levels must be >= 1, got {levels}")
+        if not is_strict_int(levels) or levels <= 0:
+            raise ValueError(f"levels must be a positive int, got {levels!r}")
+        if not is_strict_int(channels) or channels <= 0:
+            raise ValueError(f"channels must be a positive int, got {channels!r}")
         self.levels = levels
         self.channels = channels
 
@@ -49,14 +76,18 @@ class LaplacianPyramidLoss(nn.Module):
         self.register_buffer("kernel", kernel, persistent=False)
 
     def _conv_gauss(self, img: torch.Tensor) -> torch.Tensor:
+        """Apply separable 5x5 Gaussian smoothing with boundary-safe padding."""
         kernel = self.kernel.to(dtype=img.dtype, device=img.device)
-        padded = F.pad(img, (2, 2, 2, 2), mode="reflect")
+        pad_mode = "reflect" if (img.shape[-2] >= 3 and img.shape[-1] >= 3) else "replicate"
+        padded = F.pad(img, (2, 2, 2, 2), mode=pad_mode)
         return F.conv2d(padded, kernel, groups=self.channels)
 
     def _downsample(self, img: torch.Tensor) -> torch.Tensor:
+        """Gaussian blur followed by 2x decimation."""
         return self._conv_gauss(img)[:, :, ::2, ::2]
 
     def _upsample(self, img: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
+        """Zero-stuff 2x upsample with 4.0 DC-gain Gaussian filter and odd-dim crop."""
         b, c, h, w = img.shape
         up = torch.zeros(b, c, h * 2, w * 2, dtype=img.dtype, device=img.device)
         up[:, :, ::2, ::2] = img
@@ -65,6 +96,7 @@ class LaplacianPyramidLoss(nn.Module):
         return blurred[:, :, :th, :tw]
 
     def _laplacian_pyramid(self, img: torch.Tensor) -> list[torch.Tensor]:
+        """Decompose image into `levels` bandpass residuals plus lowest-frequency base."""
         pyramid: list[torch.Tensor] = []
         current = img
         for _ in range(self.levels):
@@ -76,12 +108,14 @@ class LaplacianPyramidLoss(nn.Module):
         return pyramid
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        pred_4d = _flatten_frames(pred).float()
-        target_4d = _flatten_frames(target).float()
-        pyr_pred = self._laplacian_pyramid(pred_4d)
-        pyr_targ = self._laplacian_pyramid(target_4d)
-        losses = [F.l1_loss(p, t) for p, t in zip(pyr_pred, pyr_targ, strict=True)]
-        return sum(losses) / len(losses)
+        pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=self.channels)
+        pred_f32 = pred_4d.float()
+        target_f32 = target_4d.float()
+        with torch.amp.autocast(pred_f32.device.type, enabled=False):
+            pyr_pred = self._laplacian_pyramid(pred_f32)
+            pyr_targ = self._laplacian_pyramid(target_f32)
+            losses = [F.l1_loss(p, t) for p, t in zip(pyr_pred, pyr_targ, strict=True)]
+            return torch.stack(losses).mean()
 
 
 class PerceptualLoss(nn.Module):
@@ -103,10 +137,11 @@ class PerceptualLoss(nn.Module):
         return self
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        pred_4d = _flatten_frames(pred).float().clamp(0.0, 1.0) * 2.0 - 1.0
-        target_4d = _flatten_frames(target).float().clamp(0.0, 1.0) * 2.0 - 1.0
-        with torch.amp.autocast(pred_4d.device.type, enabled=False):
-            return self.lpips_fn(pred_4d, target_4d).mean()
+        pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
+        pred_norm = pred_4d.float().clamp(0.0, 1.0) * 2.0 - 1.0
+        target_norm = target_4d.float().clamp(0.0, 1.0) * 2.0 - 1.0
+        with torch.amp.autocast(pred_norm.device.type, enabled=False):
+            return self.lpips_fn(pred_norm, target_norm).mean()
 
 
 class CompositeLoss(nn.Module):
@@ -114,6 +149,7 @@ class CompositeLoss(nn.Module):
 
     def __init__(self, cfg: LossConfig) -> None:
         super().__init__()
+        cfg.validate(patch_size=2**cfg.laplacian_levels + 1)
         self.charbonnier_weight = float(cfg.charbonnier_weight)
         self.laplacian_weight = float(cfg.laplacian_weight)
         self.perceptual_weight = float(cfg.perceptual_weight)
@@ -127,33 +163,22 @@ class CompositeLoss(nn.Module):
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        if pred.shape != target.shape:
-            raise ValueError(
-                f"Shape mismatch in CompositeLoss: pred {tuple(pred.shape)} != target {tuple(target.shape)}"
-            )
+        _prepare_frame_pair(pred, target, channels=3)
         total = pred.new_zeros((), dtype=torch.float32)
         metrics: dict[str, float] = {}
 
-        if self.charbonnier_weight > 0.0:
-            c_loss = self.charbonnier(pred, target).float()
-            total = total + self.charbonnier_weight * c_loss
-            metrics["loss/charbonnier"] = float(c_loss.detach().item())
-        else:
-            metrics["loss/charbonnier"] = 0.0
+        terms: tuple[tuple[str, float, nn.Module | None], ...] = (
+            ("loss/charbonnier", self.charbonnier_weight, self.charbonnier),
+            ("loss/laplacian", self.laplacian_weight, self.laplacian),
+            ("loss/perceptual", self.perceptual_weight, self.perceptual),
+        )
+        for key, weight, module in terms:
+            if module is not None and weight > 0.0:
+                val = module(pred, target).float()
+                total = total + weight * val
+                metrics[key] = val.detach().item()
+            else:
+                metrics[key] = 0.0
 
-        if self.laplacian_weight > 0.0:
-            l_loss = self.laplacian(pred, target).float()
-            total = total + self.laplacian_weight * l_loss
-            metrics["loss/laplacian"] = float(l_loss.detach().item())
-        else:
-            metrics["loss/laplacian"] = 0.0
-
-        if self.perceptual is not None and self.perceptual_weight > 0.0:
-            p_loss = self.perceptual(pred, target).float()
-            total = total + self.perceptual_weight * p_loss
-            metrics["loss/perceptual"] = float(p_loss.detach().item())
-        else:
-            metrics["loss/perceptual"] = 0.0
-
-        metrics["loss/total"] = float(total.detach().item())
+        metrics["loss/total"] = total.detach().item()
         return total, metrics
