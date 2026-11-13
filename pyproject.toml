@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dfg"
+version = "0.1.0"
+description = "Deep Frame Generation (dfg): 4x slow-motion video frame interpolation comparing FLAVR, IFNet, and EMA-VFI across 2-frame and 4-frame context windows."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+    "pyyaml>=6.0.2",
+    "typer>=0.12.0",
+    "rich>=13.9.0",
+    "tqdm>=4.66.0",
+    "tensorboard>=2.18.0",
+    "lpips>=0.1.4",
+    "opencv-python-headless>=4.10.0",
+    "matplotlib>=3.9.0",
+    "gradio>=5.0.0",
+    "mcp>=1.2.0",
+    "gdown>=5.2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+dfg = "dfg.cli:app"
+dfg-mcp = "dfg.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dfg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
