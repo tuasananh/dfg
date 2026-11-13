@@ -12,10 +12,10 @@ dist/
 .mypy_cache/
 
 # Artifacts, datasets, checkpoints, logs, and generated media
-data/
-runs/
-checkpoints/
-results/
+/data/
+/runs/
+/checkpoints/
+/results/
 *.pt
 *.pth
 *.ckpt
