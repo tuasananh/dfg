@@ -8,8 +8,10 @@ import math
 import os
 import random
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +66,72 @@ class TrainResult:
     best_psnr_checkpoint: Path | None
     best_lpips_checkpoint: Path | None
     history: list[dict[str, float]]
+    interrupted: bool = False
+    already_complete: bool = False
+    resumed_from: Path | None = None
+    target_epochs: int = 0
+
+
+class _InterruptGuard:
+    """Handle SIGINT/SIGTERM cleanly and defer interruption across atomic checkpoint saves."""
+
+    def __init__(self) -> None:
+        self._active = threading.current_thread() is threading.main_thread()
+        self._prev_handlers: dict[int, Any] = {}
+        self._defer_depth = 0
+        self._pending = False
+        self._count = 0
+
+    def _on_signal(self, _signum: int, _frame: Any) -> None:
+        self._count += 1
+        if self._defer_depth > 0 and self._count == 1:
+            self._pending = True
+            return
+        raise KeyboardInterrupt
+
+    def __enter__(self) -> _InterruptGuard:
+        if not self._active:
+            return self
+        sig_nums = [signal.SIGINT]
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is not None:
+            sig_nums.append(sigterm)
+        for sig in sig_nums:
+            self._prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._on_signal)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for sig, prev in self._prev_handlers.items():
+            signal.signal(sig, prev)
+        self._prev_handlers.clear()
+
+    @contextlib.contextmanager
+    def defer(self) -> Any:
+        """Defer the first interrupt signal until checkpoint persistence completes."""
+        self._defer_depth += 1
+        try:
+            yield
+        finally:
+            self._defer_depth -= 1
+            if self._defer_depth == 0 and self._pending:
+                self._pending = False
+                raise KeyboardInterrupt
+
+
+def _clean_run_artifacts(output_dir: Path) -> None:
+    """Remove prior trainer checkpoints, summaries, and TensorBoard logs for a fresh run."""
+    for filename in (
+        "last.pt",
+        "best_psnr.pt",
+        "best_lpips.pt",
+        "train_summary.json",
+        "config.yaml",
+    ):
+        (output_dir / filename).unlink(missing_ok=True)
+    tb_dir = output_dir / "tb"
+    if tb_dir.exists():
+        shutil.rmtree(tb_dir)
 
 
 def seed_everything(seed: int) -> None:
@@ -389,22 +457,26 @@ class Trainer:
 
         if ckpt_model.get("arch") != self.cfg.model.arch:
             raise ValueError(
-                f"Checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}"
+                f"Checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}. "
+                "Pass --fresh to start over or use a different --output-dir."
             )
         if ckpt_model.get("context_frames") != self.cfg.model.context_frames:
             raise ValueError(
-                f"Checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}"
+                f"Checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}. "
+                "Pass --fresh to start over or use a different --output-dir."
             )
         if ckpt_model.get("base_channels") != self.cfg.model.base_channels:
             raise ValueError(
                 f"Checkpoint base_channels={ckpt_model.get('base_channels')!r} "
-                f"!= config {self.cfg.model.base_channels!r}"
+                f"!= config {self.cfg.model.base_channels!r}. "
+                "Pass --fresh to start over or use a different --output-dir."
             )
 
         ckpt_epoch = int(ckpt["epoch"])
         if ckpt_epoch > self.cfg.train.epochs:
             raise ValueError(
-                f"Checkpoint epoch {ckpt_epoch} exceeds configured train.epochs={self.cfg.train.epochs}"
+                f"Checkpoint epoch {ckpt_epoch} exceeds configured train.epochs={self.cfg.train.epochs}. "
+                f"Pass --fresh to restart or --epochs >= {ckpt_epoch}."
             )
 
         self.model.load_state_dict(ckpt["model_state"])
@@ -729,14 +801,14 @@ class Trainer:
             if not dst_path.is_file() and src_candidate.is_file():
                 shutil.copy2(src_candidate, dst_path)
 
-    def _write_summary(self) -> None:
+    def _write_summary(self, *, global_step: int | None = None) -> None:
         summary = {
             "name": self.cfg.name,
             "arch": self.cfg.model.arch,
             "context_frames": self.cfg.model.context_frames,
             "params": count_parameters(self.model),
             "epochs_completed": len(self.history),
-            "global_step": self.global_step,
+            "global_step": self.global_step if global_step is None else int(global_step),
             "best_psnr": self.best_psnr if math.isfinite(self.best_psnr) else None,
             "best_lpips": self.best_lpips if math.isfinite(self.best_lpips) else None,
             "history": self.history,
@@ -747,6 +819,9 @@ class Trainer:
         self,
         resume_from: str | Path | None = None,
         stop_after_epoch: int | None = None,
+        *,
+        fresh: bool = False,
+        auto_resume: bool = True,
     ) -> TrainResult:
         """Execute training loop up to `stop_after_epoch` or `cfg.train.epochs`."""
         if stop_after_epoch is not None and (
@@ -755,9 +830,22 @@ class Trainer:
             raise ValueError(
                 f"stop_after_epoch must be a positive int or None, got {stop_after_epoch!r}"
             )
+        if fresh and resume_from is not None:
+            raise ValueError("Cannot specify both fresh=True and resume_from.")
 
+        last_ckpt = self.output_dir / "last.pt"
+        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
+        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
+
+        if fresh:
+            _clean_run_artifacts(self.output_dir)
+
+        auto_resumed = False
         if resume_from is not None:
             self.load_checkpoint(resume_from)
+        elif not fresh and auto_resume and last_ckpt.is_file():
+            self.load_checkpoint(last_ckpt)
+            auto_resumed = True
 
         target_epoch = (
             min(self.cfg.train.epochs, stop_after_epoch)
@@ -769,16 +857,37 @@ class Trainer:
                 f"stop_after_epoch={stop_after_epoch} is behind resumed epoch {self.start_epoch - 1}"
             )
 
+        already_complete = self._resumed_from is not None and self.start_epoch > target_epoch
+        if auto_resumed and already_complete:
+            shutdown_dataloader_workers(self.train_loader)
+            shutdown_dataloader_workers(self.val_loader)
+            summary_path = self.output_dir / "train_summary.json"
+            if self.history and not summary_path.is_file():
+                self._write_summary()
+            return TrainResult(
+                output_dir=self.output_dir,
+                epochs_completed=len(self.history),
+                global_step=self.global_step,
+                best_psnr=self.best_psnr,
+                best_lpips=self.best_lpips,
+                last_checkpoint=last_ckpt,
+                best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
+                best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
+                history=self.history,
+                interrupted=False,
+                already_complete=True,
+                resumed_from=self._resumed_from,
+                target_epochs=target_epoch,
+            )
+
         _atomic_write_text(
             yaml.safe_dump(self.cfg.to_dict(), sort_keys=False),
             self.output_dir / "config.yaml",
         )
 
-        last_ckpt = self.output_dir / "last.pt"
-        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
-        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
-
         writer: SummaryWriter | None = None
+        interrupted = False
+        guard = _InterruptGuard()
         try:
             self._materialize_resumed_artifacts(last_ckpt, best_psnr_ckpt, best_lpips_ckpt)
             if self.start_epoch <= target_epoch:
@@ -790,7 +899,13 @@ class Trainer:
                 progress, prog_console = _build_training_progress(
                     enabled=bars_enabled, console=self._progress_console
                 )
-                with progress:
+                if self._resumed_from is not None and emit_epoch_logs:
+                    prog_console.print(
+                        f"[cyan]Resuming from {self._resumed_from} "
+                        f"(Epoch {self.start_epoch - 1}/{target_epoch} completed; "
+                        f"continuing from Epoch {self.start_epoch}).[/cyan]"
+                    )
+                with guard, progress:
                     epoch_task = progress.add_task(
                         f"{self.cfg.model.arch} (K={self.cfg.model.context_frames})",
                         total=target_epoch,
@@ -841,19 +956,20 @@ class Trainer:
                             )
 
                         elapsed = time.perf_counter() - t0
-                        self.history.append(
-                            {
-                                "epoch": float(epoch),
-                                "global_step": float(self.global_step),
-                                "lr": self.last_lr,
-                                "epoch_sec": elapsed,
-                                **train_metrics,
-                                **val_metrics,
-                            }
-                        )
-                        self._save_epoch_checkpoints(
-                            epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
-                        )
+                        with guard.defer():
+                            self.history.append(
+                                {
+                                    "epoch": float(epoch),
+                                    "global_step": float(self.global_step),
+                                    "lr": self.last_lr,
+                                    "epoch_sec": elapsed,
+                                    **train_metrics,
+                                    **val_metrics,
+                                }
+                            )
+                            self._save_epoch_checkpoints(
+                                epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
+                            )
                         writer.flush()
                         progress.update(
                             epoch_task,
@@ -871,23 +987,39 @@ class Trainer:
                                     elapsed,
                                 )
                             )
+        except KeyboardInterrupt:
+            interrupted = True
+            self.optimizer.zero_grad(set_to_none=True)
         finally:
             if writer is not None:
                 writer.close()
             shutdown_dataloader_workers(self.train_loader)
             shutdown_dataloader_workers(self.val_loader)
+            if interrupted and self.device.type == "cuda":
+                torch.cuda.empty_cache()
 
-        self._write_summary()
+        committed_step = (
+            int(self.history[-1]["global_step"])
+            if interrupted and self.history
+            else (0 if interrupted else self.global_step)
+        )
+        if not interrupted or self.history:
+            self._write_summary(global_step=committed_step)
+
         return TrainResult(
             output_dir=self.output_dir,
             epochs_completed=len(self.history),
-            global_step=self.global_step,
+            global_step=committed_step,
             best_psnr=self.best_psnr,
             best_lpips=self.best_lpips,
             last_checkpoint=last_ckpt,
             best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
             best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
             history=self.history,
+            interrupted=interrupted,
+            already_complete=already_complete,
+            resumed_from=self._resumed_from,
+            target_epochs=target_epoch,
         )
 
 
@@ -898,6 +1030,9 @@ def train_from_config(
     device: torch.device | None = None,
     eval_lpips: bool = True,
     show_progress: bool | None = None,
+    *,
+    fresh: bool = False,
+    auto_resume: bool = True,
 ) -> TrainResult:
     """Load `config_path` with optional dot overrides and execute training."""
     cfg = load_config(config_path, overrides=overrides)
@@ -907,4 +1042,4 @@ def train_from_config(
         eval_lpips=eval_lpips,
         show_progress=show_progress,
     )
-    return trainer.run(resume_from=resume_from)
+    return trainer.run(resume_from=resume_from, fresh=fresh, auto_resume=auto_resume)

@@ -279,6 +279,13 @@ def train(
     resume: Annotated[
         Path | None, typer.Option(help="Resume checkpoint path (e.g. last.pt).")
     ] = None,
+    fresh: Annotated[
+        bool,
+        typer.Option(
+            "--fresh",
+            help="Discard existing checkpoints/logs in output_dir and start from Epoch 1.",
+        ),
+    ] = False,
     epochs: Annotated[int | None, typer.Option(min=1, help="Override `train.epochs`.")] = None,
     batch_size: Annotated[
         int | None, typer.Option(min=1, help="Override `train.batch_size`.")
@@ -311,6 +318,8 @@ def train(
     from dfg.engine import train_from_config
 
     _require_file(config, "Config")
+    if fresh and resume is not None:
+        raise typer.BadParameter("Cannot use --fresh and --resume together.")
     if resume is not None:
         _require_file(resume, "Resume checkpoint")
     if manifest is not None:
@@ -356,7 +365,32 @@ def train(
             resume_from=resume,
             eval_lpips=not no_lpips,
             show_progress=progress,
+            fresh=fresh,
         )
+
+    if result.interrupted:
+        if result.epochs_completed > 0 and result.last_checkpoint.is_file():
+            console.print(
+                f"\n[yellow]Training paused after Epoch {result.epochs_completed}/{result.target_epochs}[/yellow] "
+                f"(saved to [cyan]{result.last_checkpoint}[/cyan]). "
+                f"Re-run the same command to continue from Epoch {result.epochs_completed + 1}."
+            )
+        else:
+            console.print(
+                f"\n[yellow]Training stopped during Epoch 1/{result.target_epochs}[/yellow] "
+                "before any epoch finished (no checkpoint saved yet)."
+            )
+        raise typer.Exit(code=130)
+
+    if result.already_complete:
+        console.print(
+            f"[green]Training already complete[/green] at Epoch "
+            f"{result.epochs_completed}/{result.target_epochs} "
+            f"([cyan]{result.last_checkpoint}[/cyan]). "
+            "Pass [bold]--fresh[/bold] to restart from Epoch 1 or "
+            "[bold]--epochs <N>[/bold] to train further."
+        )
+        return
 
     table = Table(title="Training Complete")
     table.add_column("Field", style="cyan")
