@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -384,3 +386,172 @@ def test_trainer_progress_bar_and_quiet_modes(
     ).run()
     assert res_off.epochs_completed == 1
     assert quiet_buf.getvalue() == ""
+
+
+def test_auto_resume_already_complete_and_fresh(
+    tmp_path: Path,
+    synthetic_smoke_manifest: Path,
+) -> None:
+    run_dir = tmp_path / "auto_resume_run"
+    overrides = {
+        "model.arch": "flavr",
+        "model.context_frames": 2,
+        "data.manifest_path": str(synthetic_smoke_manifest),
+        "data.patch_size": 64,
+        "data.num_workers": 0,
+        "loss.perceptual_weight": 0.0,
+        "train.batch_size": 2,
+        "train.grad_accum_steps": 1,
+        "train.max_train_batches": 2,
+        "train.max_val_batches": 1,
+        "train.warmup_epochs": 0,
+        "train.epochs": 3,
+        "train.amp_dtype": "fp32",
+        "train.output_dir": str(run_dir),
+    }
+    cfg = load_config("configs/smoke.yaml", overrides=overrides)
+
+    res1 = Trainer(cfg, device=torch.device("cpu"), eval_lpips=False, show_progress=False).run(
+        stop_after_epoch=1
+    )
+    assert res1.epochs_completed == 1
+    assert not res1.interrupted
+    assert not res1.already_complete
+
+    # Re-running without resume_from auto-resumes from run_dir/last.pt.
+    buf = io.StringIO()
+    res2 = Trainer(
+        cfg,
+        device=torch.device("cpu"),
+        eval_lpips=False,
+        show_progress=True,
+        progress_console=Console(file=buf, force_terminal=False, width=140),
+    ).run()
+    assert res2.epochs_completed == 3
+    assert res2.global_step == 6
+    assert res2.resumed_from == (run_dir / "last.pt").resolve()
+    assert not res2.already_complete
+    assert "Resuming from" in buf.getvalue()
+
+    # Re-running when already at target epoch is a no-op and preserves existing artifacts.
+    tb_events_before = list((run_dir / "tb").glob("events.out.tfevents.*"))
+    cfg_before = (run_dir / "config.yaml").read_text(encoding="utf-8")
+    res3 = Trainer(cfg, device=torch.device("cpu"), eval_lpips=False, show_progress=False).run()
+    assert res3.already_complete
+    assert res3.epochs_completed == 3
+    assert res3.global_step == 6
+    assert list((run_dir / "tb").glob("events.out.tfevents.*")) == tb_events_before
+    assert (run_dir / "config.yaml").read_text(encoding="utf-8") == cfg_before
+
+    # Passing fresh=True with resume_from fails; fresh=True alone wipes prior artifacts.
+    with pytest.raises(ValueError, match="Cannot specify both fresh=True and resume_from"):
+        Trainer(cfg, device=torch.device("cpu"), eval_lpips=False).run(
+            resume_from=res2.last_checkpoint,
+            fresh=True,
+        )
+
+    stale_tb = run_dir / "tb" / "stale_marker"
+    stale_tb.write_text("old", encoding="utf-8")
+    cfg_1ep = load_config("configs/smoke.yaml", overrides={**overrides, "train.epochs": 1})
+    res_fresh = Trainer(
+        cfg_1ep, device=torch.device("cpu"), eval_lpips=False, show_progress=False
+    ).run(fresh=True)
+    assert res_fresh.epochs_completed == 1
+    assert res_fresh.global_step == 2
+    assert res_fresh.resumed_from is None
+    assert not res_fresh.already_complete
+    assert not stale_tb.exists()
+
+
+def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
+    tmp_path: Path,
+    synthetic_smoke_manifest: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_overrides = {
+        "model.arch": "flavr",
+        "model.context_frames": 2,
+        "data.manifest_path": str(synthetic_smoke_manifest),
+        "data.patch_size": 64,
+        "data.num_workers": 0,
+        "loss.perceptual_weight": 0.0,
+        "train.batch_size": 2,
+        "train.grad_accum_steps": 1,
+        "train.max_train_batches": 2,
+        "train.max_val_batches": 1,
+        "train.warmup_epochs": 0,
+        "train.epochs": 3,
+        "train.amp_dtype": "fp32",
+    }
+
+    # 1) Interrupt during Epoch 1 before any epoch completes.
+    ep1_dir = tmp_path / "int_ep1"
+    cfg_ep1 = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(ep1_dir)}
+    )
+    t_ep1 = Trainer(cfg_ep1, device=torch.device("cpu"), eval_lpips=False, show_progress=False)
+
+    def _raise_on_ep1(*_args: object, **_kwargs: object) -> dict[str, float]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(t_ep1, "_train_epoch", _raise_on_ep1)
+    res_ep1 = t_ep1.run()
+    assert res_ep1.interrupted
+    assert res_ep1.epochs_completed == 0
+    assert res_ep1.global_step == 0
+    assert not (ep1_dir / "last.pt").exists()
+    assert not (ep1_dir / "train_summary.json").exists()
+
+    # 2) Interrupt during Epoch 2 after Epoch 1 saved; global_step & summary stay at Epoch 1.
+    ep2_dir = tmp_path / "int_ep2"
+    cfg_ep2 = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(ep2_dir)}
+    )
+    t_ep2 = Trainer(cfg_ep2, device=torch.device("cpu"), eval_lpips=False, show_progress=False)
+    orig_train_epoch = t_ep2._train_epoch
+
+    def _interrupt_on_ep2(epoch: int, *args: object, **kwargs: object) -> dict[str, float]:
+        if epoch == 2:
+            t_ep2.global_step += 1  # Simulate partial batch progress before interrupt.
+            raise KeyboardInterrupt
+        return orig_train_epoch(epoch, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(t_ep2, "_train_epoch", _interrupt_on_ep2)
+    res_ep2 = t_ep2.run()
+    assert res_ep2.interrupted
+    assert res_ep2.epochs_completed == 1
+    assert res_ep2.global_step == 2
+    assert (ep2_dir / "last.pt").is_file()
+    summary = json.loads((ep2_dir / "train_summary.json").read_text(encoding="utf-8"))
+    assert summary["epochs_completed"] == 1
+    assert summary["global_step"] == 2
+
+    # Auto-resume picks up from Epoch 2 and finishes all 3 epochs.
+    res_cont = Trainer(
+        cfg_ep2, device=torch.device("cpu"), eval_lpips=False, show_progress=False
+    ).run()
+    assert not res_cont.interrupted
+    assert res_cont.epochs_completed == 3
+    assert res_cont.global_step == 6
+
+    # 3) SIGINT arriving inside _save_epoch_checkpoints is deferred until the save finishes.
+    def_dir = tmp_path / "int_defer"
+    cfg_def = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(def_dir)}
+    )
+    t_def = Trainer(cfg_def, device=torch.device("cpu"), eval_lpips=False, show_progress=False)
+    orig_save = t_def._save_epoch_checkpoints
+
+    def _sigint_during_save(epoch: int, *args: object, **kwargs: object) -> None:
+        if epoch == 1:
+            os.kill(os.getpid(), signal.SIGINT)
+        orig_save(epoch, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(t_def, "_save_epoch_checkpoints", _sigint_during_save)
+    res_def = t_def.run()
+    assert res_def.interrupted
+    assert res_def.epochs_completed == 1
+    assert res_def.global_step == 2
+    assert (def_dir / "last.pt").is_file()
+    ckpt_def = torch.load(def_dir / "last.pt", map_location="cpu", weights_only=False)
+    assert ckpt_def["epoch"] == 1

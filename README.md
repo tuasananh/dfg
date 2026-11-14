@@ -55,7 +55,8 @@ uv run dfg train configs/experiments/ifnet_k4.yaml \
   --epochs 40 \
   --output-dir runs/ifnet_k4
 
-# Resume training cleanly from optimizer + scaler + scheduler state
+# Re-running the same command auto-resumes from <output_dir>/last.pt if interrupted (Ctrl+C);
+# use --fresh to discard prior checkpoints/logs, or --resume for a custom checkpoint path
 uv run dfg train configs/experiments/emavfi_k4.yaml --resume runs/emavfi_k4/last.pt
 ```
 
