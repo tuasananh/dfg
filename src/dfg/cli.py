@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.table import Table
 
 from dfg import __version__
-from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES
+from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES, is_strict_int
 
 app = typer.Typer(
     name="dfg",
@@ -36,11 +36,14 @@ def _fail(message: str, code: int = 1) -> typer.Exit:
 
 @contextlib.contextmanager
 def _guarded_cli() -> Iterator[None]:
-    """Convert operational errors cleanly into styled stderr failures without raw tracebacks."""
+    """Convert operational errors and Ctrl+C cleanly into styled CLI exits."""
     try:
         yield
     except (typer.BadParameter, typer.Exit):
         raise
+    except KeyboardInterrupt as exc:
+        err_console.print("\n[yellow]Operation cancelled by user.[/yellow]")
+        raise typer.Exit(code=130) from exc
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         raise _fail(str(exc)) from exc
 
@@ -273,11 +276,112 @@ def prepare_dataset(
     console.print(f"[bold green]{key.upper()} manifest ready:[/bold green] {manifest_path}")
 
 
+def _clamp_warmup_epochs(
+    config: Path,
+    overrides: dict[str, Any],
+    *,
+    epochs_flag: int | None,
+) -> None:
+    """Clamp inherited `warmup_epochs` if CLI `--epochs` is smaller than base warmup."""
+    from dfg.config import expand_dot_overrides, merge_raw_config
+
+    raw_merged = merge_raw_config(config, overrides or None)
+    expanded = expand_dot_overrides(overrides) if overrides else {}
+    train_ov = expanded.get("train", {}) if isinstance(expanded.get("train"), dict) else {}
+    train_merged = raw_merged.get("train", {}) if isinstance(raw_merged.get("train"), dict) else {}
+    epochs_overridden = epochs_flag is not None or "epochs" in train_ov
+    warmup_overridden = "warmup_epochs" in train_ov
+    merged_epochs = train_merged.get("epochs")
+    merged_warmup = train_merged.get("warmup_epochs")
+    if (
+        epochs_overridden
+        and not warmup_overridden
+        and is_strict_int(merged_epochs)
+        and is_strict_int(merged_warmup)
+        and merged_warmup > merged_epochs
+        and merged_epochs >= 1
+    ):
+        clamped_warmup = max(0, merged_epochs - 1)
+        overrides["train.warmup_epochs"] = clamped_warmup
+        console.print(
+            f"[yellow]Notice:[/yellow] Clamped inherited train.warmup_epochs "
+            f"({merged_warmup} -> {clamped_warmup}) to fit epochs={merged_epochs}."
+        )
+
+
+def _format_continue_hint(
+    *,
+    next_epoch: int,
+    last_checkpoint: Path,
+    fresh: bool,
+    resume: Path | None,
+) -> str:
+    """Build an accurate CLI continuation instruction matching the flags used."""
+    if fresh:
+        return f"Re-run without --fresh to continue from Epoch {next_epoch}."
+    if resume is not None and resume.resolve() != last_checkpoint.resolve():
+        return (
+            f"Re-run without --resume (or with --resume {last_checkpoint}) "
+            f"to continue from Epoch {next_epoch}."
+        )
+    return f"Re-run the same command to continue from Epoch {next_epoch}."
+
+
+def _render_train_result(result: Any, *, fresh: bool, resume: Path | None) -> None:
+    """Print paused, already-complete, or completed training summary to stdout."""
+    if result.interrupted:
+        if result.epochs_completed > 0 and result.last_checkpoint.is_file():
+            hint = _format_continue_hint(
+                next_epoch=result.epochs_completed + 1,
+                last_checkpoint=result.last_checkpoint,
+                fresh=fresh,
+                resume=resume,
+            )
+            console.print(
+                f"\n[yellow]Training paused after Epoch {result.epochs_completed}/{result.target_epochs}[/yellow] "
+                f"(saved to [cyan]{result.last_checkpoint}[/cyan]). {hint}"
+            )
+        else:
+            console.print(
+                f"\n[yellow]Training stopped during Epoch 1/{result.target_epochs}[/yellow] "
+                "before any epoch finished (no checkpoint saved yet)."
+            )
+        raise typer.Exit(code=130)
+
+    if result.already_complete:
+        console.print(
+            f"[green]Training already complete[/green] at Epoch "
+            f"{result.epochs_completed}/{result.target_epochs} "
+            f"([cyan]{result.last_checkpoint}[/cyan]). "
+            "Pass [bold]--fresh[/bold] to restart from Epoch 1 or "
+            "[bold]--epochs <N>[/bold] to train further."
+        )
+        return
+
+    table = Table(title="Training Complete")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Output Dir", str(result.output_dir))
+    if result.resumed_from is not None:
+        table.add_row("Resumed From", str(result.resumed_from))
+    table.add_row("Epochs Completed", str(result.epochs_completed))
+    table.add_row("Global Step", str(result.global_step))
+    table.add_row("Best Val PSNR", f"{result.best_psnr:.4f} dB")
+    table.add_row("Best Val LPIPS", f"{result.best_lpips:.4f}")
+    table.add_row("Last Checkpoint", str(result.last_checkpoint))
+    table.add_row("Best PSNR Checkpoint", str(result.best_psnr_checkpoint))
+    console.print(table)
+
+
 @app.command()
 def train(
     config: Annotated[Path, typer.Argument(help="Path to YAML experiment config.")],
     resume: Annotated[
-        Path | None, typer.Option(help="Resume checkpoint path (e.g. last.pt).")
+        Path | None,
+        typer.Option(
+            help="Override auto-resume with an explicit checkpoint path "
+            "(by default, <output_dir>/last.pt is resumed automatically)."
+        ),
     ] = None,
     fresh: Annotated[
         bool,
@@ -313,8 +417,7 @@ def train(
         ),
     ] = None,
 ) -> None:
-    """Train FLAVR, IFNet, or EMA-VFI from a YAML config with AMP bf16 and checkpoints."""
-    from dfg.config import expand_dot_overrides, merge_raw_config
+    """Train FLAVR, IFNet, or EMA-VFI from a YAML config; auto-resumes from `last.pt`."""
     from dfg.engine import train_from_config
 
     _require_file(config, "Config")
@@ -334,31 +437,7 @@ def train(
         patch_size=patch_size,
     )
     with _guarded_cli():
-        raw_merged = merge_raw_config(config, overrides or None)
-        expanded = expand_dot_overrides(overrides) if overrides else {}
-        train_ov = expanded.get("train", {}) if isinstance(expanded.get("train"), dict) else {}
-        train_merged = (
-            raw_merged.get("train", {}) if isinstance(raw_merged.get("train"), dict) else {}
-        )
-        epochs_overridden = epochs is not None or "epochs" in train_ov
-        warmup_overridden = "warmup_epochs" in train_ov
-        merged_epochs = train_merged.get("epochs")
-        merged_warmup = train_merged.get("warmup_epochs")
-        if (
-            epochs_overridden
-            and not warmup_overridden
-            and isinstance(merged_epochs, int)
-            and isinstance(merged_warmup, int)
-            and merged_warmup > merged_epochs
-            and merged_epochs >= 1
-        ):
-            clamped_warmup = max(0, merged_epochs - 1)
-            overrides["train.warmup_epochs"] = clamped_warmup
-            console.print(
-                f"[yellow]Notice:[/yellow] Clamped inherited train.warmup_epochs "
-                f"({merged_warmup} -> {clamped_warmup}) to fit epochs={merged_epochs}."
-            )
-
+        _clamp_warmup_epochs(config, overrides, epochs_flag=epochs)
         result = train_from_config(
             config_path=config,
             overrides=overrides or None,
@@ -368,41 +447,7 @@ def train(
             fresh=fresh,
         )
 
-    if result.interrupted:
-        if result.epochs_completed > 0 and result.last_checkpoint.is_file():
-            console.print(
-                f"\n[yellow]Training paused after Epoch {result.epochs_completed}/{result.target_epochs}[/yellow] "
-                f"(saved to [cyan]{result.last_checkpoint}[/cyan]). "
-                f"Re-run the same command to continue from Epoch {result.epochs_completed + 1}."
-            )
-        else:
-            console.print(
-                f"\n[yellow]Training stopped during Epoch 1/{result.target_epochs}[/yellow] "
-                "before any epoch finished (no checkpoint saved yet)."
-            )
-        raise typer.Exit(code=130)
-
-    if result.already_complete:
-        console.print(
-            f"[green]Training already complete[/green] at Epoch "
-            f"{result.epochs_completed}/{result.target_epochs} "
-            f"([cyan]{result.last_checkpoint}[/cyan]). "
-            "Pass [bold]--fresh[/bold] to restart from Epoch 1 or "
-            "[bold]--epochs <N>[/bold] to train further."
-        )
-        return
-
-    table = Table(title="Training Complete")
-    table.add_column("Field", style="cyan")
-    table.add_column("Value")
-    table.add_row("Output Dir", str(result.output_dir))
-    table.add_row("Epochs Completed", str(result.epochs_completed))
-    table.add_row("Global Step", str(result.global_step))
-    table.add_row("Best Val PSNR", f"{result.best_psnr:.4f} dB")
-    table.add_row("Best Val LPIPS", f"{result.best_lpips:.4f}")
-    table.add_row("Last Checkpoint", str(result.last_checkpoint))
-    table.add_row("Best PSNR Checkpoint", str(result.best_psnr_checkpoint))
-    console.print(table)
+    _render_train_result(result, fresh=fresh, resume=resume)
 
 
 @app.command("eval")

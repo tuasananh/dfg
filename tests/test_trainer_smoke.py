@@ -151,18 +151,20 @@ def test_resume_exact_parity_cross_dir_and_guards(
     res_cross = Trainer(cfg_cross, device=torch.device("cpu"), eval_lpips=True).run(
         resume_from=res_resumed.last_checkpoint
     )
+    assert res_cross.already_complete
     assert res_cross.last_checkpoint == cross_dir / "last.pt"
     assert res_cross.last_checkpoint.is_file()
     assert res_cross.best_psnr_checkpoint == cross_dir / "best_psnr.pt"
     assert res_cross.best_psnr_checkpoint.is_file()
     assert not any((cross_dir / "tb").glob("events.out.tfevents.*"))
 
-    # Incompatible arch / context_frames / base_channels must fail without overwriting config.yaml.
+    # Incompatible arch / context_frames / base_channels / epochs must fail without overwriting config.yaml.
     orig_config_text = (part_dir / "config.yaml").read_text(encoding="utf-8")
     for key, bad_val in (
         ("model.arch", "ifnet"),
         ("model.context_frames", 4),
         ("model.base_channels", 32),
+        ("train.epochs", 2),
     ):
         bad_cfg = load_config(
             "configs/smoke.yaml",
@@ -172,6 +174,13 @@ def test_resume_exact_parity_cross_dir_and_guards(
             Trainer(bad_cfg, device=torch.device("cpu"), eval_lpips=False).run(
                 resume_from=res_resumed.last_checkpoint
             )
+    # Also verify auto-resume (resume_from=None) enforces the same guards on part_dir/last.pt.
+    bad_auto_cfg = load_config(
+        "configs/smoke.yaml",
+        overrides={**base_overrides, "train.output_dir": str(part_dir), "model.arch": "ifnet"},
+    )
+    with pytest.raises(ValueError, match="Checkpoint"):
+        Trainer(bad_auto_cfg, device=torch.device("cpu"), eval_lpips=False).run()
     assert (part_dir / "config.yaml").read_text(encoding="utf-8") == orig_config_text
 
 
@@ -433,13 +442,17 @@ def test_auto_resume_already_complete_and_fresh(
     assert not res2.already_complete
     assert "Resuming from" in buf.getvalue()
 
-    # Re-running when already at target epoch is a no-op and preserves existing artifacts.
+    # Re-running (auto-resume or explicit same-dir resume) when already complete is a no-op.
     tb_events_before = list((run_dir / "tb").glob("events.out.tfevents.*"))
     cfg_before = (run_dir / "config.yaml").read_text(encoding="utf-8")
     res3 = Trainer(cfg, device=torch.device("cpu"), eval_lpips=False, show_progress=False).run()
     assert res3.already_complete
     assert res3.epochs_completed == 3
     assert res3.global_step == 6
+    res3_explicit = Trainer(
+        cfg, device=torch.device("cpu"), eval_lpips=False, show_progress=False
+    ).run(resume_from=run_dir / "last.pt")
+    assert res3_explicit.already_complete
     assert list((run_dir / "tb").glob("events.out.tfevents.*")) == tb_events_before
     assert (run_dir / "config.yaml").read_text(encoding="utf-8") == cfg_before
 
@@ -461,6 +474,16 @@ def test_auto_resume_already_complete_and_fresh(
     assert res_fresh.resumed_from is None
     assert not res_fresh.already_complete
     assert not stale_tb.exists()
+
+    # Corrupt last.pt raises a clear ValueError mentioning fresh/--fresh.
+    corrupt_dir = tmp_path / "corrupt_run"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "last.pt").write_bytes(b"")
+    cfg_corrupt = load_config(
+        "configs/smoke.yaml", overrides={**overrides, "train.output_dir": str(corrupt_dir)}
+    )
+    with pytest.raises(ValueError, match="fresh"):
+        Trainer(cfg_corrupt, device=torch.device("cpu"), eval_lpips=False).run()
 
 
 def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
@@ -499,6 +522,7 @@ def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
     assert res_ep1.interrupted
     assert res_ep1.epochs_completed == 0
     assert res_ep1.global_step == 0
+    assert res_ep1.target_epochs == 3
     assert not (ep1_dir / "last.pt").exists()
     assert not (ep1_dir / "train_summary.json").exists()
 
@@ -533,6 +557,8 @@ def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
     assert not res_cont.interrupted
     assert res_cont.epochs_completed == 3
     assert res_cont.global_step == 6
+    assert res_cont.resumed_from == (ep2_dir / "last.pt").resolve()
+    assert len(res_cont.history) == 3
 
     # 3) SIGINT arriving inside _save_epoch_checkpoints is deferred until the save finishes.
     def_dir = tmp_path / "int_defer"
@@ -555,3 +581,54 @@ def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
     assert (def_dir / "last.pt").is_file()
     ckpt_def = torch.load(def_dir / "last.pt", map_location="cpu", weights_only=False)
     assert ckpt_def["epoch"] == 1
+
+    # 4) Double SIGINT mid-_atomic_torch_save on Epoch 2 aborts without desyncing history/summary.
+    dbl_dir = tmp_path / "int_double"
+    cfg_dbl = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(dbl_dir)}
+    )
+    t_dbl = Trainer(cfg_dbl, device=torch.device("cpu"), eval_lpips=False, show_progress=False)
+    import dfg.engine.trainer as trainer_mod
+
+    orig_atomic_save = trainer_mod._atomic_torch_save
+    save_calls = 0
+
+    def _double_sigint_mid_save(payload: dict[str, object], target_path: Path) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        if int(payload["epoch"]) == 2 and target_path.name == "last.pt":
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+        orig_atomic_save(payload, target_path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(trainer_mod, "_atomic_torch_save", _double_sigint_mid_save)
+    res_dbl = t_dbl.run()
+    assert save_calls >= 2
+    assert res_dbl.interrupted
+    assert res_dbl.epochs_completed == 1
+    assert res_dbl.global_step == 2
+    assert len(res_dbl.history) == 1
+    ckpt_dbl = torch.load(dbl_dir / "last.pt", map_location="cpu", weights_only=False)
+    assert ckpt_dbl["epoch"] == 1
+    dbl_summary = json.loads((dbl_dir / "train_summary.json").read_text(encoding="utf-8"))
+    assert dbl_summary["epochs_completed"] == 1
+    assert dbl_summary["global_step"] == 2
+
+    # 5) SIGTERM during Epoch 2 stops cleanly and preserves Epoch 1.
+    term_dir = tmp_path / "int_sigterm"
+    cfg_term = load_config(
+        "configs/smoke.yaml", overrides={**base_overrides, "train.output_dir": str(term_dir)}
+    )
+    t_term = Trainer(cfg_term, device=torch.device("cpu"), eval_lpips=False, show_progress=False)
+    orig_train_term = t_term._train_epoch
+
+    def _sigterm_on_ep2(epoch: int, *args: object, **kwargs: object) -> dict[str, float]:
+        if epoch == 2:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return orig_train_term(epoch, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(t_term, "_train_epoch", _sigterm_on_ep2)
+    res_term = t_term.run()
+    assert res_term.interrupted
+    assert res_term.epochs_completed == 1
+    assert res_term.global_step == 2

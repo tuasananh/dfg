@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import os
+import pickle
 import random
 import shutil
 import signal
@@ -13,6 +14,8 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -103,20 +106,26 @@ class _InterruptGuard:
 
     def __exit__(self, *_exc: object) -> None:
         for sig, prev in self._prev_handlers.items():
-            signal.signal(sig, prev)
+            if prev is not None:
+                signal.signal(sig, prev)
         self._prev_handlers.clear()
 
     @contextlib.contextmanager
-    def defer(self) -> Any:
+    def defer(self) -> Iterator[None]:
         """Defer the first interrupt signal until checkpoint persistence completes."""
         self._defer_depth += 1
+        exc_raised = False
         try:
             yield
+        except BaseException:
+            exc_raised = True
+            raise
         finally:
             self._defer_depth -= 1
             if self._defer_depth == 0 and self._pending:
                 self._pending = False
-                raise KeyboardInterrupt
+                if not exc_raised:
+                    raise KeyboardInterrupt
 
 
 def _clean_run_artifacts(output_dir: Path) -> None:
@@ -130,7 +139,9 @@ def _clean_run_artifacts(output_dir: Path) -> None:
     ):
         (output_dir / filename).unlink(missing_ok=True)
     tb_dir = output_dir / "tb"
-    if tb_dir.exists():
+    if tb_dir.is_symlink() or tb_dir.is_file():
+        tb_dir.unlink()
+    elif tb_dir.is_dir():
         shutil.rmtree(tb_dir)
 
 
@@ -230,6 +241,20 @@ def _atomic_write_text(text: str, target_path: Path) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         tmp_path.replace(target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_copy(src_path: Path, dst_path: Path) -> None:
+    """Copy a checkpoint file atomically into `dst_path` via a unique temp file."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dst_path.parent, prefix=f".{dst_path.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with src_path.open("rb") as src_handle, os.fdopen(fd, "wb") as dst_handle:
+            shutil.copyfileobj(src_handle, dst_handle)
+        tmp_path.replace(dst_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -441,7 +466,22 @@ class Trainer:
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
 
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        try:
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        except (
+            EOFError,
+            RuntimeError,
+            ValueError,
+            OSError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+            UnicodeDecodeError,
+        ) as exc:
+            raise ValueError(
+                f"Checkpoint {ckpt_path} could not be loaded ({exc}); "
+                "pass fresh=True (--fresh) to start a new run."
+            ) from exc
+
         if not isinstance(ckpt, dict) or not _REQUIRED_CKPT_KEYS.issubset(ckpt.keys()):
             missing = (
                 sorted(_REQUIRED_CKPT_KEYS - set(ckpt.keys())) if isinstance(ckpt, dict) else []
@@ -458,30 +498,44 @@ class Trainer:
         if ckpt_model.get("arch") != self.cfg.model.arch:
             raise ValueError(
                 f"Checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}. "
-                "Pass --fresh to start over or use a different --output-dir."
+                "Use a matching config/output directory or pass fresh=True (--fresh)."
             )
         if ckpt_model.get("context_frames") != self.cfg.model.context_frames:
             raise ValueError(
                 f"Checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}. "
-                "Pass --fresh to start over or use a different --output-dir."
+                "Use a matching config/output directory or pass fresh=True (--fresh)."
             )
         if ckpt_model.get("base_channels") != self.cfg.model.base_channels:
             raise ValueError(
                 f"Checkpoint base_channels={ckpt_model.get('base_channels')!r} "
                 f"!= config {self.cfg.model.base_channels!r}. "
-                "Pass --fresh to start over or use a different --output-dir."
+                "Use a matching config/output directory or pass fresh=True (--fresh)."
             )
 
         ckpt_epoch = int(ckpt["epoch"])
         if ckpt_epoch > self.cfg.train.epochs:
             raise ValueError(
                 f"Checkpoint epoch {ckpt_epoch} exceeds configured train.epochs={self.cfg.train.epochs}. "
-                f"Pass --fresh to restart or --epochs >= {ckpt_epoch}."
+                f"Pass fresh=True (--fresh) to restart or set epochs >= {ckpt_epoch}."
             )
 
         self.model.load_state_dict(ckpt["model_state"])
         self.optimizer.load_state_dict(ckpt["optimizer_state"])
         self.scheduler.load_state_dict(ckpt["scheduler_state"])
+        ckpt_train = ckpt_cfg.get("train") if isinstance(ckpt_cfg, dict) else None
+        if (
+            isinstance(ckpt_train, dict)
+            and ckpt_train.get("epochs") != self.cfg.train.epochs
+            and self.scheduler.last_epoch > 0
+        ):
+            # Re-align optimizer LR with the extended total-epoch cosine schedule.
+            for group, base_lr, lr_fn in zip(
+                self.optimizer.param_groups,
+                self.scheduler.base_lrs,
+                self.scheduler.lr_lambdas,
+                strict=True,
+            ):
+                group["lr"] = base_lr * lr_fn(self.scheduler.last_epoch)
         if self.scaler.is_enabled() and ckpt.get("scaler_state"):
             self.scaler.load_state_dict(ckpt["scaler_state"])
 
@@ -517,7 +571,14 @@ class Trainer:
 
         self._resumed_from = ckpt_path.resolve()
 
-    def _build_checkpoint_payload(self, epoch: int) -> dict[str, Any]:
+    def _build_checkpoint_payload(
+        self,
+        epoch: int,
+        *,
+        history: list[dict[str, float]] | None = None,
+        best_psnr: float | None = None,
+        best_lpips: float | None = None,
+    ) -> dict[str, Any]:
         return {
             "epoch": epoch,
             "global_step": self.global_step,
@@ -525,10 +586,10 @@ class Trainer:
             "optimizer_state": self.optimizer.state_dict(),
             "scheduler_state": self.scheduler.state_dict(),
             "scaler_state": self.scaler.state_dict(),
-            "best_psnr": self.best_psnr,
-            "best_lpips": self.best_lpips,
+            "best_psnr": self.best_psnr if best_psnr is None else best_psnr,
+            "best_lpips": self.best_lpips if best_lpips is None else best_lpips,
             "last_lr": self.last_lr,
-            "history": self.history,
+            "history": self.history if history is None else history,
             "rng_state": {
                 "python": random.getstate(),
                 "numpy": np.random.get_state(),
@@ -759,6 +820,7 @@ class Trainer:
         self,
         epoch: int,
         val_metrics: dict[str, float],
+        history_entry: dict[str, float],
         last_ckpt: Path,
         best_psnr_ckpt: Path,
         best_lpips_ckpt: Path,
@@ -767,18 +829,31 @@ class Trainer:
         improved_psnr = (
             val_psnr is not None and math.isfinite(val_psnr) and val_psnr > self.best_psnr
         )
-        if improved_psnr and val_psnr is not None:
-            self.best_psnr = float(val_psnr)
+        next_best_psnr = (
+            float(val_psnr) if improved_psnr and val_psnr is not None else self.best_psnr
+        )
 
         val_lpips = val_metrics.get("val/lpips")
         improved_lpips = (
             val_lpips is not None and math.isfinite(val_lpips) and val_lpips < self.best_lpips
         )
-        if improved_lpips and val_lpips is not None:
-            self.best_lpips = float(val_lpips)
+        next_best_lpips = (
+            float(val_lpips) if improved_lpips and val_lpips is not None else self.best_lpips
+        )
 
-        payload = self._build_checkpoint_payload(epoch)
+        next_history = [*self.history, history_entry]
+        payload = self._build_checkpoint_payload(
+            epoch,
+            history=next_history,
+            best_psnr=next_best_psnr,
+            best_lpips=next_best_lpips,
+        )
+        # Persist last.pt atomically before mutating in-memory epoch/history state.
         _atomic_torch_save(payload, last_ckpt)
+        self.history.append(history_entry)
+        self.best_psnr = next_best_psnr
+        self.best_lpips = next_best_lpips
+
         if improved_psnr:
             _atomic_torch_save(payload, best_psnr_ckpt)
         if improved_lpips:
@@ -790,16 +865,20 @@ class Trainer:
         """Ensure resumed output_dir holds self-contained checkpoints even across directories."""
         if self._resumed_from is None:
             return
-        if not last_ckpt.is_file() and self._resumed_from.is_file():
-            shutil.copy2(self._resumed_from, last_ckpt)
+        if self._resumed_from != last_ckpt.resolve() and self._resumed_from.is_file():
+            _atomic_copy(self._resumed_from, last_ckpt)
         src_dir = self._resumed_from.parent
+        out_dir = self.output_dir.resolve()
         for src_name, dst_path in (
             ("best_psnr.pt", best_psnr_ckpt),
             ("best_lpips.pt", best_lpips_ckpt),
         ):
             src_candidate = src_dir / src_name
-            if not dst_path.is_file() and src_candidate.is_file():
-                shutil.copy2(src_candidate, dst_path)
+            if src_dir != out_dir and src_candidate.is_file():
+                _atomic_copy(src_candidate, dst_path)
+
+    def _committed_epochs_count(self) -> int:
+        return max(len(self.history), max(0, self.start_epoch - 1))
 
     def _write_summary(self, *, global_step: int | None = None) -> None:
         summary = {
@@ -807,7 +886,7 @@ class Trainer:
             "arch": self.cfg.model.arch,
             "context_frames": self.cfg.model.context_frames,
             "params": count_parameters(self.model),
-            "epochs_completed": len(self.history),
+            "epochs_completed": self._committed_epochs_count(),
             "global_step": self.global_step if global_step is None else int(global_step),
             "best_psnr": self.best_psnr if math.isfinite(self.best_psnr) else None,
             "best_lpips": self.best_lpips if math.isfinite(self.best_lpips) else None,
@@ -815,15 +894,19 @@ class Trainer:
         }
         _atomic_write_text(json.dumps(summary, indent=2), self.output_dir / "train_summary.json")
 
-    def run(
+    def _shutdown_loaders(self) -> None:
+        for loader in (self.train_loader, self.val_loader):
+            with contextlib.suppress(Exception):
+                shutdown_dataloader_workers(loader)
+
+    def _resolve_resume_and_target(
         self,
-        resume_from: str | Path | None = None,
-        stop_after_epoch: int | None = None,
+        resume_from: str | Path | None,
+        stop_after_epoch: int | None,
         *,
-        fresh: bool = False,
-        auto_resume: bool = True,
-    ) -> TrainResult:
-        """Execute training loop up to `stop_after_epoch` or `cfg.train.epochs`."""
+        fresh: bool,
+        auto_resume: bool,
+    ) -> tuple[int, bool, bool]:
         if stop_after_epoch is not None and (
             not is_strict_int(stop_after_epoch) or stop_after_epoch < 1
         ):
@@ -834,9 +917,6 @@ class Trainer:
             raise ValueError("Cannot specify both fresh=True and resume_from.")
 
         last_ckpt = self.output_dir / "last.pt"
-        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
-        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
-
         if fresh:
             _clean_run_artifacts(self.output_dir)
 
@@ -858,26 +938,187 @@ class Trainer:
             )
 
         already_complete = self._resumed_from is not None and self.start_epoch > target_epoch
-        if auto_resumed and already_complete:
-            shutdown_dataloader_workers(self.train_loader)
-            shutdown_dataloader_workers(self.val_loader)
+        same_dir_resume = (
+            self._resumed_from is not None
+            and self._resumed_from.parent == self.output_dir.resolve()
+        )
+        return target_epoch, already_complete, auto_resumed or same_dir_resume
+
+    def _build_train_result(
+        self,
+        *,
+        last_ckpt: Path,
+        best_psnr_ckpt: Path,
+        best_lpips_ckpt: Path,
+        target_epoch: int,
+        global_step: int,
+        interrupted: bool,
+        already_complete: bool,
+    ) -> TrainResult:
+        return TrainResult(
+            output_dir=self.output_dir,
+            epochs_completed=self._committed_epochs_count(),
+            global_step=global_step,
+            best_psnr=self.best_psnr,
+            best_lpips=self.best_lpips,
+            last_checkpoint=last_ckpt,
+            best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
+            best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
+            history=self.history,
+            interrupted=interrupted,
+            already_complete=already_complete,
+            resumed_from=self._resumed_from,
+            target_epochs=target_epoch,
+        )
+
+    def _run_epoch_loop(
+        self,
+        target_epoch: int,
+        last_ckpt: Path,
+        best_psnr_ckpt: Path,
+        best_lpips_ckpt: Path,
+        writer: SummaryWriter,
+        guard: _InterruptGuard,
+    ) -> None:
+        bars_enabled = (
+            sys.stderr.isatty() if self.show_progress is None else bool(self.show_progress)
+        )
+        emit_epoch_logs = self.show_progress is not False
+        progress, prog_console = _build_training_progress(
+            enabled=bars_enabled, console=self._progress_console
+        )
+        if self._resumed_from is not None and emit_epoch_logs:
+            prog_console.print(
+                f"[cyan]Resuming from {self._resumed_from} "
+                f"(Epoch {self.start_epoch - 1}/{target_epoch} completed; "
+                f"continuing from Epoch {self.start_epoch}).[/cyan]"
+            )
+        with guard, progress:
+            epoch_task = progress.add_task(
+                f"{self.cfg.model.arch} (K={self.cfg.model.context_frames})",
+                total=target_epoch,
+                completed=max(0, self.start_epoch - 1),
+                metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
+            )
+            step_task = progress.add_task(
+                f"Epoch {self.start_epoch}/{target_epoch} [train]",
+                total=self.batches_per_epoch,
+                completed=0,
+                metrics="",
+                visible=False,
+            )
+
+            for epoch in range(self.start_epoch, target_epoch + 1):
+                t0 = time.perf_counter()
+                init_lr = float(self.optimizer.param_groups[0]["lr"])
+                progress.reset(
+                    step_task,
+                    total=self.batches_per_epoch,
+                    completed=0,
+                    description=f"Epoch {epoch}/{target_epoch} [train]",
+                    metrics=f"lr={init_lr:.2e}",
+                    visible=True,
+                )
+                train_metrics = self._train_epoch(
+                    epoch, writer, progress=progress, step_task=step_task
+                )
+
+                val_metrics: dict[str, float] = {}
+                should_val = self.val_loader is not None and (
+                    epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
+                )
+                if should_val and self.val_loader is not None:
+                    val_total = len(self.val_loader)
+                    if self.cfg.train.max_val_batches is not None:
+                        val_total = min(val_total, self.cfg.train.max_val_batches)
+                    progress.reset(
+                        step_task,
+                        total=max(1, val_total),
+                        completed=0,
+                        description=f"Epoch {epoch}/{target_epoch} [val]  ",
+                        metrics="evaluating...",
+                        visible=True,
+                    )
+                    val_metrics = self._validate_epoch(
+                        epoch, writer, progress=progress, step_task=step_task
+                    )
+
+                elapsed = time.perf_counter() - t0
+                history_entry = {
+                    "epoch": float(epoch),
+                    "global_step": float(self.global_step),
+                    "lr": self.last_lr,
+                    "epoch_sec": elapsed,
+                    **train_metrics,
+                    **val_metrics,
+                }
+                with guard.defer():
+                    self._save_epoch_checkpoints(
+                        epoch,
+                        val_metrics,
+                        history_entry,
+                        last_ckpt,
+                        best_psnr_ckpt,
+                        best_lpips_ckpt,
+                    )
+                writer.flush()
+                progress.update(
+                    epoch_task,
+                    advance=1,
+                    metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
+                )
+                if emit_epoch_logs:
+                    prog_console.print(
+                        _format_epoch_log(
+                            epoch,
+                            target_epoch,
+                            train_metrics,
+                            val_metrics,
+                            self.last_lr,
+                            elapsed,
+                        )
+                    )
+
+    def run(
+        self,
+        resume_from: str | Path | None = None,
+        stop_after_epoch: int | None = None,
+        *,
+        fresh: bool = False,
+        auto_resume: bool = True,
+    ) -> TrainResult:
+        """Execute training up to `stop_after_epoch` or `cfg.train.epochs`.
+
+        Args:
+            resume_from: Optional explicit checkpoint path to resume from.
+            stop_after_epoch: Optional cap on the final epoch number to run.
+            fresh: If True, remove existing run artifacts in `output_dir` and start at Epoch 1.
+            auto_resume: If True and `resume_from` is None, resume from `output_dir/last.pt`
+                when present.
+
+        Returns:
+            `TrainResult` including `interrupted`, `already_complete`, and `resumed_from` flags.
+        """
+        last_ckpt = self.output_dir / "last.pt"
+        best_psnr_ckpt = self.output_dir / "best_psnr.pt"
+        best_lpips_ckpt = self.output_dir / "best_lpips.pt"
+
+        target_epoch, already_complete, skip_noop_writes = self._resolve_resume_and_target(
+            resume_from, stop_after_epoch, fresh=fresh, auto_resume=auto_resume
+        )
+        if already_complete and skip_noop_writes:
+            self._shutdown_loaders()
             summary_path = self.output_dir / "train_summary.json"
-            if self.history and not summary_path.is_file():
+            if self._committed_epochs_count() > 0 and not summary_path.is_file():
                 self._write_summary()
-            return TrainResult(
-                output_dir=self.output_dir,
-                epochs_completed=len(self.history),
+            return self._build_train_result(
+                last_ckpt=last_ckpt,
+                best_psnr_ckpt=best_psnr_ckpt,
+                best_lpips_ckpt=best_lpips_ckpt,
+                target_epoch=target_epoch,
                 global_step=self.global_step,
-                best_psnr=self.best_psnr,
-                best_lpips=self.best_lpips,
-                last_checkpoint=last_ckpt,
-                best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
-                best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
-                history=self.history,
                 interrupted=False,
                 already_complete=True,
-                resumed_from=self._resumed_from,
-                target_epochs=target_epoch,
             )
 
         _atomic_write_text(
@@ -892,134 +1133,35 @@ class Trainer:
             self._materialize_resumed_artifacts(last_ckpt, best_psnr_ckpt, best_lpips_ckpt)
             if self.start_epoch <= target_epoch:
                 writer = SummaryWriter(log_dir=str(self.output_dir / "tb"))
-                bars_enabled = (
-                    sys.stderr.isatty() if self.show_progress is None else bool(self.show_progress)
+                self._run_epoch_loop(
+                    target_epoch, last_ckpt, best_psnr_ckpt, best_lpips_ckpt, writer, guard
                 )
-                emit_epoch_logs = self.show_progress is not False
-                progress, prog_console = _build_training_progress(
-                    enabled=bars_enabled, console=self._progress_console
-                )
-                if self._resumed_from is not None and emit_epoch_logs:
-                    prog_console.print(
-                        f"[cyan]Resuming from {self._resumed_from} "
-                        f"(Epoch {self.start_epoch - 1}/{target_epoch} completed; "
-                        f"continuing from Epoch {self.start_epoch}).[/cyan]"
-                    )
-                with guard, progress:
-                    epoch_task = progress.add_task(
-                        f"{self.cfg.model.arch} (K={self.cfg.model.context_frames})",
-                        total=target_epoch,
-                        completed=max(0, self.start_epoch - 1),
-                        metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
-                    )
-                    step_task = progress.add_task(
-                        f"Epoch {self.start_epoch}/{target_epoch} [train]",
-                        total=self.batches_per_epoch,
-                        completed=0,
-                        metrics="",
-                        visible=False,
-                    )
-
-                    for epoch in range(self.start_epoch, target_epoch + 1):
-                        t0 = time.perf_counter()
-                        init_lr = float(self.optimizer.param_groups[0]["lr"])
-                        progress.reset(
-                            step_task,
-                            total=self.batches_per_epoch,
-                            completed=0,
-                            description=f"Epoch {epoch}/{target_epoch} [train]",
-                            metrics=f"lr={init_lr:.2e}",
-                            visible=True,
-                        )
-                        train_metrics = self._train_epoch(
-                            epoch, writer, progress=progress, step_task=step_task
-                        )
-
-                        val_metrics: dict[str, float] = {}
-                        should_val = self.val_loader is not None and (
-                            epoch % self.cfg.train.val_every == 0 or epoch == target_epoch
-                        )
-                        if should_val and self.val_loader is not None:
-                            val_total = len(self.val_loader)
-                            if self.cfg.train.max_val_batches is not None:
-                                val_total = min(val_total, self.cfg.train.max_val_batches)
-                            progress.reset(
-                                step_task,
-                                total=max(1, val_total),
-                                completed=0,
-                                description=f"Epoch {epoch}/{target_epoch} [val]  ",
-                                metrics="evaluating...",
-                                visible=True,
-                            )
-                            val_metrics = self._validate_epoch(
-                                epoch, writer, progress=progress, step_task=step_task
-                            )
-
-                        elapsed = time.perf_counter() - t0
-                        with guard.defer():
-                            self.history.append(
-                                {
-                                    "epoch": float(epoch),
-                                    "global_step": float(self.global_step),
-                                    "lr": self.last_lr,
-                                    "epoch_sec": elapsed,
-                                    **train_metrics,
-                                    **val_metrics,
-                                }
-                            )
-                            self._save_epoch_checkpoints(
-                                epoch, val_metrics, last_ckpt, best_psnr_ckpt, best_lpips_ckpt
-                            )
-                        writer.flush()
-                        progress.update(
-                            epoch_task,
-                            advance=1,
-                            metrics=_format_overall_metrics(self.best_psnr, self.best_lpips),
-                        )
-                        if emit_epoch_logs:
-                            prog_console.print(
-                                _format_epoch_log(
-                                    epoch,
-                                    target_epoch,
-                                    train_metrics,
-                                    val_metrics,
-                                    self.last_lr,
-                                    elapsed,
-                                )
-                            )
         except KeyboardInterrupt:
             interrupted = True
             self.optimizer.zero_grad(set_to_none=True)
         finally:
             if writer is not None:
                 writer.close()
-            shutdown_dataloader_workers(self.train_loader)
-            shutdown_dataloader_workers(self.val_loader)
+            self._shutdown_loaders()
             if interrupted and self.device.type == "cuda":
                 torch.cuda.empty_cache()
 
         committed_step = (
-            int(self.history[-1]["global_step"])
-            if interrupted and self.history
-            else (0 if interrupted else self.global_step)
+            (int(self.history[-1]["global_step"]) if self.history else 0)
+            if interrupted
+            else self.global_step
         )
-        if not interrupted or self.history:
+        if not interrupted or self._committed_epochs_count() > 0:
             self._write_summary(global_step=committed_step)
 
-        return TrainResult(
-            output_dir=self.output_dir,
-            epochs_completed=len(self.history),
+        return self._build_train_result(
+            last_ckpt=last_ckpt,
+            best_psnr_ckpt=best_psnr_ckpt,
+            best_lpips_ckpt=best_lpips_ckpt,
+            target_epoch=target_epoch,
             global_step=committed_step,
-            best_psnr=self.best_psnr,
-            best_lpips=self.best_lpips,
-            last_checkpoint=last_ckpt,
-            best_psnr_checkpoint=best_psnr_ckpt if best_psnr_ckpt.is_file() else None,
-            best_lpips_checkpoint=best_lpips_ckpt if best_lpips_ckpt.is_file() else None,
-            history=self.history,
             interrupted=interrupted,
             already_complete=already_complete,
-            resumed_from=self._resumed_from,
-            target_epochs=target_epoch,
         )
 
 
@@ -1034,7 +1176,11 @@ def train_from_config(
     fresh: bool = False,
     auto_resume: bool = True,
 ) -> TrainResult:
-    """Load `config_path` with optional dot overrides and execute training."""
+    """Load `config_path` with optional dot overrides and execute training.
+
+    Supports `fresh=True` to discard prior run artifacts in `output_dir`, and
+    `auto_resume=True` (default) to continue automatically from `output_dir/last.pt`.
+    """
     cfg = load_config(config_path, overrides=overrides)
     trainer = Trainer(
         cfg=cfg,

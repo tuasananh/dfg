@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import selectors
 import shutil
 import signal
 import socket
@@ -634,10 +635,9 @@ def test_cli_train_auto_resume_fresh_already_complete_and_sigint(tmp_path: Path)
     ]
 
     # Conflicting --fresh + --resume is rejected.
-    bad_res = runner.invoke(
-        app, [*common_args, "--fresh", "--resume", str(manifest_path)]
-    )
+    bad_res = runner.invoke(app, [*common_args, "--fresh", "--resume", str(manifest_path)])
     assert bad_res.exit_code != 0
+    assert "Cannot use --fresh and --resume together" in bad_res.output
 
     # Train 1 epoch.
     res1 = runner.invoke(app, [*common_args, "--epochs", "1"])
@@ -653,6 +653,7 @@ def test_cli_train_auto_resume_fresh_already_complete_and_sigint(tmp_path: Path)
     # Increasing --epochs auto-resumes from Epoch 2 without needing --resume.
     res2 = runner.invoke(app, [*common_args, "--epochs", "2"])
     assert res2.exit_code == 0, res2.output
+    assert "Resumed From" in res2.output
     summary2 = json.loads((out_dir / "train_summary.json").read_text(encoding="utf-8"))
     assert summary2["epochs_completed"] == 2
 
@@ -662,90 +663,122 @@ def test_cli_train_auto_resume_fresh_already_complete_and_sigint(tmp_path: Path)
     summary_fresh = json.loads((out_dir / "train_summary.json").read_text(encoding="utf-8"))
     assert summary_fresh["epochs_completed"] == 1
 
-    # Real subprocess SIGINT test with DataLoader workers=2, then CLI auto-resume to completion.
-    sig_dir = tmp_path / "runs" / "sigint_run"
-    harness = (
-        "import sys, time\n"
-        "from dfg.cli import app\n"
-        "from dfg.engine.trainer import Trainer\n"
-        "orig = Trainer._train_epoch\n"
-        "def wrapped(self, epoch, *a, **kw):\n"
-        "    if epoch == 2:\n"
-        "        print('READY_FOR_SIGINT', flush=True)\n"
-        "        while True:\n"
-        "            time.sleep(0.05)\n"
-        "    return orig(self, epoch, *a, **kw)\n"
-        "Trainer._train_epoch = wrapped\n"
-        "sys.argv = sys.argv[1:]\n"
-        "app()\n"
-    )
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            harness,
-            "dfg",
-            "train",
-            "configs/experiments/flavr_k2.yaml",
-            "--epochs",
-            "3",
-            "--batch-size",
-            "2",
-            "--patch-size",
-            "64",
-            "--manifest",
-            str(manifest_path),
-            "--output-dir",
-            str(sig_dir),
-            "--override",
-            "data.num_workers=2",
-            "--override",
-            "train.grad_accum_steps=1",
-            "--override",
-            "train.warmup_epochs=0",
-            "--override",
-            "train.max_train_batches=2",
-            "--override",
-            "train.max_val_batches=1",
-            "--no-lpips",
-            "--no-progress",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 30.0
-        seen_ready = False
-        collected_out: list[str] = []
-        assert proc.stdout is not None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                if proc.poll() is not None:
-                    break
-                continue
-            collected_out.append(line)
-            if "READY_FOR_SIGINT" in line:
-                seen_ready = True
-                break
-        assert seen_ready, f"Subprocess never reached Epoch 2:\n{''.join(collected_out)}"
-        proc.send_signal(signal.SIGINT)
-        rest_out, stderr = proc.communicate(timeout=20)
-        full_out = "".join(collected_out) + rest_out
-        assert proc.returncode == 130, f"Unexpected rc={proc.returncode}\n{full_out}\n{stderr}"
-        assert "Traceback" not in stderr
-        assert "Training paused after Epoch 1/3" in full_out
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    # Helper to run CLI training in a real subprocess and deliver SIGINT at a target epoch.
+    def _run_sigint_subprocess(
+        target_dir: Path,
+        stop_at_epoch: int,
+        extra_cli_args: list[str] | None = None,
+    ) -> tuple[int, str, str]:
+        harness = (
+            "import sys, time\n"
+            "from dfg.cli import app\n"
+            "from dfg.engine.trainer import Trainer\n"
+            "orig = Trainer._train_epoch\n"
+            f"STOP_EP = {stop_at_epoch}\n"
+            "def wrapped(self, epoch, *a, **kw):\n"
+            "    if epoch == STOP_EP:\n"
+            "        print('READY_FOR_SIGINT', flush=True)\n"
+            "        while True:\n"
+            "            time.sleep(0.05)\n"
+            "    return orig(self, epoch, *a, **kw)\n"
+            "Trainer._train_epoch = wrapped\n"
+            "sys.argv = sys.argv[1:]\n"
+            "app()\n"
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                harness,
+                "dfg",
+                "train",
+                "configs/experiments/flavr_k2.yaml",
+                "--epochs",
+                "3",
+                "--batch-size",
+                "2",
+                "--patch-size",
+                "64",
+                "--manifest",
+                str(manifest_path),
+                "--output-dir",
+                str(target_dir),
+                "--override",
+                "data.num_workers=2",
+                "--override",
+                "train.grad_accum_steps=1",
+                "--override",
+                "train.warmup_epochs=0",
+                "--override",
+                "train.max_train_batches=2",
+                "--override",
+                "train.max_val_batches=1",
+                "--no-lpips",
+                "--no-progress",
+                *(extra_cli_args or []),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + 30.0
+            seen_ready = False
+            collected_out: list[str] = []
+            try:
+                while time.monotonic() < deadline:
+                    remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    collected_out.append(line)
+                    if "READY_FOR_SIGINT" in line:
+                        seen_ready = True
+                        break
+            finally:
+                sel.close()
+            assert seen_ready, (
+                f"Subprocess never reached Epoch {stop_at_epoch}:\n{''.join(collected_out)}"
+            )
+            proc.send_signal(signal.SIGINT)
+            rest_out, stderr = proc.communicate(timeout=20)
+            return int(proc.returncode), "".join(collected_out) + rest_out, stderr
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
+    # 1) SIGINT during Epoch 1 (before any epoch completes) exits 130 cleanly with no checkpoint.
+    ep1_sig_dir = tmp_path / "runs" / "sigint_ep1"
+    rc_ep1, out_ep1, err_ep1 = _run_sigint_subprocess(ep1_sig_dir, stop_at_epoch=1)
+    assert rc_ep1 == 130, f"Unexpected rc={rc_ep1}\n{out_ep1}\n{err_ep1}"
+    assert "Traceback" not in err_ep1
+    assert "Training stopped during Epoch 1/3" in out_ep1
+    assert not (ep1_sig_dir / "last.pt").exists()
+    assert not (ep1_sig_dir / "train_summary.json").exists()
+
+    # 2) SIGINT during Epoch 2 with --fresh warns not to re-run --fresh, and saves Epoch 1.
+    sig_dir = tmp_path / "runs" / "sigint_run"
+    rc_ep2, out_ep2, err_ep2 = _run_sigint_subprocess(
+        sig_dir, stop_at_epoch=2, extra_cli_args=["--fresh"]
+    )
+    assert rc_ep2 == 130, f"Unexpected rc={rc_ep2}\n{out_ep2}\n{err_ep2}"
+    assert "Traceback" not in err_ep2
+    assert "Training paused after Epoch 1/3" in out_ep2
+    assert "Re-run without --fresh to continue from Epoch 2" in out_ep2
     assert (sig_dir / "last.pt").is_file()
     sig_summary = json.loads((sig_dir / "train_summary.json").read_text(encoding="utf-8"))
     assert sig_summary["epochs_completed"] == 1
 
-    # Re-running the exact same CLI command continues from Epoch 2 and finishes at Epoch 3.
+    # Re-running without --fresh auto-resumes from Epoch 2 and finishes at Epoch 3.
     res_cont = runner.invoke(
         app,
         [
@@ -776,5 +809,6 @@ def test_cli_train_auto_resume_fresh_already_complete_and_sigint(tmp_path: Path)
     )
     assert res_cont.exit_code == 0, res_cont.output
     assert "Resuming from" in res_cont.output
+    assert "Resumed From" in res_cont.output
     cont_summary = json.loads((sig_dir / "train_summary.json").read_text(encoding="utf-8"))
     assert cont_summary["epochs_completed"] == 3

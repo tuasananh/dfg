@@ -55,9 +55,10 @@ uv run dfg train configs/experiments/ifnet_k4.yaml \
   --epochs 40 \
   --output-dir runs/ifnet_k4
 
-# Re-running the same command auto-resumes from <output_dir>/last.pt if interrupted (Ctrl+C);
-# use --fresh to discard prior checkpoints/logs, or --resume for a custom checkpoint path
-uv run dfg train configs/experiments/emavfi_k4.yaml --resume runs/emavfi_k4/last.pt
+# Re-running the same command auto-resumes from <output_dir>/last.pt if interrupted (Ctrl+C).
+# Pass --fresh to restart from Epoch 1, or --resume <path> for a custom checkpoint:
+uv run dfg train configs/experiments/emavfi_k4.yaml --fresh
+uv run dfg train configs/experiments/emavfi_k4.yaml --resume runs/emavfi_k4_stage1/best_psnr.pt
 ```
 
 ### 4. Evaluate & Compare Architectures
