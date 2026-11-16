@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
-VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm")
 
 _DATASET_SOURCES: dict[str, dict[str, str]] = {
     "gopro": {
@@ -28,9 +28,9 @@ _DATASET_SOURCES: dict[str, dict[str, str]] = {
         "note": "Official GoPro Large 240fps dataset (train/test sequence split).",
     },
     "adobe240": {
-        "url": "https://www.cs.ubc.ca/labs/imager/tr/2017/DeepVideoDeblurring/DeepVideoDeblurring_Dataset.zip",
-        "archive_name": "Adobe240fps.zip",
-        "note": "DeepVideoDeblurring / Adobe240fps 240fps handheld dataset.",
+        "url": "https://www.cs.ubc.ca/labs/imager/tr/2017/DeepVideoDeblurring/DeepVideoDeblurring_Dataset_Original_High_FPS_Videos.zip",
+        "archive_name": "DeepVideoDeblurring_Dataset_Original_High_FPS_Videos.zip",
+        "note": "DeepVideoDeblurring / Adobe240fps original high-FPS handheld video dataset.",
     },
 }
 
@@ -41,16 +41,19 @@ def _natural_sort_key(path: Path) -> tuple[Any, ...]:
     return tuple(int(p) if p.isdigit() else p.lower() for p in parts) + (path.suffix.lower(),)
 
 
+def _is_valid_media_file(path: Path, resolved_root: Path, extensions: tuple[str, ...]) -> bool:
+    """Return True if `path` is a non-hidden, non-AppleDouble file matching `extensions`."""
+    if not path.is_file() or path.suffix.lower() not in extensions:
+        return False
+    rel_parts = path.relative_to(resolved_root).parts
+    return "__MACOSX" not in rel_parts and not any(
+        part.startswith("._") or part.startswith(".") for part in rel_parts
+    )
+
+
 def _natural_frame_paths(clip_dir: Path) -> list[Path]:
     """Return naturally sorted frame paths inside a clip directory, skipping hidden/AppleDouble files."""
-    frames = [
-        p
-        for p in clip_dir.iterdir()
-        if p.is_file()
-        and not p.name.startswith("._")
-        and not p.name.startswith(".")
-        and p.suffix.lower() in IMAGE_EXTS
-    ]
+    frames = [p for p in clip_dir.iterdir() if _is_valid_media_file(p, clip_dir, IMAGE_EXTS)]
     return sorted(frames, key=_natural_sort_key)
 
 
@@ -266,6 +269,14 @@ def _assign_clip_splits(
     return {"train": train_clips, "val": val_clips, "test": test_clips}
 
 
+def _discover_video_files(root: Path) -> list[Path]:
+    """Find non-hidden, non-AppleDouble video files recursively under `root`."""
+    resolved_root = root.resolve()
+    return sorted(
+        p for p in resolved_root.rglob("*") if _is_valid_media_file(p, resolved_root, VIDEO_EXTS)
+    )
+
+
 def prepare_from_mp4(
     source: str | Path,
     out_dir: str | Path,
@@ -279,9 +290,7 @@ def prepare_from_mp4(
     if src_path.is_file():
         video_files = [src_path]
     elif src_path.is_dir():
-        video_files = sorted(
-            p for p in src_path.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
-        )
+        video_files = _discover_video_files(src_path)
     else:
         raise FileNotFoundError(f"Video source not found: {source}")
 
@@ -363,11 +372,7 @@ def _discover_image_dirs(root: Path, min_frames: int) -> list[Path]:
         {
             p.parent
             for p in resolved_root.rglob("*")
-            if p.is_file()
-            and not p.name.startswith("._")
-            and not p.name.startswith(".")
-            and "__MACOSX" not in p.relative_to(resolved_root).parts
-            and p.suffix.lower() in IMAGE_EXTS
+            if _is_valid_media_file(p, resolved_root, IMAGE_EXTS)
         }
     )
     return [fdir for fdir in frame_dirs if len(_natural_frame_paths(fdir)) >= min_frames]
@@ -418,17 +423,84 @@ def _discover_adobe240_clips(raw_dir: Path, min_frames: int = 13) -> list[Path]:
 
     by_seq: dict[Path, list[Path]] = {}
     for fdir in frame_dirs:
-        if fdir.name.lower() in {"gt", "sharp", "input", "blur", "blur_gamma"}:
+        if fdir.name.lower() in {"gt", "sharp", "input", "blur", "blur_gamma", "ae_stabilize"}:
             seq_key = fdir.parent
         else:
             seq_key = fdir
         by_seq.setdefault(seq_key, []).append(fdir)
 
     selected: list[Path] = []
+    has_gt = any(d.name.lower() in {"gt", "sharp"} for d in frame_dirs)
     for _seq, dirs in sorted(by_seq.items()):
         preferred = [d for d in dirs if d.name.lower() in {"gt", "sharp"}]
-        selected.append(preferred[0] if preferred else sorted(dirs)[0])
+        if preferred:
+            selected.append(preferred[0])
+        elif not has_gt:
+            selected.append(sorted(dirs)[0])
     return selected
+
+
+def _download_dataset_archive(
+    name: Literal["gopro", "adobe240"],
+    meta: dict[str, str],
+    archive_file: Path,
+) -> None:
+    """Download a benchmark dataset archive atomically via a temporary staging file."""
+    tmp_archive = archive_file.with_name(f".{archive_file.name}.part")
+    tmp_archive.unlink(missing_ok=True)
+    try:
+        if name == "gopro":
+            import gdown
+
+            downloaded = gdown.download(id=meta["gdrive_id"], output=str(tmp_archive), quiet=False)
+            if downloaded is None:
+                raise RuntimeError(
+                    f"Failed downloading {name} from Google Drive (id={meta['gdrive_id']}). "
+                    "Pass --archive-path to use a manually downloaded archive."
+                )
+        else:
+            dl_bin = shutil.which("aria2c") or shutil.which("curl") or shutil.which("wget")
+            if dl_bin is None:
+                raise RuntimeError("No downloader (aria2c/curl/wget) found in PATH")
+            dl_name = Path(dl_bin).name
+            if dl_name == "aria2c":
+                cmd = [
+                    dl_bin,
+                    "-x",
+                    "8",
+                    "-s",
+                    "8",
+                    "--allow-overwrite=true",
+                    "-d",
+                    str(tmp_archive.parent),
+                    "-o",
+                    tmp_archive.name,
+                    meta["url"],
+                ]
+            elif dl_name == "curl":
+                cmd = [dl_bin, "-fL", "-o", str(tmp_archive), meta["url"]]
+            else:
+                cmd = [dl_bin, "-O", str(tmp_archive), meta["url"]]
+            proc = subprocess.run(cmd, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed downloading {name} from {meta['url']}. "
+                    "Pass --archive-path to use a manually downloaded archive."
+                )
+
+        if not tmp_archive.exists() or tmp_archive.stat().st_size == 0:
+            raise RuntimeError(
+                f"Downloaded archive for {name} is missing or empty: {tmp_archive}. "
+                "Pass --archive-path to use a manually downloaded archive."
+            )
+        if archive_file.suffix.lower() == ".zip" and not zipfile.is_zipfile(tmp_archive):
+            raise RuntimeError(
+                f"Downloaded file for {name} is not a valid zip archive. "
+                "Pass --archive-path to use a manually downloaded archive."
+            )
+        tmp_archive.replace(archive_file)
+    finally:
+        tmp_archive.unlink(missing_ok=True)
 
 
 def download_and_prepare_dataset(
@@ -460,37 +532,7 @@ def download_and_prepare_dataset(
         raw_dir.mkdir(parents=True, exist_ok=True)
         archive_file = root / meta["archive_name"]
         if not archive_file.exists():
-            if name == "gopro":
-                import gdown
-
-                gdown.download(id=meta["gdrive_id"], output=str(archive_file), quiet=False)
-            else:
-                dl_bin = shutil.which("aria2c") or shutil.which("curl") or shutil.which("wget")
-                if dl_bin is None:
-                    raise RuntimeError("No downloader (aria2c/curl/wget) found in PATH")
-                if Path(dl_bin).name == "aria2c":
-                    cmd = [
-                        dl_bin,
-                        "-x",
-                        "8",
-                        "-s",
-                        "8",
-                        "-d",
-                        str(root),
-                        "-o",
-                        archive_file.name,
-                        meta["url"],
-                    ]
-                elif Path(dl_bin).name == "curl":
-                    cmd = [dl_bin, "-L", "-o", str(archive_file), meta["url"]]
-                else:
-                    cmd = [dl_bin, "-O", str(archive_file), meta["url"]]
-                proc = subprocess.run(cmd, check=False)
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        f"Failed downloading {name} from {meta['url']}. "
-                        "Pass --archive-path to use a manually downloaded archive."
-                    )
+            _download_dataset_archive(name, meta, archive_file)
         _extract_archive(archive_file, raw_dir)
 
     manifest_root = raw_dir if using_external_dir else root
@@ -501,9 +543,7 @@ def download_and_prepare_dataset(
             splits, root / "manifest.json", root_dir=manifest_root, min_frames=min_frames
         )
 
-    vid_files = sorted(
-        p for p in raw_dir.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS
-    )
+    vid_files = _discover_video_files(raw_dir)
     if vid_files:
         return prepare_from_mp4(raw_dir, out_dir=root, seed=seed, min_frames=min_frames)
 

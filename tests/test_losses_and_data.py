@@ -19,6 +19,7 @@ import torch.nn as nn
 from dfg.config import LossConfig
 from dfg.data.dataset import HighFPSSequenceDataset
 from dfg.data.prepare import (
+    _DATASET_SOURCES,
     _extract_archive,
     _natural_frame_paths,
     build_manifest_from_clips,
@@ -91,15 +92,21 @@ def test_gopro_and_adobe240_discovery_isolation(tmp_path: Path) -> None:
         for e in gopro_payload["splits"][s]
     )
 
-    # Paired Adobe240 GT/input subfolders under raw directory (parent of out_dir) must never leak across splits.
+    # Paired Adobe240 GT/input/ae_stabilize subfolders must never leak, and blurry-only scenes are skipped if GT exists.
     adobe_src = tmp_path / "adobe_raw"
     for seq_idx in range(4):
         for sub in ("GT", "input"):
-            d = adobe_src / f"seq_{seq_idx}" / sub
+            d = adobe_src / "quantitative_datasets" / f"seq_{seq_idx}" / sub
             d.mkdir(parents=True)
             for i in range(15):
                 img = np.full((64, 64, 3), 50 + seq_idx * 10 + i, dtype=np.uint8)
                 cv2.imwrite(str(d / f"frame_{i}.png"), img)
+    for sub in ("input", "ae_stabilize"):
+        d = adobe_src / "qualitative_datasets" / "blurry_only" / sub
+        d.mkdir(parents=True)
+        for i in range(15):
+            img = np.full((64, 64, 3), 180 + i, dtype=np.uint8)
+            cv2.imwrite(str(d / f"frame_{i}.png"), img)
     m_adobe = download_and_prepare_dataset(
         "adobe240", out_dir=adobe_src / "prepared", archive_path=adobe_src
     )
@@ -109,6 +116,105 @@ def test_gopro_and_adobe240_discovery_isolation(tmp_path: Path) -> None:
     assert all(
         "GT" in e["clip_id"] for s in ("train", "val", "test") for e in adobe_payload["splits"][s]
     )
+
+    # Without GT folders, qualitative input + ae_stabilize under one scene deduplicate to 1 clip.
+    qual_only = tmp_path / "adobe_qual_only"
+    for seq_idx in range(3):
+        for sub in ("input", "ae_stabilize"):
+            d = qual_only / f"scene_{seq_idx}" / sub
+            d.mkdir(parents=True)
+            for i in range(15):
+                img = np.full((64, 64, 3), 40 + i, dtype=np.uint8)
+                cv2.imwrite(str(d / f"frame_{i}.png"), img)
+    m_qual = download_and_prepare_dataset(
+        "adobe240", out_dir=tmp_path / "adobe_qual_out", archive_path=qual_only
+    )
+    qual_payload = json.loads(m_qual.read_text(encoding="utf-8"))
+    assert sum(len(qual_payload["splits"][s]) for s in ("train", "val", "test")) == 3
+
+
+def test_adobe240_source_and_download_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    real_run = subprocess.run
+    assert (
+        "DeepVideoDeblurring_Dataset_Original_High_FPS_Videos.zip"
+        in _DATASET_SOURCES["adobe240"]["url"]
+    )
+    assert (
+        _DATASET_SOURCES["adobe240"]["archive_name"]
+        == "DeepVideoDeblurring_Dataset_Original_High_FPS_Videos.zip"
+    )
+
+    # 1. Google Drive failure returning None cleans up staging files and raises RuntimeError.
+    import gdown
+
+    monkeypatch.setattr(gdown, "download", lambda *a, **k: None)
+    gopro_out = tmp_path / "gopro_fail"
+    with pytest.raises(RuntimeError, match="Failed downloading gopro"):
+        download_and_prepare_dataset("gopro", out_dir=gopro_out)
+    assert not (gopro_out / _DATASET_SOURCES["gopro"]["archive_name"]).exists()
+    assert not list(gopro_out.glob("*.part"))
+
+    # 2. HTTP downloader writing non-zip (e.g., HTML error page) fails validation cleanly.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
+
+    def _fake_curl_html(cmd: list[str], check: bool = False) -> subprocess.CompletedProcess[str]:
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("<html>Not a zip</html>", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_curl_html)
+    adobe_fail = tmp_path / "adobe_bad_zip"
+    with pytest.raises(RuntimeError, match="not a valid zip archive"):
+        download_and_prepare_dataset("adobe240", out_dir=adobe_fail)
+    assert not (adobe_fail / _DATASET_SOURCES["adobe240"]["archive_name"]).exists()
+    assert not list(adobe_fail.glob("*.part"))
+
+    # 3. Happy path: downloaded Adobe240 high-FPS video zip with __MACOSX junk extracts and prepares cleanly.
+    src_m4v = tmp_path / "sample.m4v"
+    real_run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.6:size=128x128:rate=30",
+            "-f",
+            "mp4",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_m4v),
+        ],
+        check=True,
+    )
+    valid_zip = tmp_path / "valid_adobe.zip"
+    with zipfile.ZipFile(valid_zip, "w") as zf:
+        zf.write(src_m4v, arcname="high_fps_videos/clip_00.m4v")
+        zf.writestr("__MACOSX/._clip_00.m4v", b"appledouble")
+
+    def _fake_curl_zip(
+        cmd: list[str], check: bool = False, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "curl":
+            assert "-fL" in cmd
+            out_idx = cmd.index("-o") + 1
+            shutil.copy2(valid_zip, cmd[out_idx])
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, check=check, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", _fake_curl_zip)
+    adobe_ok = tmp_path / "adobe_ok"
+    m_ok = download_and_prepare_dataset("adobe240", out_dir=adobe_ok, min_frames=13)
+    ok_payload = json.loads(m_ok.read_text(encoding="utf-8"))
+    assert len(ok_payload["splits"]["train"]) == 1
+    assert (adobe_ok / _DATASET_SOURCES["adobe240"]["archive_name"]).exists()
+    assert not list(adobe_ok.glob("*.part"))
 
 
 def test_synthetic_dataset_cwd_portability_and_leakage_guards(
@@ -245,6 +351,12 @@ def test_prepare_from_mp4_roundtrip_and_load(tmp_path: Path) -> None:
             str(out_mp4),
         ]
         subprocess.run(cmd, check=True)
+
+    # Plant __MACOSX and AppleDouble fake videos that must be ignored during discovery.
+    macosx_dir = vid_dir / "__MACOSX"
+    macosx_dir.mkdir()
+    (macosx_dir / "._clip_0.mp4").write_bytes(b"appledouble")
+    (vid_dir / "._clip_1.mp4").write_bytes(b"appledouble")
 
     manifest = prepare_from_mp4(vid_dir, out_dir=tmp_path / "mp4_ds", min_frames=13)
     payload = json.loads(manifest.read_text(encoding="utf-8"))
