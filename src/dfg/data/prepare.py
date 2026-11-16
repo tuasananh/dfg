@@ -284,8 +284,21 @@ def prepare_from_mp4(
     test_ratio: float = 0.15,
     seed: int = 42,
     min_frames: int = 13,
+    frame_format: Literal["jpg", "png"] = "jpg",
+    jpeg_quality: int = 2,
+    max_frames_per_clip: int | None = None,
 ) -> Path:
     """Extract frames from custom high-FPS MP4/video files via ffmpeg into clip-split manifest."""
+    fmt = frame_format.strip().lower()
+    if fmt not in {"jpg", "png"}:
+        raise ValueError(f"Unsupported frame_format {frame_format!r}; expected 'jpg' or 'png'")
+    if not (1 <= jpeg_quality <= 31):
+        raise ValueError(f"jpeg_quality must be between 1 and 31, got {jpeg_quality}")
+    if max_frames_per_clip is not None and max_frames_per_clip < min_frames:
+        raise ValueError(
+            f"max_frames_per_clip ({max_frames_per_clip}) must be >= min_frames ({min_frames})"
+        )
+
     src_path = Path(source).resolve()
     if src_path.is_file():
         video_files = [src_path]
@@ -314,12 +327,19 @@ def prepare_from_mp4(
             "error",
             "-i",
             str(vid_path),
-            "-fps_mode",
-            "passthrough",
-            "-pix_fmt",
-            "rgb24",
-            str(clip_dir / "frame_%05d.png"),
+            # Assign strictly monotonic 1:1 timestamps so VFR/burst MP4s don't collide in image2/mjpeg.
+            "-vf",
+            "setpts=N/240/TB",
+            "-r",
+            "240",
         ]
+        if max_frames_per_clip is not None:
+            cmd.extend(["-frames:v", str(max_frames_per_clip)])
+        if fmt == "jpg":
+            cmd.extend(["-q:v", str(jpeg_quality)])
+        else:
+            cmd.extend(["-pix_fmt", "rgb24"])
+        cmd.append(str(clip_dir / f"frame_%05d.{fmt}"))
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg failed extracting {vid_path}: {proc.stderr.strip()}")
@@ -509,6 +529,9 @@ def download_and_prepare_dataset(
     archive_path: str | Path | None = None,
     seed: int = 42,
     min_frames: int = 13,
+    frame_format: Literal["jpg", "png"] = "jpg",
+    jpeg_quality: int = 2,
+    max_frames_per_clip: int | None = None,
 ) -> Path:
     """Download/extract GoPro or Adobe240fps and build a clip-disjoint manifest.json."""
     if name not in _DATASET_SOURCES:
@@ -545,7 +568,15 @@ def download_and_prepare_dataset(
 
     vid_files = _discover_video_files(raw_dir)
     if vid_files:
-        return prepare_from_mp4(raw_dir, out_dir=root, seed=seed, min_frames=min_frames)
+        return prepare_from_mp4(
+            raw_dir,
+            out_dir=root,
+            seed=seed,
+            min_frames=min_frames,
+            frame_format=frame_format,
+            jpeg_quality=jpeg_quality,
+            max_frames_per_clip=max_frames_per_clip,
+        )
 
     adobe_clips = _discover_adobe240_clips(raw_dir, min_frames=min_frames)
     if not adobe_clips:

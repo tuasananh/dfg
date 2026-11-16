@@ -210,6 +210,21 @@ def prepare_synthetic(
     )
 
 
+def _validate_frame_extraction_args(
+    frame_format: str, jpeg_quality: int, max_frames_per_clip: int | None, min_frames: int
+) -> Literal["jpg", "png"]:
+    fmt = frame_format.strip().lower()
+    if fmt not in {"jpg", "png"}:
+        raise typer.BadParameter(f"--frame-format must be 'jpg' or 'png'; got {frame_format!r}.")
+    if max_frames_per_clip is not None and max_frames_per_clip < min_frames:
+        raise typer.BadParameter(
+            f"--max-frames-per-clip ({max_frames_per_clip}) must be >= --min-frames ({min_frames})."
+        )
+    if not (1 <= jpeg_quality <= 31):
+        raise typer.BadParameter(f"--jpeg-quality must be in [1, 31]; got {jpeg_quality}.")
+    return fmt  # type: ignore[return-value]
+
+
 @app.command("prepare-mp4")
 def prepare_mp4(
     source: Annotated[
@@ -226,12 +241,25 @@ def prepare_mp4(
     ] = 0.15,
     seed: Annotated[int, typer.Option(help="Deterministic split seed.")] = 42,
     min_frames: Annotated[int, typer.Option(min=5, help="Minimum frames per clip directory.")] = 13,
+    frame_format: Annotated[
+        str, typer.Option(help="Extracted frame image format: 'jpg' (fast/compact) or 'png'.")
+    ] = "jpg",
+    jpeg_quality: Annotated[
+        int, typer.Option(min=1, max=31, help="FFmpeg -q:v quality for JPG (1=best, 31=lowest).")
+    ] = 2,
+    max_frames_per_clip: Annotated[
+        int | None,
+        typer.Option(min=5, help="Optional cap on extracted frames per clip to save disk space."),
+    ] = None,
 ) -> None:
-    """Extract custom MP4 clip(s) into clip-level train/val/test PNG sequences and manifest."""
+    """Extract custom MP4 clip(s) into clip-level train/val/test image sequences and manifest."""
     from dfg.data.prepare import prepare_from_mp4
 
     if not source.exists():
         raise _fail(f"MP4 source path not found: {source}")
+    fmt = _validate_frame_extraction_args(
+        frame_format, jpeg_quality, max_frames_per_clip, min_frames
+    )
     with _guarded_cli():
         manifest_path = prepare_from_mp4(
             source=source,
@@ -240,6 +268,9 @@ def prepare_mp4(
             test_ratio=test_ratio,
             seed=seed,
             min_frames=min_frames,
+            frame_format=fmt,
+            jpeg_quality=jpeg_quality,
+            max_frames_per_clip=max_frames_per_clip,
         )
     console.print(f"[bold green]MP4 dataset manifest ready:[/bold green] {manifest_path}")
 
@@ -255,6 +286,17 @@ def prepare_dataset(
     ] = None,
     seed: Annotated[int, typer.Option(help="Deterministic clip-split seed.")] = 42,
     min_frames: Annotated[int, typer.Option(min=5, help="Minimum frames per sequence.")] = 13,
+    frame_format: Annotated[
+        str,
+        typer.Option(help="Extracted frame image format for video datasets: 'jpg' or 'png'."),
+    ] = "jpg",
+    jpeg_quality: Annotated[
+        int, typer.Option(min=1, max=31, help="FFmpeg -q:v quality for JPG (1=best, 31=lowest).")
+    ] = 2,
+    max_frames_per_clip: Annotated[
+        int | None,
+        typer.Option(min=5, help="Optional cap on extracted frames per video clip."),
+    ] = None,
 ) -> None:
     """Download/extract GoPro or Adobe240 and produce a clip-isolated manifest.json."""
     from dfg.data.prepare import download_and_prepare_dataset
@@ -264,6 +306,9 @@ def prepare_dataset(
         raise typer.BadParameter(f"Dataset must be 'gopro' or 'adobe240'; got {name!r}.")
     if archive_path is not None and not archive_path.exists():
         raise _fail(f"Archive path not found: {archive_path}")
+    fmt = _validate_frame_extraction_args(
+        frame_format, jpeg_quality, max_frames_per_clip, min_frames
+    )
 
     with _guarded_cli():
         manifest_path = download_and_prepare_dataset(
@@ -272,6 +317,9 @@ def prepare_dataset(
             archive_path=archive_path,
             seed=seed,
             min_frames=min_frames,
+            frame_format=fmt,
+            jpeg_quality=jpeg_quality,
+            max_frames_per_clip=max_frames_per_clip,
         )
     console.print(f"[bold green]{key.upper()} manifest ready:[/bold green] {manifest_path}")
 

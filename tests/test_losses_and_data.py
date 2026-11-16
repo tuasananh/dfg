@@ -363,6 +363,32 @@ def test_prepare_from_mp4_roundtrip_and_load(tmp_path: Path) -> None:
     assert len(payload["splits"]["train"]) == 1
     assert len(payload["splits"]["val"]) == 1
     assert len(payload["splits"]["test"]) == 1
+    assert all(
+        f.endswith(".jpg")
+        for s in ("train", "val", "test")
+        for e in payload["splits"][s]
+        for f in e["frames"]
+    )
+
+    manifest_capped = prepare_from_mp4(
+        vid_dir,
+        out_dir=tmp_path / "mp4_ds_png",
+        min_frames=13,
+        frame_format="png",
+        max_frames_per_clip=14,
+    )
+    capped_payload = json.loads(manifest_capped.read_text(encoding="utf-8"))
+    for s in ("train", "val", "test"):
+        for e in capped_payload["splits"][s]:
+            assert e["num_frames"] == 14
+            assert all(f.endswith(".png") for f in e["frames"])
+
+    with pytest.raises(ValueError, match="Unsupported frame_format"):
+        prepare_from_mp4(vid_dir, out_dir=tmp_path / "mp4_bad_fmt", frame_format="bmp")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_frames_per_clip"):
+        prepare_from_mp4(
+            vid_dir, out_dir=tmp_path / "mp4_bad_cap", min_frames=13, max_frames_per_clip=10
+        )
 
     ds = HighFPSSequenceDataset(
         manifest, split="train", context_frames=4, patch_size=64, augment=False
