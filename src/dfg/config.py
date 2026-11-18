@@ -55,6 +55,7 @@ class DataConfig:
     manifest_path: str = "data/gopro/manifest.json"
     patch_size: int = 256
     temporal_stride: int = 4
+    temporal_strides: list[int] | None = None
     num_workers: int = 4
     augment: bool = True
 
@@ -73,6 +74,16 @@ class DataConfig:
             raise ValueError(
                 f"temporal_stride must be a positive integer multiple of 4, got {self.temporal_stride!r}"
             )
+        if self.temporal_strides is not None:
+            if not isinstance(self.temporal_strides, list) or not self.temporal_strides:
+                raise ValueError(
+                    f"temporal_strides must be a non-empty list of multiples of 4, got {self.temporal_strides!r}"
+                )
+            for s in self.temporal_strides:
+                if not is_strict_int(s) or s < 4 or s % 4 != 0:
+                    raise ValueError(
+                        f"Every temporal_strides entry must be a positive integer multiple of 4, got {s!r}"
+                    )
         if not is_strict_int(self.num_workers) or self.num_workers < 0:
             raise ValueError(
                 f"num_workers must be a non-negative integer, got {self.num_workers!r}"

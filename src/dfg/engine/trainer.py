@@ -396,6 +396,7 @@ class Trainer:
             split="train",
             context_frames=cfg.model.context_frames,
             temporal_stride=cfg.data.temporal_stride,
+            temporal_strides=cfg.data.temporal_strides,
             patch_size=cfg.data.patch_size,
             augment=cfg.data.augment,
             align_bounds_to_k4=True,

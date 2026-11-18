@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,13 @@ def _load_rgb_float(path: Path) -> np.ndarray:
     return rgb.astype(np.float32) / 255.0
 
 
+def _validate_temporal_stride(stride: int) -> int:
+    """Validate that a temporal stride is a positive integer multiple of 4."""
+    if not is_strict_int(stride) or stride < 4 or stride % 4 != 0:
+        raise ValueError(f"temporal_stride must be a positive multiple of 4, got {stride!r}")
+    return stride
+
+
 class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
     """Loads K ∈ {2, 4} anchor frames and 3 intermediate ground-truth frames per 4x gap."""
 
@@ -47,6 +55,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
         split: str = "train",
         context_frames: int = 4,
         temporal_stride: int = 4,
+        temporal_strides: Sequence[int] | None = None,
         patch_size: int | None = 256,
         augment: bool = True,
         align_bounds_to_k4: bool = True,
@@ -56,10 +65,17 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             raise ValueError(f"split must be 'train', 'val', or 'test'; got {split!r}")
         if not is_strict_int(context_frames) or context_frames not in VALID_CONTEXT_FRAMES:
             raise ValueError(f"context_frames must be 2 or 4, got {context_frames!r}")
-        if not is_strict_int(temporal_stride) or temporal_stride < 4 or temporal_stride % 4 != 0:
-            raise ValueError(
-                f"temporal_stride must be a positive multiple of 4, got {temporal_stride!r}"
+        validated_default = _validate_temporal_stride(temporal_stride)
+        if temporal_strides is not None:
+            if isinstance(temporal_strides, (str, bytes)) or not len(temporal_strides):
+                raise ValueError(
+                    f"temporal_strides must be a non-empty sequence of multiples of 4, got {temporal_strides!r}"
+                )
+            resolved_strides = tuple(
+                dict.fromkeys(_validate_temporal_stride(s) for s in temporal_strides)
             )
+        else:
+            resolved_strides = (validated_default,)
         if patch_size is not None and (not is_strict_int(patch_size) or patch_size <= 0):
             raise ValueError(f"patch_size must be a positive int or None, got {patch_size!r}")
 
@@ -79,7 +95,8 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
 
         self.split = split
         self.context_frames = context_frames
-        self.temporal_stride = temporal_stride
+        self.temporal_stride = validated_default
+        self.temporal_strides = resolved_strides
         self.patch_size = patch_size
         self.augment = augment and (split == "train")
 
@@ -87,7 +104,7 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
         if not self.samples and not allow_empty:
             raise ValueError(
                 f"No valid 4x samples found for split={split!r} "
-                f"(context_frames={context_frames}, temporal_stride={temporal_stride}) "
+                f"(context_frames={context_frames}, temporal_strides={resolved_strides}) "
                 f"in {self.manifest_path}"
             )
 
@@ -134,36 +151,36 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
         resolved_entries: dict[str, list[tuple[dict[str, Any], Path]]],
         align_bounds_to_k4: bool,
     ) -> list[WindowSample]:
-        stride = self.temporal_stride
-        q1, q2, q3 = stride // 4, stride // 2, (3 * stride) // 4
         use_k4_bounds = align_bounds_to_k4 or self.context_frames == 4
 
         samples: list[WindowSample] = []
         for entry, clip_dir in resolved_entries.get(self.split, []):
             frames: list[str] = entry["frames"]
             n_frames = len(frames)
-            start_min = stride if use_k4_bounds else 0
-            start_max = n_frames - (2 * stride) if use_k4_bounds else n_frames - stride
-            for i in range(start_min, start_max):
-                if self.context_frames == 2:
-                    anchors: tuple[str, ...] = (frames[i], frames[i + stride])
-                else:
-                    anchors = (
-                        frames[i - stride],
-                        frames[i],
-                        frames[i + stride],
-                        frames[i + 2 * stride],
+            for stride in self.temporal_strides:
+                q1, q2, q3 = stride // 4, stride // 2, (3 * stride) // 4
+                start_min = stride if use_k4_bounds else 0
+                start_max = n_frames - (2 * stride) if use_k4_bounds else n_frames - stride
+                for i in range(start_min, start_max):
+                    if self.context_frames == 2:
+                        anchors: tuple[str, ...] = (frames[i], frames[i + stride])
+                    else:
+                        anchors = (
+                            frames[i - stride],
+                            frames[i],
+                            frames[i + stride],
+                            frames[i + 2 * stride],
+                        )
+                    targets = (frames[i + q1], frames[i + q2], frames[i + q3])
+                    samples.append(
+                        WindowSample(
+                            clip_id=entry["clip_id"],
+                            clip_dir=clip_dir,
+                            anchor_files=anchors,
+                            target_files=targets,
+                            anchor_idx=i,
+                        )
                     )
-                targets = (frames[i + q1], frames[i + q2], frames[i + q3])
-                samples.append(
-                    WindowSample(
-                        clip_id=entry["clip_id"],
-                        clip_dir=clip_dir,
-                        anchor_files=anchors,
-                        target_files=targets,
-                        anchor_idx=i,
-                    )
-                )
         return samples
 
     def __len__(self) -> int:

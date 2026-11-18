@@ -42,6 +42,7 @@ def test_gpu_status_reports_valid_schema(monkeypatch: pytest.MonkeyPatch) -> Non
         ("configs/experiments/flavr_k4.yaml", "flavr", 4),
         ("configs/experiments/ifnet_k2.yaml", "ifnet", 2),
         ("configs/experiments/ifnet_k4.yaml", "ifnet", 4),
+        ("configs/experiments/ifnet_k4_multistride.yaml", "ifnet", 4),
         ("configs/experiments/emavfi_k2.yaml", "emavfi", 2),
         ("configs/experiments/emavfi_k4.yaml", "emavfi", 4),
     ],
@@ -74,6 +75,16 @@ def test_config_dot_overrides_and_validation(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="context_frames"):
         load_config(REPO_ROOT / "configs/base.yaml", overrides={"model.context_frames": 2.0})
+
+    cfg_ms = load_config(
+        REPO_ROOT / "configs/base.yaml", overrides={"data.temporal_strides": [4, 8, 12]}
+    )
+    assert cfg_ms.data.temporal_strides == [4, 8, 12]
+    for bad_strides in ([], [4, 6], [True]):
+        with pytest.raises(ValueError, match="temporal_strides"):
+            load_config(
+                REPO_ROOT / "configs/base.yaml", overrides={"data.temporal_strides": bad_strides}
+            )
 
     bad_root = tmp_path / "bad_root.yaml"
     bad_root.write_text("[]\n", encoding="utf-8")

@@ -301,6 +301,50 @@ def test_synthetic_dataset_cwd_portability_and_leakage_guards(
             manifest, split="train", context_frames=4, temporal_stride=8, patch_size=128
         )
 
+    # Multi-stride dataset pooling (stride=4 and stride=8) on a 25-frame sequence.
+    ms_manifest = generate_synthetic_dataset(
+        out_dir=tmp_path / "synth_ms",
+        num_train=1,
+        num_val=1,
+        num_test=1,
+        num_frames=29,
+        height=64,
+        width=64,
+    )
+    ds_s4 = HighFPSSequenceDataset(
+        ms_manifest,
+        split="train",
+        context_frames=4,
+        temporal_stride=4,
+        patch_size=64,
+        augment=False,
+    )
+    ds_s8 = HighFPSSequenceDataset(
+        ms_manifest,
+        split="train",
+        context_frames=4,
+        temporal_stride=8,
+        patch_size=64,
+        augment=False,
+    )
+    ds_ms = HighFPSSequenceDataset(
+        ms_manifest,
+        split="train",
+        context_frames=4,
+        temporal_strides=[4, 8, 4],
+        patch_size=64,
+        augment=False,
+    )
+    assert ds_ms.temporal_strides == (4, 8)
+    assert len(ds_ms) == len(ds_s4) + len(ds_s8)
+    assert ds_ms[0]["anchors"].shape == (4, 3, 64, 64)
+    assert ds_ms[-1]["targets"].shape == (3, 3, 64, 64)
+
+    with pytest.raises(ValueError, match="temporal_strides"):
+        HighFPSSequenceDataset(ms_manifest, split="train", temporal_strides=[], patch_size=64)
+    with pytest.raises(ValueError, match="positive multiple of 4"):
+        HighFPSSequenceDataset(ms_manifest, split="train", temporal_strides=[4, 6], patch_size=64)
+
 
 def test_temporal_reversal_and_spatial_augmentations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -37,7 +37,7 @@ def _warp_pair(
 
 
 class ContextEncoder(nn.Module):
-    """Shared multi-scale CNN encoder producing per-frame features at [H, H/2, H/4]."""
+    """Shared multi-scale CNN encoder producing per-frame features at [H, H/2, H/4, H/8]."""
 
     def __init__(self, base_c: int = 32) -> None:
         super().__init__()
@@ -50,12 +50,19 @@ class ContextEncoder(nn.Module):
             _conv_prelu(base_c * 2, base_c * 4, 3, 2),
             _conv_prelu(base_c * 4, base_c * 4, 3, 1),
         )
+        self.stage3 = nn.Sequential(
+            _conv_prelu(base_c * 4, base_c * 4, 3, 2),
+            _conv_prelu(base_c * 4, base_c * 4, 3, 1),
+        )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         f0 = self.stage0(x)
         f1 = self.stage1(f0)
         f2 = self.stage2(f1)
-        return f0, f1, f2
+        f3 = self.stage3(f2)
+        return f0, f1, f2, f3
 
 
 class IFBlock(nn.Module):
@@ -128,9 +135,9 @@ class IFBlock(nn.Module):
 
 
 class RefineUNet(nn.Module):
-    """Multi-scale synthesis U-Net refining warped images and context features."""
+    """4-scale synthesis U-Net (H..H/8) refining warped images and context features."""
 
-    def __init__(self, c0: int, c1: int, c2: int, extra_ctx_ch: int = 0) -> None:
+    def __init__(self, c0: int, c1: int, c2: int, c3: int, extra_ctx_ch: int = 0) -> None:
         super().__init__()
         in0 = 3 * 3 + 4 + 1 + c0 * 2 + extra_ctx_ch
         self.enc0 = nn.Sequential(_conv_prelu(in0, c0 * 2, 3, 1), _conv_prelu(c0 * 2, c0 * 2, 3, 1))
@@ -142,11 +149,16 @@ class RefineUNet(nn.Module):
             _conv_prelu(c1 * 2 + c1 * 2, c2 * 2, 3, 2),
             _conv_prelu(c2 * 2, c2 * 2, 3, 1),
         )
+        self.enc3 = nn.Sequential(
+            _conv_prelu(c2 * 2 + c2 * 2, c3 * 2, 3, 2),
+            _conv_prelu(c3 * 2, c3 * 2, 3, 1),
+        )
         self.bottleneck = nn.Sequential(
-            _conv_prelu(c2 * 2 + c2 * 2, c2 * 2, 3, 1),
-            _conv_prelu(c2 * 2, c2 * 2, 3, 1),
+            _conv_prelu(c3 * 2 + c3 * 2, c3 * 2, 3, 1),
+            _conv_prelu(c3 * 2, c3 * 2, 3, 1),
         )
 
+        self.dec3 = _conv_prelu(c3 * 2 + c2 * 2, c2 * 2, 3, 1)
         self.dec2 = _conv_prelu(c2 * 2 + c1 * 2, c1 * 2, 3, 1)
         self.dec1 = _conv_prelu(c1 * 2 + c0 * 2, c0 * 2, 3, 1)
         self.out_conv = nn.Sequential(
@@ -161,13 +173,19 @@ class RefineUNet(nn.Module):
         warped_f1_1: torch.Tensor,
         warped_f2_0: torch.Tensor,
         warped_f2_1: torch.Tensor,
+        warped_f3_0: torch.Tensor,
+        warped_f3_1: torch.Tensor,
     ) -> torch.Tensor:
         e0 = self.enc0(inp0)
         e1 = self.enc1(e0)
         e2 = self.enc2(torch.cat((e1, warped_f1_0, warped_f1_1), dim=1))
-        b = self.bottleneck(torch.cat((e2, warped_f2_0, warped_f2_1), dim=1))
+        e3 = self.enc3(torch.cat((e2, warped_f2_0, warped_f2_1), dim=1))
+        b = self.bottleneck(torch.cat((e3, warped_f3_0, warped_f3_1), dim=1))
 
-        d2 = F.interpolate(b, scale_factor=2.0, mode="bilinear", align_corners=False)
+        d3 = F.interpolate(b, scale_factor=2.0, mode="bilinear", align_corners=False)
+        d3 = self.dec3(torch.cat((d3, e2), dim=1))
+
+        d2 = F.interpolate(d3, scale_factor=2.0, mode="bilinear", align_corners=False)
         d2 = self.dec2(torch.cat((d2, e1), dim=1))
 
         d1 = F.interpolate(d2, scale_factor=2.0, mode="bilinear", align_corners=False)
@@ -176,16 +194,17 @@ class RefineUNet(nn.Module):
 
 
 class IFNet(BaseFrameGenerator):
-    """Coarse-to-fine optical flow, backward warping, occlusion mask, and U-Net refinement."""
+    """4-scale coarse-to-fine optical flow, backward warping, occlusion mask, and U-Net refinement."""
 
     supports_arbitrary_t: bool = True
     supports_flow: bool = True
+    _SCALES: tuple[int, ...] = (8, 4, 2, 1)
 
     def __init__(self, context_frames: int = 4, base_channels: int | None = None) -> None:
         super().__init__(context_frames=context_frames, base_channels=base_channels)
-        c = base_channels if base_channels is not None else 42
+        c = base_channels if base_channels is not None else 30
         self._base_c = c
-        c0, c1, c2 = c, c * 2, c * 4
+        c0, c1, c2, c3 = c, c * 2, c * 4, c * 4
 
         self.context_encoder = ContextEncoder(base_c=c0)
         # Fixed-width temporal outer-frame projector for K=4 (or zero channels for K=2).
@@ -193,46 +212,53 @@ class IFNet(BaseFrameGenerator):
             _conv_prelu(6 + c0 * 2, c0, 3, 1) if context_frames == 4 else None
         )
 
-        # IFBlock 0 sees [I_0, I_1, t_map] (+ outer_proj if K=4).
+        # Stage 0 (scale=8) sees [I_0, I_1, t_map] (+ outer_proj if K=4).
+        # Finer stages (scales 4, 2, 1) also see [warped_I0, warped_I1, prev_flow(4), prev_mask_res(1)].
         ctx_extra = c0 if context_frames == 4 else 0
-        self.block0 = IFBlock(in_ch=6 + 1 + ctx_extra, mid_ch=128, num_res=4)
-        # Blocks 1 & 2 also see [warped_I0, warped_I1, prev_flow(4), prev_mask_res(1)].
-        self.block1 = IFBlock(in_ch=6 + 6 + 1 + 4 + 1 + ctx_extra, mid_ch=128, num_res=4)
-        self.block2 = IFBlock(in_ch=6 + 6 + 1 + 4 + 1 + ctx_extra, mid_ch=96, num_res=3)
+        self.blocks = nn.ModuleList(
+            [
+                IFBlock(in_ch=6 + 1 + ctx_extra, mid_ch=120, num_res=4),
+                IFBlock(in_ch=6 + 6 + 1 + 4 + 1 + ctx_extra, mid_ch=112, num_res=4),
+                IFBlock(in_ch=6 + 6 + 1 + 4 + 1 + ctx_extra, mid_ch=96, num_res=3),
+                IFBlock(in_ch=6 + 6 + 1 + 4 + 1 + ctx_extra, mid_ch=64, num_res=2),
+            ]
+        )
 
-        self.refine_unet = RefineUNet(c0=c0, c1=c1, c2=c2, extra_ctx_ch=ctx_extra)
+        self.refine_unet = RefineUNet(c0=c0, c1=c1, c2=c2, c3=c3, extra_ctx_ch=ctx_extra)
 
     def encode_context(
         self, padded_anchors: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Extract multi-scale ContextEncoder pyramids across all K anchor frames once."""
         self._validate_padded_anchors(padded_anchors)
         b, k, c, h, w = padded_anchors.shape
         flat = padded_anchors.reshape(b * k, c, h, w)
-        f0, f1, f2 = self.context_encoder(flat)
+        f0, f1, f2, f3 = self.context_encoder(flat)
         f0_k = f0.reshape(b, k, -1, h, w)
         f1_k = f1.reshape(b, k, -1, h // 2, w // 2)
         f2_k = f2.reshape(b, k, -1, h // 4, w // 4)
+        f3_k = f3.reshape(b, k, -1, h // 8, w // 8)
 
         outer_feat: torch.Tensor | None = None
         if self.outer_proj is not None:
             outer_rgb = torch.cat((padded_anchors[:, 0], padded_anchors[:, 3]), dim=1)
             outer_f0 = torch.cat((f0_k[:, 0], f0_k[:, 3]), dim=1)
             outer_feat = self.outer_proj(torch.cat((outer_rgb, outer_f0), dim=1))
-        return f0_k, f1_k, f2_k, outer_feat
+        return f0_k, f1_k, f2_k, f3_k, outer_feat
 
     def _validate_cached_context(
         self, cached_context: Any, padded_anchors: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if not isinstance(cached_context, tuple) or len(cached_context) != 4:
-            raise ValueError("Invalid IFNet cached_context: expected 4-tuple")
-        f0_k, f1_k, f2_k, outer_feat = cached_context
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if not isinstance(cached_context, tuple) or len(cached_context) != 5:
+            raise ValueError("Invalid IFNet cached_context: expected 5-tuple")
+        f0_k, f1_k, f2_k, f3_k, outer_feat = cached_context
         b, k, _, h, w = padded_anchors.shape
         c0 = self._base_c
         expected_shapes = (
             (f0_k, (b, k, c0, h, w)),
             (f1_k, (b, k, c0 * 2, h // 2, w // 2)),
             (f2_k, (b, k, c0 * 4, h // 4, w // 4)),
+            (f3_k, (b, k, c0 * 4, h // 8, w // 8)),
         )
         for tensor, exp in expected_shapes:
             if (
@@ -252,7 +278,7 @@ class IFNet(BaseFrameGenerator):
                 raise ValueError("Invalid IFNet cached_context outer_feat for K=4")
         elif outer_feat is not None:
             raise ValueError("Invalid IFNet cached_context: outer_feat must be None for K=2")
-        return f0_k, f1_k, f2_k, outer_feat
+        return f0_k, f1_k, f2_k, f3_k, outer_feat
 
     def _forward_at_t(
         self,
@@ -260,7 +286,7 @@ class IFNet(BaseFrameGenerator):
         t: torch.Tensor,
         cached_context: Any = None,
     ) -> ModelOutput:
-        f0_k, f1_k, f2_k, outer_feat = (
+        f0_k, f1_k, f2_k, f3_k, outer_feat = (
             self._validate_cached_context(cached_context, padded_anchors)
             if cached_context is not None
             else self.encode_context(padded_anchors)
@@ -269,27 +295,22 @@ class IFNet(BaseFrameGenerator):
         feat0_0, feat0_1 = extract_central_pair(f0_k)
         feat1_0, feat1_1 = extract_central_pair(f1_k)
         feat2_0, feat2_1 = extract_central_pair(f2_k)
+        feat3_0, feat3_1 = extract_central_pair(f3_k)
 
         b, _, h, w = i0.shape
         t_map = t.to(device=i0.device, dtype=i0.dtype).view(b, 1, 1, 1).expand(b, 1, h, w)
         base_inputs = (i0, i1, t_map) if outer_feat is None else (i0, i1, t_map, outer_feat)
         base_cat = torch.cat(base_inputs, dim=1)
 
-        # Stage 0: scale 4 (H/4)
-        flow, mask_res = self.block0(base_cat, None, None, scale=4)
-        w_i0, w_i1 = _warp_pair(i0, i1, flow)
+        flow: torch.Tensor | None = None
+        mask_res: torch.Tensor | None = None
+        w_i0, w_i1 = i0, i1
+        for block, scale in zip(self.blocks, self._SCALES, strict=True):
+            stage_in = base_cat if flow is None else torch.cat((base_cat, w_i0, w_i1), dim=1)
+            flow, mask_res = block(stage_in, flow, mask_res, scale=scale)
+            w_i0, w_i1 = _warp_pair(i0, i1, flow)
 
-        # Stage 1: scale 2 (H/2)
-        flow, mask_res = self.block1(
-            torch.cat((base_cat, w_i0, w_i1), dim=1), flow, mask_res, scale=2
-        )
-        w_i0, w_i1 = _warp_pair(i0, i1, flow)
-
-        # Stage 2: scale 1 (H)
-        flow, mask_res = self.block2(
-            torch.cat((base_cat, w_i0, w_i1), dim=1), flow, mask_res, scale=1
-        )
-        w_i0, w_i1 = _warp_pair(i0, i1, flow)
+        assert flow is not None and mask_res is not None
 
         # Anchor-consistent occlusion mask: when mask_res==0, mask == (1 - t).
         t_clamped = t.to(device=i0.device, dtype=torch.float32).clamp(1e-4, 1.0 - 1e-4)
@@ -300,10 +321,12 @@ class IFNet(BaseFrameGenerator):
         # Warp multi-scale features using scaled flows.
         flow_half = _downsample_flow(flow, 2)
         flow_qtr = _downsample_flow(flow, 4)
+        flow_eighth = _downsample_flow(flow, 8)
 
         wf0_0, wf0_1 = _warp_pair(feat0_0, feat0_1, flow)
         wf1_0, wf1_1 = _warp_pair(feat1_0, feat1_1, flow_half)
         wf2_0, wf2_1 = _warp_pair(feat2_0, feat2_1, flow_qtr)
+        wf3_0, wf3_1 = _warp_pair(feat3_0, feat3_1, flow_eighth)
 
         flow_cast = flow.to(dtype=i0.dtype)
         refine_inputs = [w_i0, w_i1, warped_blend, flow_cast, mask, wf0_0, wf0_1]
@@ -315,6 +338,8 @@ class IFNet(BaseFrameGenerator):
             wf1_1,
             wf2_0,
             wf2_1,
+            wf3_0,
+            wf3_1,
         )
         out_frame = warped_blend + delta_rgb
         return ModelOutput(
