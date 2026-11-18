@@ -21,10 +21,15 @@ from typer.testing import CliRunner
 
 from dfg import __version__
 from dfg.app import (
+    _NO_CHECKPOINT_LABEL,
     DemoSessionManager,
+    _extract_ckpt_path,
     build_demo,
     create_demo_sample_video,
+    discover_checkpoint_choices,
     discover_default_checkpoints,
+    format_eta,
+    inspect_checkpoint_for_ui,
     run_architecture_race,
     run_single_slowmo,
 )
@@ -257,7 +262,7 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
     assert (heat_meta.width, heat_meta.height) == (3 * 64, 64 + 28)
     assert probe_video(flow_path).nb_frames == expected_out_frames
 
-    # Compare without IFNet (FLAVR + EMA-VFI only) must succeed gracefully without crashing on flow.
+    # Compare without IFNet (FLAVR + EMA-VFI only) renders EMA-VFI optical flow cleanly.
     no_ifnet_dir = tmp_path / "compare_no_ifnet"
     res_no_ifnet = runner.invoke(
         app,
@@ -286,7 +291,7 @@ def test_cli_full_pipeline_synthetic_train_eval_compare_and_slowmo(tmp_path: Pat
     )
     assert res_no_ifnet.exit_code == 0, res_no_ifnet.output
     assert (no_ifnet_dir / "compare_grid.mp4").is_file()
-    assert not (no_ifnet_dir / "emavfi_flow.mp4").exists()
+    assert (no_ifnet_dir / "emavfi_flow.mp4").is_file()
 
     # Tiled slowmo + custom output FPS (48) + flow sync on 128x128 video.
     sample_128 = create_demo_sample_video(
@@ -425,21 +430,6 @@ def test_cli_error_handling(tmp_path: Path) -> None:
         runner.invoke(
             app,
             [
-                "slowmo",
-                str(sample_mp4),
-                str(tmp_path / "out.mp4"),
-                "--arch",
-                "emavfi",
-                "--flow-out",
-                str(tmp_path / "flow.mp4"),
-            ],
-        ).exit_code
-        != 0
-    )
-    assert (
-        runner.invoke(
-            app,
-            [
                 "train",
                 "configs/experiments/ifnet_k4.yaml",
                 "--epochs",
@@ -493,26 +483,71 @@ def test_gradio_app_callbacks_session_cleanup_and_http(tmp_path: Path) -> None:
     assert probe_video(out_vid).nb_frames == 17
     assert probe_video(flow_vid).nb_frames == 17
 
-    # EMA-VFI with render_flow=True must succeed gracefully and skip flow rather than crashing.
-    emavfi_vid, emavfi_flow, emavfi_md, _ = run_single_slowmo(
+    # Progress + ETA callback reporting for Single Model (with flow) and 3-Architecture Race.
+    single_events: list[tuple[float, str]] = []
+
+    def _rec_single(frac: float, desc: str | None = None) -> None:
+        single_events.append((float(frac), str(desc or "")))
+
+    run_single_slowmo(
         str(sample_mp4),
-        arch="emavfi",
+        arch="ifnet",
+        context_frames=2,
+        tile_mode="off",
+        render_flow=True,
+        session_manager=manager,
+        progress=_rec_single,
+    )
+    assert single_events[0][0] == 0.0
+    assert single_events[-1][0] == 1.0
+    assert [e[0] for e in single_events] == sorted(e[0] for e in single_events)
+    assert any("intervals" in desc and "ETA:" in desc for _, desc in single_events)
+    assert any("HSV Flow" in desc for _, desc in single_events)
+
+    race_events: list[tuple[float, str]] = []
+
+    def _rec_race(frac: float, desc: str | None = None) -> None:
+        race_events.append((float(frac), str(desc or "")))
+
+    # Flow-free FLAVR with render_flow=True must succeed gracefully and skip flow rather than crashing;
+    # EMA-VFI now exposes flow tensors and renders flow MP4 when requested.
+    flavr_vid, flavr_flow, flavr_md, _ = run_single_slowmo(
+        str(sample_mp4),
+        arch="flavr",
         context_frames=2,
         tile_mode="off",
         render_flow=True,
         session_manager=manager,
         session_key="user_b",
     )
+    assert Path(flavr_vid).is_file()
+    assert flavr_flow is None
+    assert "does not expose explicit optical flow tensors" in flavr_md
+
+    emavfi_vid, emavfi_flow, _, _ = run_single_slowmo(
+        str(sample_mp4),
+        arch="emavfi",
+        context_frames=2,
+        tile_mode="off",
+        render_flow=True,
+        session_manager=manager,
+        session_key="user_c",
+    )
     assert Path(emavfi_vid).is_file()
-    assert emavfi_flow is None
-    assert "does not expose explicit optical flow tensors" in emavfi_md
+    assert emavfi_flow is not None and Path(emavfi_flow).is_file()
 
     grid_vid, race_md, race_rows = run_architecture_race(
         str(sample_mp4),
         context_frames=2,
         tile_mode="off",
         session_manager=manager,
+        progress=_rec_race,
     )
+    assert race_events[0][0] == 0.0
+    assert race_events[-1][0] == 1.0
+    assert [e[0] for e in race_events] == sorted(e[0] for e in race_events)
+    assert any("[1/3]" in desc and "Total ETA:" in desc for _, desc in race_events)
+    assert any("Comparison Grid" in desc and "frames" in desc for _, desc in race_events)
     assert Path(grid_vid).is_file()
     assert probe_video(grid_vid).nb_frames == 17
     assert "3-Architecture Race" in race_md
@@ -578,6 +613,72 @@ def test_gradio_app_callbacks_session_cleanup_and_http(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_gradio_checkpoint_discovery_and_auto_infer(tmp_path: Path) -> None:
+    import torch
+
+    from dfg.config import ExperimentConfig
+
+    assert format_eta(None) == "estimating..."
+    assert format_eta(12.2) == "12s"
+    assert format_eta(125.0) == "2m 05s"
+    assert format_eta(3665.0) == "1h 01m"
+
+    runs_dir = tmp_path / "runs"
+    flavr_dir = runs_dir / "flavr_k2"
+    ifnet_dir = runs_dir / "ifnet_k4"
+    flavr_dir.mkdir(parents=True)
+    ifnet_dir.mkdir(parents=True)
+
+    cfg_flavr = ExperimentConfig()
+    cfg_flavr.model.arch = "flavr"
+    cfg_flavr.model.context_frames = 2
+    flavr_best = flavr_dir / "best_psnr.pt"
+    flavr_last = flavr_dir / "last.pt"
+    torch.save({"config": cfg_flavr.to_dict(), "model_state": {}}, flavr_best)
+    torch.save({"config": cfg_flavr.to_dict(), "model_state": {}}, flavr_last)
+
+    cfg_ifnet = ExperimentConfig()
+    cfg_ifnet.model.arch = "ifnet"
+    cfg_ifnet.model.context_frames = 4
+    ifnet_best = ifnet_dir / "best_psnr.pt"
+    torch.save({"config": cfg_ifnet.to_dict(), "model_state": {}}, ifnet_best)
+
+    bad_ckpt = runs_dir / "bad.pt"
+    torch.save({"unexpected": 1}, bad_ckpt)
+
+    choices = discover_checkpoint_choices(runs_dir)
+    assert choices[0] == _NO_CHECKPOINT_LABEL
+    assert str(flavr_best) in choices
+    assert str(flavr_last) in choices
+    assert choices.index(str(flavr_best)) < choices.index(str(flavr_last))
+    assert str(ifnet_best) in choices
+
+    assert _extract_ckpt_path(_NO_CHECKPOINT_LABEL, None) == ""
+    assert _extract_ckpt_path(str(ifnet_best), None) == str(ifnet_best)
+    assert _extract_ckpt_path(str(ifnet_best), str(flavr_best)) == str(flavr_best)
+    assert _extract_ckpt_path(str(ifnet_best), {"path": str(flavr_best)}) == str(flavr_best)
+
+    arch_none, k_none, inter_none, md_none = inspect_checkpoint_for_ui(_NO_CHECKPOINT_LABEL)
+    assert (arch_none, k_none, inter_none) == ("ifnet", 4, True)
+    assert "no checkpoint selected" in md_none.lower()
+
+    arch_f, k_f, inter_f, md_f = inspect_checkpoint_for_ui(flavr_best)
+    assert (arch_f, k_f, inter_f) == ("flavr", 2, False)
+    assert "FLAVR" in md_f and "K=2" in md_f
+
+    arch_bad, k_bad, inter_bad, md_bad = inspect_checkpoint_for_ui(bad_ckpt)
+    assert (arch_bad, k_bad, inter_bad) == ("ifnet", 4, True)
+    assert "warning" in md_bad.lower()
+
+    demo = build_demo(
+        default_checkpoint=flavr_best,
+        workspace_dir=tmp_path / "demo_ws",
+        runs_dir=runs_dir,
+    )
+    assert len(demo.blocks) > 0
+    demo.dfg_session_manager.close()  # type: ignore[attr-defined]
 
 
 def test_cli_train_auto_resume_fresh_already_complete_and_sigint(tmp_path: Path) -> None:

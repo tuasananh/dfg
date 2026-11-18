@@ -45,6 +45,7 @@ def test_gpu_status_reports_valid_schema(monkeypatch: pytest.MonkeyPatch) -> Non
         ("configs/experiments/ifnet_k4_multistride.yaml", "ifnet", 4),
         ("configs/experiments/emavfi_k2.yaml", "emavfi", 2),
         ("configs/experiments/emavfi_k4.yaml", "emavfi", 4),
+        ("configs/experiments/emavfi_k4_multistride.yaml", "emavfi", 4),
     ],
 )
 def test_experiment_configs_load(cfg_rel: str, expected_arch: str, expected_k: int) -> None:

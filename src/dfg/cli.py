@@ -120,6 +120,14 @@ def _validate_eval_options(
     return backbone  # type: ignore[return-value]
 
 
+def _validate_eval_temporal_stride(temporal_stride: int | None) -> None:
+    """Validate optional CLI --temporal-stride override for evaluation commands."""
+    if temporal_stride is not None and (temporal_stride < 4 or temporal_stride % 4 != 0):
+        raise typer.BadParameter(
+            f"--temporal-stride must be a positive multiple of 4; got {temporal_stride}."
+        )
+
+
 def _print_eval_table(title: str, results: list[Any]) -> None:
     """Print sorted `EvalMetrics` summaries as a formatted Rich table."""
     table = Table(title=title)
@@ -507,6 +515,10 @@ def evaluate(
     split: Annotated[
         str, typer.Option(help="Manifest split to evaluate (`train`, `val`, `test`).")
     ] = "test",
+    temporal_stride: Annotated[
+        int | None,
+        typer.Option(help="Optional evaluation temporal stride override (multiple of 4)."),
+    ] = None,
     batch_size: Annotated[
         int | None, typer.Option(min=1, help="Evaluation batch size override.")
     ] = None,
@@ -530,6 +542,7 @@ def evaluate(
     if manifest is not None:
         _require_file(manifest, "Manifest")
     backbone = _validate_eval_options(lpips_net, profile_hw, split)
+    _validate_eval_temporal_stride(temporal_stride)
     clean_split = split.strip().lower()
 
     with _guarded_cli():
@@ -537,6 +550,7 @@ def evaluate(
             checkpoint,
             manifest_path=manifest,
             split=clean_split,
+            temporal_stride=temporal_stride,
             batch_size=batch_size,
             max_batches=max_batches,
             patch_size=patch_size,
@@ -593,7 +607,7 @@ def _render_compare_videos(
 
     flow_target_idx = next(
         (idx for idx, (_, m) in enumerate(ranked) if m.arch == "ifnet"),
-        None,
+        next((idx for idx, (_, m) in enumerate(ranked) if m.arch == "emavfi"), None),
     )
 
     best_pred_video: Path | None = None
@@ -674,6 +688,10 @@ def compare(
     split: Annotated[
         str, typer.Option(help="Manifest split to evaluate (`train`, `val`, `test`).")
     ] = "test",
+    temporal_stride: Annotated[
+        int | None,
+        typer.Option(help="Optional evaluation temporal stride override (multiple of 4)."),
+    ] = None,
     batch_size: Annotated[
         int | None, typer.Option(min=1, help="Evaluation batch size override.")
     ] = None,
@@ -724,6 +742,7 @@ def compare(
         raise typer.BadParameter("`--gt-video` requires `--sample-video`.")
 
     backbone = _validate_eval_options(lpips_net, profile_hw, split)
+    _validate_eval_temporal_stride(temporal_stride)
     clean_split = split.strip().lower()
 
     try:
@@ -749,6 +768,7 @@ def compare(
                 ckpt,
                 manifest_path=manifest,
                 split=clean_split,
+                temporal_stride=temporal_stride,
                 batch_size=batch_size,
                 max_batches=max_batches,
                 patch_size=patch_size,
@@ -861,7 +881,7 @@ def slowmo(
 
             if flow_out is not None and not getattr(model, "supports_flow", False):
                 raise typer.BadParameter(
-                    f"--flow-out is only supported for flow-exposing models (IFNet); "
+                    f"--flow-out is only supported for flow-exposing models (IFNet, EMAVFINet); "
                     f"got {type(model).__name__}."
                 )
 

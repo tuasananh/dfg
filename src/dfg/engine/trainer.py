@@ -36,7 +36,7 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from dfg.config import ExperimentConfig, is_strict_int, load_config
@@ -427,10 +427,21 @@ class Trainer:
             align_bounds_to_k4=True,
             allow_empty=True,
         )
+        val_loader_ds: Dataset[Any] = val_ds
+        if len(val_ds) > 0:
+            by_clip: dict[str, list[int]] = {}
+            for idx, sample in enumerate(val_ds.samples):
+                by_clip.setdefault(sample.clip_id, []).append(idx)
+            clip_queues = list(by_clip.values())
+            max_q = max((len(q) for q in clip_queues), default=0)
+            interleaved = [q[pos] for pos in range(max_q) for q in clip_queues if pos < len(q)]
+            if len(interleaved) == len(val_ds):
+                val_loader_ds = Subset(val_ds, interleaved)
+
         persist_val = num_workers > 0 and cfg.train.epochs > 2 and cfg.train.val_every == 1
         val_loader = (
             DataLoader(
-                val_ds,
+                val_loader_ds,
                 batch_size=cfg.train.batch_size,
                 shuffle=False,
                 num_workers=num_workers,

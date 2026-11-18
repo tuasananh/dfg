@@ -12,8 +12,8 @@ from dfg.models.base import (
     BaseFrameGenerator,
     ModelOutput,
     TimestepEmbedding,
+    backward_warp,
     extract_central_pair,
-    linear_blend_anchor,
 )
 
 
@@ -25,6 +25,37 @@ def _conv_gelu_stage(in_ch: int, out_ch: int, stride: int = 1) -> nn.Sequential:
         nn.Conv2d(out_ch, out_ch, 3, 1, 1),
         nn.GELU(),
     )
+
+
+def _extrapolate_outer_flows(flow: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extrapolate constant-velocity flows F_{t->-1} and F_{t->2} without t=0/1 singularities."""
+    f_t0, f_t1 = flow[:, :2], flow[:, 2:4]
+    return 2.0 * f_t0 - f_t1, 2.0 * f_t1 - f_t0
+
+
+class _FlowMaskHead(nn.Module):
+    """Predict 4-channel bidirectional flow [F_{t->0}, F_{t->1}] and 1-channel mask residual."""
+
+    def __init__(self, in_ch: int, hidden_ch: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, hidden_ch, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hidden_ch, 5, kernel_size=3, padding=1),
+        )
+        out_conv = self.net[-1]
+        assert isinstance(out_conv, nn.Conv2d)
+        nn.init.normal_(out_conv.weight, std=1e-3)
+        if out_conv.bias is not None:
+            nn.init.zeros_(out_conv.bias)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = self.net(x).float()
+        return out[:, :4], out[:, 4:5]
 
 
 def _window_partition(x: torch.Tensor, window_size: int) -> torch.Tensor:
@@ -278,13 +309,14 @@ class PyramidStem(nn.Module):
 
 
 class EMAVFINet(BaseFrameGenerator):
-    """Hybrid CNN + Shifted-Window Cross-Frame Attention Transformer for 4x VFI."""
+    """Hybrid CNN + Shifted-Window Cross-Frame Attention Transformer with coarse-to-fine flow."""
 
     supports_arbitrary_t: bool = True
+    supports_flow: bool = True
 
     def __init__(self, context_frames: int = 4, base_channels: int | None = None) -> None:
         super().__init__(context_frames=context_frames, base_channels=base_channels)
-        c = base_channels if base_channels is not None else 54
+        c = base_channels if base_channels is not None else 48
         self._base_c = c
         dims = (c, c * 2, c * 4, c * 6)
         c0, c1, c2, c3 = dims
@@ -315,48 +347,76 @@ class EMAVFINet(BaseFrameGenerator):
             ]
         )
 
-        # Temporal skip projection at H/2 and H for K-frame alignment.
-        self.skip_fuse_s1 = nn.Sequential(
-            nn.Conv2d(c1 * context_frames, c1, kernel_size=1),
-            nn.GELU(),
-        )
-        self.skip_fuse_s0 = nn.Sequential(
-            nn.Conv2d(c0 * context_frames, c0, kernel_size=1),
-            nn.GELU(),
+        # Outer-frame temporal projections for K=4 (omitted for K=2 to avoid unused params).
+        if context_frames == 4:
+            o3, o2, o1 = c3 // 2, c2 // 2, c1 // 2
+            self.outer_proj_s3: nn.Module | None = nn.Sequential(
+                nn.Conv2d(c3 * 2, o3, kernel_size=1),
+                nn.GELU(),
+            )
+            self.outer_proj_s2: nn.Module | None = nn.Sequential(
+                nn.Conv2d(c2 * 2, o2, kernel_size=1),
+                nn.GELU(),
+            )
+            self.outer_proj_s1: nn.Module | None = nn.Sequential(
+                nn.Conv2d(c1 * 2, o1, kernel_size=1),
+                nn.GELU(),
+            )
+        else:
+            o3 = o2 = o1 = 0
+            self.outer_proj_s3 = None
+            self.outer_proj_s2 = None
+            self.outer_proj_s1 = None
+
+        # Coarse-to-fine optical flow & occlusion mask residual heads at H/8, H/4, H/2.
+        self.flow_head_s3 = _FlowMaskHead(c3 * 3 + 1 + o3, hidden_ch=c * 4)
+        self.dec_s2 = _conv_gelu_stage(c3 + c2, c2, stride=1)
+        self.flow_head_s2 = _FlowMaskHead(c2 * 3 + 5 + o2, hidden_ch=c * 3)
+        self.dec_s1 = _conv_gelu_stage(c2 + c1 * 2 + 5 + o1, c1, stride=1)
+        self.flow_head_s1 = _FlowMaskHead(c1 * 3 + 5, hidden_ch=c * 2)
+
+        # Full-resolution synthesis decoder outputting [delta_rgb (3), res_gate_logit (1)].
+        s0_in_ch = c1 + c0 * 2 + 17 + (6 if context_frames == 4 else 0)
+        self.dec_s0 = nn.Sequential(
+            _conv_gelu_stage(s0_in_ch, c0, stride=1),
+            nn.Conv2d(c0, 4, kernel_size=3, padding=1),
         )
 
-        # Hybrid multi-scale UNet decoder.
-        self.dec_s2 = _conv_gelu_stage(c3 + c2, c2, stride=1)
-        self.dec_s1 = _conv_gelu_stage(c2 + c1, c1, stride=1)
-        self.dec_s0 = nn.Sequential(
-            _conv_gelu_stage(c1 + c0, c0, stride=1),
-            nn.Conv2d(c0, 3, 3, 1, 1),
-        )
+    def _warp_all_k(self, feat_k: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
+        """Backward-warp all K frames of `feat_k` (B, K, C, H, W) using 4-ch `flow`."""
+        b, k, c, h, w = feat_k.shape
+        if k == 2:
+            flows_k = torch.stack((flow[:, :2], flow[:, 2:4]), dim=1)
+        else:
+            fm1, fp2 = _extrapolate_outer_flows(flow)
+            flows_k = torch.stack((fm1, flow[:, :2], flow[:, 2:4], fp2), dim=1)
+        warped = backward_warp(feat_k.reshape(b * k, c, h, w), flows_k.reshape(b * k, 2, h, w))
+        return warped.reshape(b, k, c, h, w)
 
     def encode_context(
         self, padded_anchors: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Extract shared CNN pyramids and precompute fused H/H/2 skip maps once per interval."""
+        """Extract shared CNN pyramids [H, H/2, H/4, H/8] across all K anchor frames once."""
         self._validate_padded_anchors(padded_anchors)
         b, k, c, h, w = padded_anchors.shape
         f0, f1, f2, f3 = self.stem(padded_anchors.reshape(b * k, c, h, w))
-        skip0 = self.skip_fuse_s0(f0.reshape(b, k * self._base_c, h, w))
-        skip1 = self.skip_fuse_s1(f1.reshape(b, k * self._base_c * 2, h // 2, w // 2))
+        f0_k = f0.reshape(b, k, -1, h, w)
+        f1_k = f1.reshape(b, k, -1, h // 2, w // 2)
         f2_k = f2.reshape(b, k, -1, h // 4, w // 4) + self.slot_embed_s2.to(dtype=f2.dtype)
         f3_k = f3.reshape(b, k, -1, h // 8, w // 8) + self.slot_embed_s3.to(dtype=f3.dtype)
-        return skip0, skip1, f2_k, f3_k
+        return f0_k, f1_k, f2_k, f3_k
 
     def _validate_cached_context(
         self, cached_context: Any, padded_anchors: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if not isinstance(cached_context, tuple) or len(cached_context) != 4:
             raise ValueError("Invalid EMAVFINet cached_context: expected 4-tuple")
-        skip0, skip1, f2_k, f3_k = cached_context
+        f0_k, f1_k, f2_k, f3_k = cached_context
         b, k, _, h, w = padded_anchors.shape
         c = self._base_c
         expected = (
-            (skip0, (b, c, h, w)),
-            (skip1, (b, c * 2, h // 2, w // 2)),
+            (f0_k, (b, k, c, h, w)),
+            (f1_k, (b, k, c * 2, h // 2, w // 2)),
             (f2_k, (b, k, c * 4, h // 4, w // 4)),
             (f3_k, (b, k, c * 6, h // 8, w // 8)),
         )
@@ -369,7 +429,7 @@ class EMAVFINet(BaseFrameGenerator):
                 raise ValueError(
                     f"Invalid EMAVFINet cached_context tensor; expected {exp} on {padded_anchors.device}"
                 )
-        return skip0, skip1, f2_k, f3_k
+        return f0_k, f1_k, f2_k, f3_k
 
     def _forward_at_t(
         self,
@@ -377,33 +437,159 @@ class EMAVFINet(BaseFrameGenerator):
         t: torch.Tensor,
         cached_context: Any = None,
     ) -> ModelOutput:
-        skip0, skip1, f2_k, f3_k = (
+        f0_k, f1_k, f2_k, f3_k = (
             self._validate_cached_context(cached_context, padded_anchors)
             if cached_context is not None
             else self.encode_context(padded_anchors)
         )
-        t_emb = self.t_embed(t).to(dtype=f3_k.dtype)
-        w_t = t.to(device=f3_k.device, dtype=f3_k.dtype).view(-1, 1, 1, 1)
+        b = padded_anchors.shape[0]
+        dtype = f3_k.dtype
+        device = f3_k.device
 
-        f2_0, f2_1 = extract_central_pair(f2_k)
+        t_emb = self.t_embed(t).to(dtype=dtype)
+        w_t = t.to(device=device, dtype=dtype).view(b, 1, 1, 1)
+        t_clamped = t.to(device=device, dtype=torch.float32).clamp(1e-4, 1.0 - 1e-4)
+        base_logit = torch.logit(1.0 - t_clamped).view(b, 1, 1, 1)
+
         f3_0, f3_1 = extract_central_pair(f3_k)
-
         q3 = (1.0 - w_t) * f3_0 + w_t * f3_1
         for blk in self.attn_s3:
             q3 = blk(q3, f3_k, t_emb)
 
-        q2 = (1.0 - w_t) * f2_0 + w_t * f2_1
+        # H/8 flow & mask residual estimation.
+        fh3_parts = [q3, f3_0, f3_1, w_t.expand(b, 1, q3.shape[-2], q3.shape[-1])]
+        if self.outer_proj_s3 is not None:
+            fh3_parts.append(self.outer_proj_s3(torch.cat((f3_k[:, 0], f3_k[:, 3]), dim=1)))
+        fh3_in = torch.cat(fh3_parts, dim=1)
+        del fh3_parts
+        flow_3, mask_res_3 = self.flow_head_s3(fh3_in)
+        del fh3_in
+
+        # Transition H/8 -> H/4 + warp all K f2_k features before attn_s2.
+        flow_2_init = F.interpolate(flow_3, scale_factor=2.0, mode="bilinear", align_corners=False)
+        flow_2_init = flow_2_init * 2.0
+        mask_res_2_init = F.interpolate(
+            mask_res_3, scale_factor=2.0, mode="bilinear", align_corners=False
+        )
+        del flow_3, mask_res_3
+
+        wf2_k = self._warp_all_k(f2_k, flow_2_init)
+        wf2_0, wf2_1 = extract_central_pair(wf2_k)
+        mask_2_init = torch.sigmoid(base_logit + mask_res_2_init).to(dtype=dtype)
+        q2 = mask_2_init * wf2_0 + (1.0 - mask_2_init) * wf2_1
+        del mask_2_init
+
         for blk in self.attn_s2:
-            q2 = blk(q2, f2_k, t_emb)
+            q2 = blk(q2, wf2_k, t_emb)
 
-        d2 = F.interpolate(q3, scale_factor=2.0, mode="bilinear", align_corners=False)
-        d2 = self.dec_s2(torch.cat((d2, q2), dim=1))
+        fh2_parts = [q2, wf2_0, wf2_1, flow_2_init.to(dtype=dtype), mask_res_2_init.to(dtype=dtype)]
+        if self.outer_proj_s2 is not None:
+            fh2_parts.append(self.outer_proj_s2(torch.cat((wf2_k[:, 0], wf2_k[:, 3]), dim=1)))
+        del wf2_k
+        fh2_in = torch.cat(fh2_parts, dim=1)
+        del fh2_parts
+        dflow_2, dmask_2 = self.flow_head_s2(fh2_in)
+        del fh2_in
+        flow_2 = flow_2_init + dflow_2
+        mask_res_2 = mask_res_2_init + dmask_2
+        del flow_2_init, mask_res_2_init, dflow_2, dmask_2
 
-        d1 = F.interpolate(d2, scale_factor=2.0, mode="bilinear", align_corners=False)
-        d1 = self.dec_s1(torch.cat((d1, skip1), dim=1))
+        q3_up = F.interpolate(q3, scale_factor=2.0, mode="bilinear", align_corners=False)
+        del q3
+        d2 = self.dec_s2(torch.cat((q3_up, q2), dim=1))
+        del q3_up, q2
 
-        d0 = F.interpolate(d1, scale_factor=2.0, mode="bilinear", align_corners=False)
-        delta_rgb = self.dec_s0(torch.cat((d0, skip0), dim=1))
+        # Transition H/4 -> H/2.
+        flow_1_init = F.interpolate(flow_2, scale_factor=2.0, mode="bilinear", align_corners=False)
+        flow_1_init = flow_1_init * 2.0
+        mask_res_1_init = F.interpolate(
+            mask_res_2, scale_factor=2.0, mode="bilinear", align_corners=False
+        )
+        del flow_2, mask_res_2
 
-        out_frame = linear_blend_anchor(padded_anchors, t) + delta_rgb
-        return ModelOutput(frames=out_frame.unsqueeze(1))
+        wf1_k = self._warp_all_k(f1_k, flow_1_init)
+        wf1_0, wf1_1 = extract_central_pair(wf1_k)
+        d2_up = F.interpolate(d2, scale_factor=2.0, mode="bilinear", align_corners=False)
+        del d2
+        d1_parts = [
+            d2_up,
+            wf1_0,
+            wf1_1,
+            flow_1_init.to(dtype=dtype),
+            mask_res_1_init.to(dtype=dtype),
+        ]
+        if self.outer_proj_s1 is not None:
+            d1_parts.append(self.outer_proj_s1(torch.cat((wf1_k[:, 0], wf1_k[:, 3]), dim=1)))
+        del wf1_k
+        d1_in = torch.cat(d1_parts, dim=1)
+        del d1_parts, d2_up
+        d1 = self.dec_s1(d1_in)
+        del d1_in
+
+        fh1_in = torch.cat(
+            (d1, wf1_0, wf1_1, flow_1_init.to(dtype=dtype), mask_res_1_init.to(dtype=dtype)),
+            dim=1,
+        )
+        del wf1_0, wf1_1
+        dflow_1, dmask_1 = self.flow_head_s1(fh1_in)
+        del fh1_in
+        flow_1 = flow_1_init + dflow_1
+        mask_res_1 = mask_res_1_init + dmask_1
+        del flow_1_init, mask_res_1_init, dflow_1, dmask_1
+
+        # Transition H/2 -> full resolution H.
+        flow = F.interpolate(flow_1, scale_factor=2.0, mode="bilinear", align_corners=False) * 2.0
+        mask_res = F.interpolate(mask_res_1, scale_factor=2.0, mode="bilinear", align_corners=False)
+        del flow_1, mask_res_1
+
+        i0, i1 = extract_central_pair(padded_anchors)
+        f0_0, f0_1 = extract_central_pair(f0_k)
+
+        w0 = backward_warp(torch.cat((i0, f0_0), dim=1), flow[:, :2])
+        w_i0, wf0_0 = w0[:, :3], w0[:, 3:]
+        del w0
+
+        w1 = backward_warp(torch.cat((i1, f0_1), dim=1), flow[:, 2:4])
+        w_i1, wf0_1 = w1[:, :3], w1[:, 3:]
+        del w1
+
+        mask = torch.sigmoid(base_logit + mask_res).to(dtype=i0.dtype)
+        del mask_res
+        warped_blend = mask * w_i0 + (1.0 - mask) * w_i1
+        flow_cast = flow.to(dtype=i0.dtype)
+
+        d1_up = F.interpolate(d1, scale_factor=2.0, mode="bilinear", align_corners=False)
+        del d1
+        s0_parts = [
+            d1_up,
+            wf0_0,
+            wf0_1,
+            w_i0,
+            w_i1,
+            warped_blend,
+            (w_i0 - w_i1).abs(),
+            flow_cast,
+            mask,
+        ]
+        if self.context_frames == 4:
+            fm1, fp2 = _extrapolate_outer_flows(flow)
+            s0_parts.append(backward_warp(padded_anchors[:, 0], fm1))
+            s0_parts.append(backward_warp(padded_anchors[:, 3], fp2))
+            del fm1, fp2
+        del flow, d1_up, wf0_0, wf0_1, w_i0, w_i1
+
+        s0_cat = torch.cat(s0_parts, dim=1)
+        del s0_parts
+        raw0 = self.dec_s0(s0_cat)
+        del s0_cat
+
+        delta_rgb = raw0[:, :3]
+        res_gate = raw0[:, 3:4]
+        out_frame = warped_blend + torch.sigmoid(res_gate) * delta_rgb
+        del raw0, delta_rgb, res_gate, warped_blend
+
+        return ModelOutput(
+            frames=out_frame.unsqueeze(1),
+            flows=flow_cast.unsqueeze(1),
+            masks=mask.unsqueeze(1),
+        )

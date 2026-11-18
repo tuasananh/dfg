@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import atexit
+import math
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,6 +44,8 @@ _ARCH_SHORT_LABELS: dict[str, str] = {
     "emavfi": "EMA-VFI",
 }
 _TILE_CHOICES: list[str] = ["auto", "off", "512", "768"]
+_NO_CHECKPOINT_LABEL = "(None — untrained demo weights)"
+_GRADIO_PROGRESS = gr.Progress()
 _SINGLE_TABLE_HEADERS: list[str] = ["Metric", "Value"]
 _RACE_TABLE_HEADERS: list[str] = [
     "Architecture",
@@ -205,6 +209,98 @@ def _normalize_video_input(video_input: Any) -> Path:
     return path
 
 
+def format_eta(seconds: float | None) -> str:
+    """Format an estimated remaining duration in seconds into a compact human string."""
+    if seconds is None or not math.isfinite(seconds) or seconds < 0.0:
+        return "estimating..."
+    secs = int(round(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins:02d}m"
+
+
+class _StageProgressTracker:
+    """Translate multi-stage step callbacks into Gradio progress updates with smoothed ETA."""
+
+    def __init__(
+        self,
+        progress: Callable[..., Any] | None,
+        *,
+        min_interval_sec: float = 0.15,
+    ) -> None:
+        self._progress = progress
+        self._min_interval_sec = float(min_interval_sec)
+        self._run_start = time.perf_counter()
+        self._last_emit = 0.0
+
+    def emit(self, fraction: float, desc: str, *, force: bool = False) -> None:
+        if self._progress is None:
+            return
+        now = time.perf_counter()
+        clamped = max(0.0, min(1.0, float(fraction)))
+        if not force and (now - self._last_emit) < self._min_interval_sec and 0.0 < clamped < 1.0:
+            return
+        self._last_emit = now
+        self._progress(clamped, desc=desc)
+
+    def make_stage_callback(
+        self,
+        label: str,
+        *,
+        unit: str = "intervals",
+        start_frac: float = 0.0,
+        end_frac: float = 1.0,
+    ) -> Callable[[int, int | None], None]:
+        stage_start = time.perf_counter()
+        last_step_time = stage_start
+        last_done = 0
+        ema_step_sec: float | None = None
+        span = max(1e-6, end_frac - start_frac)
+
+        def _on_step(done: int, total: int | None) -> None:
+            nonlocal last_step_time, last_done, ema_step_sec
+            now = time.perf_counter()
+            if done > last_done:
+                dt_per_step = (now - last_step_time) / (done - last_done)
+                # Step 1 often includes CUDA/kernel warmup; reset EMA once step >= 2 completes.
+                if last_done <= 1 or ema_step_sec is None:
+                    ema_step_sec = dt_per_step
+                else:
+                    ema_step_sec = 0.25 * dt_per_step + 0.75 * ema_step_sec
+                last_step_time = now
+                last_done = done
+
+            if total is not None and total > 0:
+                stage_frac = max(0.0, min(1.0, done / total))
+                overall_frac = start_frac + span * stage_frac
+                stage_eta = (
+                    ema_step_sec * max(0, total - done)
+                    if (ema_step_sec is not None and done > 0)
+                    else None
+                )
+                if end_frac < 0.999 and overall_frac > 0.02 and done > 0:
+                    elapsed_total = now - self._run_start
+                    overall_eta = elapsed_total * (1.0 - overall_frac) / overall_frac
+                    eta_text = (
+                        f"Stage ETA: {format_eta(stage_eta)} · Total ETA: {format_eta(overall_eta)}"
+                    )
+                else:
+                    eta_text = f"ETA: {format_eta(stage_eta)}"
+                desc = f"{label}: {done}/{total} {unit} ({stage_frac * 100:.0f}%) — {eta_text}"
+                force = done == 0 or done >= total
+            else:
+                overall_frac = start_frac
+                desc = f"{label}: {done} {unit}..."
+                force = done == 0
+            self.emit(overall_frac, desc, force=force)
+
+        return _on_step
+
+
 def _resolve_model(
     arch: str,
     context_frames: int,
@@ -213,6 +309,8 @@ def _resolve_model(
 ) -> tuple[BaseFrameGenerator, str, str, str | None]:
     """Load checkpoint weights when given, or fall back cleanly to initialized demo weights."""
     ckpt_text = str(checkpoint_path).strip() if checkpoint_path is not None else ""
+    if ckpt_text == _NO_CHECKPOINT_LABEL:
+        ckpt_text = ""
     if ckpt_text:
         ckpt = Path(ckpt_text)
         if not ckpt.is_file():
@@ -253,6 +351,10 @@ def _run_model_slowmo(
     output_fps: float | None,
     render_flow: bool,
     device: torch.device,
+    tracker: _StageProgressTracker | None = None,
+    stage_start: float = 0.0,
+    stage_end: float = 1.0,
+    stage_prefix: str = "",
 ) -> _SingleInferenceArtifact:
     """Run one architecture end-to-end on `input_video` and release VRAM immediately after."""
     try:
@@ -265,6 +367,9 @@ def _run_model_slowmo(
 
     model: BaseFrameGenerator | None = None
     try:
+        if tracker is not None:
+            loading_label = f"{stage_prefix}Loading {_ARCH_SHORT_LABELS.get(arch, arch)} model..."
+            tracker.emit(stage_start, loading_label, force=True)
         model, resolved_arch, weight_source, mismatch_note = _resolve_model(
             arch, context_frames, checkpoint_path, device
         )
@@ -272,6 +377,21 @@ def _run_model_slowmo(
         resolved_k = model.context_frames
         out_video = run_dir / f"{filename_prefix}_{resolved_arch}_k{resolved_k}.mp4"
         flow_video = run_dir / f"flow_{resolved_arch}_k{resolved_k}.mp4"
+
+        will_render_flow = bool(render_flow and getattr(model, "supports_flow", False))
+        span = max(1e-6, stage_end - stage_start)
+        interp_end = stage_start + (0.60 * span if will_render_flow else span)
+        short_label = _ARCH_SHORT_LABELS.get(resolved_arch, resolved_arch)
+        interp_cb = (
+            tracker.make_stage_callback(
+                f"{stage_prefix}Interpolating {short_label} (K={resolved_k})",
+                unit="intervals",
+                start_frac=stage_start,
+                end_frac=interp_end,
+            )
+            if tracker is not None
+            else None
+        )
 
         inferencer = VideoSlowMoInferencer(
             model,
@@ -285,9 +405,20 @@ def _run_model_slowmo(
             out_video,
             output_fps=fps_override,
             slow_audio=bool(slow_audio),
+            progress_callback=interp_cb,
         )
         flow_out: Path | None = None
-        if render_flow and getattr(model, "supports_flow", False):
+        if will_render_flow:
+            flow_cb = (
+                tracker.make_stage_callback(
+                    f"{stage_prefix}Rendering {short_label} HSV Flow",
+                    unit="intervals",
+                    start_frac=interp_end,
+                    end_frac=stage_end,
+                )
+                if tracker is not None
+                else None
+            )
             flow_out, _ = render_flow_video(
                 model,
                 input_video,
@@ -298,6 +429,7 @@ def _run_model_slowmo(
                 output_fps=fps_override,
                 tile_size=tile_size,
                 scene_threshold=threshold,
+                progress_callback=flow_cb,
             )
         return _SingleInferenceArtifact(
             arch=resolved_arch,
@@ -331,12 +463,14 @@ def run_single_slowmo(
     session_manager: DemoSessionManager | None = None,
     session_key: str = "default",
     device: torch.device | str | None = None,
+    progress: Callable[..., Any] | None = None,
 ) -> tuple[str, str | None, str, list[list[Any]]]:
     """Generate a 4x slow-motion MP4 (+ optional IFNet optical flow MP4) for one model."""
     src_video = _normalize_video_input(video_input)
     manager = session_manager or DemoSessionManager(max_kept_runs=2)
     run_dir = manager.new_run_dir("single", session_key=session_key)
     dev = resolve_device(device)
+    tracker = _StageProgressTracker(progress) if progress is not None else None
 
     artifact = _run_model_slowmo(
         input_video=src_video,
@@ -352,7 +486,10 @@ def run_single_slowmo(
         output_fps=output_fps,
         render_flow=render_flow,
         device=dev,
+        tracker=tracker,
     )
+    if tracker is not None:
+        tracker.emit(1.0, "Completed 4x slow-mo generation.", force=True)
 
     res = artifact.result
     notes = [
@@ -405,6 +542,7 @@ def run_architecture_race(
     session_manager: DemoSessionManager | None = None,
     session_key: str = "default",
     device: torch.device | str | None = None,
+    progress: Callable[..., Any] | None = None,
 ) -> tuple[str, str, list[list[Any]]]:
     """Run FLAVR, IFNet, and EMA-VFI sequentially on the same input clip and build a grid MP4."""
     src_video = _normalize_video_input(video_input)
@@ -416,13 +554,18 @@ def run_architecture_race(
     run_dir = manager.new_run_dir("race", session_key=session_key)
     dev = resolve_device(device)
     ckpts = checkpoint_map or {}
+    tracker = _StageProgressTracker(progress) if progress is not None else None
 
     panel_videos: dict[str, Path] = {}
     seen_labels: dict[str, int] = {}
     rows: list[list[Any]] = []
     notes: list[str] = [f"**3-Architecture Race** (`K={k}` on `{dev}`):"]
 
+    n_models = len(SUPPORTED_ARCHS)
+    model_span = 0.90 / max(1, n_models)
     for slot_idx, arch in enumerate(SUPPORTED_ARCHS):
+        slot_start = slot_idx * model_span
+        slot_end = (slot_idx + 1) * model_span
         artifact = _run_model_slowmo(
             input_video=src_video,
             run_dir=run_dir,
@@ -437,6 +580,10 @@ def run_architecture_race(
             output_fps=output_fps,
             render_flow=False,
             device=dev,
+            tracker=tracker,
+            stage_start=slot_start,
+            stage_end=slot_end,
+            stage_prefix=f"[{slot_idx + 1}/{n_models}] ",
         )
         res = artifact.result
         base_label = _ARCH_SHORT_LABELS.get(artifact.arch, artifact.arch.upper())
@@ -463,14 +610,27 @@ def run_architecture_race(
         if artifact.mismatch_note:
             notes.append(f"- `{panel_label}`: {artifact.mismatch_note}")
 
+    grid_cb = (
+        tracker.make_stage_callback(
+            "Rendering 3-Model Comparison Grid",
+            unit="frames",
+            start_frac=0.90,
+            end_frac=1.0,
+        )
+        if tracker is not None
+        else None
+    )
     try:
         grid_out = render_comparison_grid_video(
             panel_videos,
             run_dir / f"race_comparison_grid_k{k}.mp4",
+            progress_callback=grid_cb,
         )
     except Exception as exc:
         raise gr.Error(f"Failed to render comparison grid video: {exc}") from exc
 
+    if tracker is not None:
+        tracker.emit(1.0, "Completed 3-Architecture Race.", force=True)
     if any(str(row[3]).startswith("untrained") for row in rows):
         notes.append("- *Notice*: Models without checkpoints used random-init demo weights.")
     return str(grid_out), "\n".join(notes), rows
@@ -509,6 +669,112 @@ def discover_default_checkpoints(
     return by_arch["flavr"], by_arch["ifnet"], by_arch["emavfi"]
 
 
+def discover_checkpoint_choices(
+    runs_dir: str | Path = "runs",
+    *,
+    extra_checkpoint: str | Path | None = None,
+) -> list[str]:
+    """Return dropdown choices starting with the no-checkpoint option followed by `*.pt` paths."""
+    priority = {"best_psnr.pt": 0, "best_lpips.pt": 1, "last.pt": 2}
+    found: list[Path] = []
+    base = Path(runs_dir)
+    if base.is_dir():
+        found = sorted(
+            (p for p in base.rglob("*.pt") if p.is_file()),
+            key=lambda p: (str(p.parent), priority.get(p.name, 3), p.name),
+        )
+
+    choices: list[str] = [_NO_CHECKPOINT_LABEL]
+    seen_resolved: set[Path] = set()
+    for p in found:
+        resolved = p.resolve()
+        if resolved not in seen_resolved:
+            seen_resolved.add(resolved)
+            choices.append(str(p))
+
+    if extra_checkpoint is not None:
+        extra_str = str(extra_checkpoint).strip()
+        if extra_str and extra_str != _NO_CHECKPOINT_LABEL:
+            extra_path = Path(extra_str)
+            if extra_path.resolve() not in seen_resolved:
+                choices.append(extra_str)
+    return choices
+
+
+def _extract_ckpt_path(dropdown_val: Any, uploaded_file: Any) -> str:
+    """Resolve the active checkpoint path from an uploaded file or dropdown selection."""
+    if uploaded_file is not None:
+        if isinstance(uploaded_file, (str, Path)):
+            text = str(uploaded_file).strip()
+            if text:
+                return text
+        elif isinstance(uploaded_file, dict):
+            raw = uploaded_file.get("path") or uploaded_file.get("name")
+            if raw and str(raw).strip():
+                return str(raw).strip()
+
+    if dropdown_val is not None:
+        text = str(dropdown_val).strip()
+        if text and text != _NO_CHECKPOINT_LABEL:
+            return text
+    return ""
+
+
+def inspect_checkpoint_for_ui(
+    checkpoint_path: str | Path | None,
+    *,
+    fallback_arch: str = "ifnet",
+    fallback_k: int = 4,
+) -> tuple[str, int, bool, str]:
+    """Inspect `.pt` metadata and return `(arch, K, manual_interactive, info_markdown)`."""
+    safe_arch = fallback_arch if fallback_arch in SUPPORTED_ARCHS else "ifnet"
+    safe_k = int(fallback_k) if int(fallback_k) in VALID_CONTEXT_FRAMES else 4
+
+    ckpt_text = str(checkpoint_path).strip() if checkpoint_path is not None else ""
+    if not ckpt_text or ckpt_text == _NO_CHECKPOINT_LABEL:
+        return (
+            safe_arch,
+            safe_k,
+            True,
+            "*No checkpoint selected — choose Architecture & Context Frames manually (untrained demo weights).*",
+        )
+
+    ckpt = Path(ckpt_text)
+    if not ckpt.is_file():
+        return (
+            safe_arch,
+            safe_k,
+            True,
+            f"**Warning**: Checkpoint file not found: `{ckpt_text}`.",
+        )
+
+    try:
+        detected_arch, detected_k = read_checkpoint_model_spec(ckpt)
+    except Exception as exc:
+        return (
+            safe_arch,
+            safe_k,
+            True,
+            f"**Warning**: Could not infer architecture from `{ckpt.name}` ({exc}).",
+        )
+
+    if detected_arch not in SUPPORTED_ARCHS or detected_k not in VALID_CONTEXT_FRAMES:
+        return (
+            safe_arch,
+            safe_k,
+            True,
+            f"**Warning**: Unsupported metadata in `{ckpt.name}` (`arch={detected_arch}`, `K={detected_k}`).",
+        )
+
+    arch_label = _ARCH_LABELS.get(detected_arch, detected_arch)
+    return (
+        detected_arch,
+        int(detected_k),
+        False,
+        f"**Detected Checkpoint**: `{arch_label}` · `K={detected_k}` · `{ckpt.name}`",
+    )
+
+
 def _guard_ui_call[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     try:
         return fn(*args, **kwargs)
@@ -521,10 +787,29 @@ def _guard_ui_call[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 def build_demo(
     default_checkpoint: str | Path | None = None,
     workspace_dir: str | Path | None = None,
+    runs_dir: str | Path = "runs",
 ) -> gr.Blocks:
     """Construct the interactive Gradio 6 Blocks application for 4x VFI."""
     session_manager = DemoSessionManager(workspace_dir=workspace_dir, max_kept_runs=6)
-    default_ckpt_str = str(default_checkpoint) if default_checkpoint else ""
+    default_ckpt_str = str(default_checkpoint).strip() if default_checkpoint else ""
+    ckpt_choices = discover_checkpoint_choices(runs_dir, extra_checkpoint=default_ckpt_str or None)
+    initial_dropdown_val = _NO_CHECKPOINT_LABEL
+    if default_ckpt_str:
+        default_resolved = Path(default_ckpt_str).resolve()
+        match = next(
+            (
+                c
+                for c in ckpt_choices
+                if c != _NO_CHECKPOINT_LABEL and Path(c).resolve() == default_resolved
+            ),
+            default_ckpt_str,
+        )
+        initial_dropdown_val = match
+
+    init_arch, init_k, init_interactive, init_ckpt_info = inspect_checkpoint_for_ui(
+        default_ckpt_str or None
+    )
+
     default_race_ckpts = {"flavr": "", "ifnet": "", "emavfi": ""}
     if default_ckpt_str and Path(default_ckpt_str).is_file():
         try:
@@ -539,11 +824,79 @@ def build_demo(
             lambda: str(create_demo_sample_video(session_manager.new_sample_path()))
         )
 
+    def _on_refresh_ckpts(
+        cur_dropdown: str,
+        cur_file: Any,
+        cur_arch: str,
+        cur_k: int,
+    ) -> tuple[Any, Any, Any, str]:
+        extra = _extract_ckpt_path(cur_dropdown, None) or None
+        new_choices = discover_checkpoint_choices(runs_dir, extra_checkpoint=extra)
+        keep_val = cur_dropdown if cur_dropdown in new_choices else _NO_CHECKPOINT_LABEL
+        active_ckpt = _extract_ckpt_path(keep_val, cur_file)
+        arch, k, manual_interactive, info_md = inspect_checkpoint_for_ui(
+            active_ckpt, fallback_arch=cur_arch, fallback_k=int(cur_k)
+        )
+        return (
+            gr.update(choices=new_choices, value=keep_val),
+            gr.update(value=arch, interactive=manual_interactive),
+            gr.update(value=k, interactive=manual_interactive),
+            info_md,
+        )
+
+    def _on_dropdown_ckpt_change(
+        dropdown_val: str,
+        cur_arch: str,
+        cur_k: int,
+    ) -> tuple[Any, Any, Any, str]:
+        selected = _extract_ckpt_path(dropdown_val, None)
+        arch, k, manual_interactive, info_md = inspect_checkpoint_for_ui(
+            selected, fallback_arch=cur_arch, fallback_k=int(cur_k)
+        )
+        return (
+            gr.update(value=None),
+            gr.update(value=arch, interactive=manual_interactive),
+            gr.update(value=k, interactive=manual_interactive),
+            info_md,
+        )
+
+    def _on_file_ckpt_upload(
+        uploaded_file: Any,
+        cur_arch: str,
+        cur_k: int,
+    ) -> tuple[Any, Any, Any, str]:
+        uploaded = _extract_ckpt_path(None, uploaded_file)
+        arch, k, manual_interactive, info_md = inspect_checkpoint_for_ui(
+            uploaded, fallback_arch=cur_arch, fallback_k=int(cur_k)
+        )
+        return (
+            gr.update(value=_NO_CHECKPOINT_LABEL),
+            gr.update(value=arch, interactive=manual_interactive),
+            gr.update(value=k, interactive=manual_interactive),
+            info_md,
+        )
+
+    def _on_file_ckpt_clear(
+        dropdown_val: str,
+        cur_arch: str,
+        cur_k: int,
+    ) -> tuple[Any, Any, str]:
+        selected = _extract_ckpt_path(dropdown_val, None)
+        arch, k, manual_interactive, info_md = inspect_checkpoint_for_ui(
+            selected, fallback_arch=cur_arch, fallback_k=int(cur_k)
+        )
+        return (
+            gr.update(value=arch, interactive=manual_interactive),
+            gr.update(value=k, interactive=manual_interactive),
+            info_md,
+        )
+
     def _on_single_run(
         video_in: Any,
         arch: str,
         k: int,
-        ckpt: str,
+        ckpt_dropdown: str,
+        ckpt_file: Any,
         tile_mode: str,
         scene_cut: bool,
         scene_thresh: float,
@@ -551,7 +904,9 @@ def build_demo(
         out_fps: float,
         show_flow: bool,
         session_id: str,
+        progress: gr.Progress = _GRADIO_PROGRESS,
     ) -> tuple[str, str | None, str, list[list[Any]]]:
+        ckpt = _extract_ckpt_path(ckpt_dropdown, ckpt_file)
         return _guard_ui_call(
             run_single_slowmo,
             video_in,
@@ -566,6 +921,7 @@ def build_demo(
             render_flow=show_flow,
             session_manager=session_manager,
             session_key=session_id or "default",
+            progress=progress,
         )
 
     def _on_race_run(
@@ -580,6 +936,7 @@ def build_demo(
         slow_audio: bool,
         out_fps: float,
         session_id: str,
+        progress: gr.Progress = _GRADIO_PROGRESS,
     ) -> tuple[str, str, list[list[Any]]]:
         return _guard_ui_call(
             run_architecture_race,
@@ -593,6 +950,7 @@ def build_demo(
             output_fps=out_fps,
             session_manager=session_manager,
             session_key=session_id or "default",
+            progress=progress,
         )
 
     with gr.Blocks(title="Deep Frame Generation (dfg) — 4x Slow-Mo Studio") as demo:
@@ -613,20 +971,32 @@ def build_demo(
                             include_audio=True,
                         )
                         s_sample_btn = gr.Button("Load Sample Motion Clip", variant="secondary")
+                        with gr.Row():
+                            s_ckpt_dropdown = gr.Dropdown(
+                                choices=ckpt_choices,
+                                value=initial_dropdown_val,
+                                allow_custom_value=True,
+                                label="Checkpoint (.pt) from runs/ (auto-infers architecture & K)",
+                                scale=4,
+                            )
+                            s_refresh_btn = gr.Button("Refresh .pt", variant="secondary", scale=1)
+                        s_ckpt_file = gr.File(
+                            label="Or Upload / Browse .pt Checkpoint",
+                            file_types=[".pt"],
+                            type="filepath",
+                        )
+                        s_ckpt_info = gr.Markdown(init_ckpt_info)
                         s_arch = gr.Dropdown(
                             choices=list(SUPPORTED_ARCHS),
-                            value="ifnet",
-                            label="Architecture",
+                            value=init_arch,
+                            interactive=init_interactive,
+                            label="Architecture (auto-set when .pt selected)",
                         )
                         s_k = gr.Radio(
                             choices=list(VALID_CONTEXT_FRAMES),
-                            value=4,
-                            label="Context Frames (K)",
-                        )
-                        s_ckpt = gr.Textbox(
-                            value=default_ckpt_str,
-                            label="Checkpoint Path (optional; blank uses untrained demo weights)",
-                            placeholder="runs/ifnet_k4/best_psnr.pt",
+                            value=init_k,
+                            interactive=init_interactive,
+                            label="Context Frames (K) (auto-set when .pt selected)",
                         )
                         with gr.Row():
                             s_tile = gr.Dropdown(
@@ -672,13 +1042,34 @@ def build_demo(
                         )
 
                 s_sample_btn.click(fn=_on_load_sample, outputs=[s_video_in])
+                s_refresh_btn.click(
+                    fn=_on_refresh_ckpts,
+                    inputs=[s_ckpt_dropdown, s_ckpt_file, s_arch, s_k],
+                    outputs=[s_ckpt_dropdown, s_arch, s_k, s_ckpt_info],
+                )
+                s_ckpt_dropdown.input(
+                    fn=_on_dropdown_ckpt_change,
+                    inputs=[s_ckpt_dropdown, s_arch, s_k],
+                    outputs=[s_ckpt_file, s_arch, s_k, s_ckpt_info],
+                )
+                s_ckpt_file.upload(
+                    fn=_on_file_ckpt_upload,
+                    inputs=[s_ckpt_file, s_arch, s_k],
+                    outputs=[s_ckpt_dropdown, s_arch, s_k, s_ckpt_info],
+                )
+                s_ckpt_file.clear(
+                    fn=_on_file_ckpt_clear,
+                    inputs=[s_ckpt_dropdown, s_arch, s_k],
+                    outputs=[s_arch, s_k, s_ckpt_info],
+                )
                 s_run_btn.click(
                     fn=_on_single_run,
                     inputs=[
                         s_video_in,
                         s_arch,
                         s_k,
-                        s_ckpt,
+                        s_ckpt_dropdown,
+                        s_ckpt_file,
                         s_tile,
                         s_scene_cut,
                         s_scene_thresh,
@@ -762,7 +1153,7 @@ def build_demo(
                 r_sample_btn.click(fn=_on_load_sample, outputs=[r_video_in])
                 r_discover_btn.click(
                     fn=lambda k: _guard_ui_call(
-                        discover_default_checkpoints, "runs", context_frames=int(k)
+                        discover_default_checkpoints, runs_dir, context_frames=int(k)
                     ),
                     inputs=[r_k],
                     outputs=[r_flavr_ckpt, r_ifnet_ckpt, r_emavfi_ckpt],

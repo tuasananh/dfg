@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,8 @@ from dfg.engine.inferencer import (
     autocast_context,
     build_tile_weight_2d,
     compute_tile_grid,
+    estimate_total_frames,
+    estimate_total_intervals,
     is_scene_cut,
     iter_context_windows,
     parse_tile_size,
@@ -156,6 +158,7 @@ def render_comparison_grid_video(
     fps: float | None = None,
     crf: int = 18,
     banner_height: int = 28,
+    progress_callback: Callable[[int, int | None], None] | None = None,
 ) -> Path:
     """Render 1..6 synchronized labeled MP4 videos into a multi-panel comparison grid MP4."""
     if not panel_videos:
@@ -168,6 +171,11 @@ def render_comparison_grid_video(
     with contextlib.ExitStack() as stack:
         readers = [stack.enter_context(VideoFrameReader(p, as_float=False)) for p in paths]
         base_meta = readers[0].meta
+        est_counts = [c for c in (estimate_total_frames(r.meta) for r in readers) if c is not None]
+        total_frames = min(est_counts) if est_counts else None
+        if progress_callback is not None:
+            progress_callback(0, total_frames)
+
         cell_h = base_meta.height + banner_height
         cell_w = base_meta.width
         grid_h = nrows * cell_h
@@ -198,10 +206,17 @@ def render_comparison_grid_video(
                 y0, x0 = r * cell_h, c * cell_w
                 canvas[y0 : y0 + cell_h, x0 : x0 + cell_w] = panel
             writer.write_frame(canvas)
+            if progress_callback is not None:
+                done = writer.frames_written
+                total = max(total_frames, done) if total_frames is not None else None
+                progress_callback(done, total)
 
         if writer.frames_written <= 0:
             raise ValueError("No overlapping frames found across comparison videos")
+        final_frames = writer.frames_written
 
+    if progress_callback is not None:
+        progress_callback(final_frames, final_frames)
     return Path(output_path)
 
 
@@ -349,6 +364,7 @@ def render_flow_video(
     tile_size: int | str | None = "auto",
     tile_overlap: int = 64,
     scene_threshold: float | None = 0.35,
+    progress_callback: Callable[[int, int | None], None] | None = None,
 ) -> tuple[Path, Path | None]:
     """Render t->0 HSV optical flow (and optional occlusion mask) for flow-capable models (IFNet)."""
     if not getattr(model, "supports_flow", False):
@@ -377,6 +393,10 @@ def render_flow_video(
         with contextlib.ExitStack() as stack:
             reader = stack.enter_context(VideoFrameReader(input_video, as_float=True))
             meta = reader.meta
+            total_intervals = estimate_total_intervals(meta)
+            intervals_done = 0
+            if progress_callback is not None:
+                progress_callback(0, total_intervals)
             fps_out = (
                 float(output_fps)
                 if output_fps is not None and float(output_fps) > 0.0
@@ -435,6 +455,14 @@ def render_flow_video(
                         _write_interval_frames(fw, [black] * n_slots, sync_4x=sync_4x)
                         if mw is not None:
                             _write_interval_frames(mw, [neutral_mask] * n_slots, sync_4x=sync_4x)
+                        intervals_done += 1
+                        if progress_callback is not None:
+                            total = (
+                                max(total_intervals, intervals_done)
+                                if total_intervals is not None
+                                else None
+                            )
+                            progress_callback(intervals_done, total)
                         continue
 
                     flows, masks = _predict_flows_and_masks(
@@ -469,12 +497,24 @@ def render_flow_video(
                         else:
                             mask_rgb_list = [neutral_mask] * len(flow_rgb_list)
                         _write_interval_frames(mw, mask_rgb_list, sync_4x=sync_4x)
+
+                    intervals_done += 1
+                    if progress_callback is not None:
+                        total = (
+                            max(total_intervals, intervals_done)
+                            if total_intervals is not None
+                            else None
+                        )
+                        progress_callback(intervals_done, total)
     finally:
         if was_training:
             model.train()
         if moved:
             model.to(orig_device)
 
+    if progress_callback is not None:
+        final_count = max(1, intervals_done)
+        progress_callback(final_count, final_count)
     return Path(out_flow_path), (Path(out_mask_path) if out_mask_path is not None else None)
 
 

@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from dfg.config import is_strict_int
 from dfg.data.dataset import HighFPSSequenceDataset, shutdown_dataloader_workers
 from dfg.engine.inferencer import (
     autocast_context,
@@ -307,6 +308,7 @@ def evaluate_checkpoint(
     *,
     manifest_path: str | Path | None = None,
     split: str = "test",
+    temporal_stride: int | None = None,
     batch_size: int | None = None,
     num_workers: int | None = None,
     max_batches: int | None = None,
@@ -316,6 +318,12 @@ def evaluate_checkpoint(
     profile_hw: tuple[int, int] = (256, 256),
 ) -> EvalMetrics:
     """Evaluate a trained checkpoint on a manifest split and profile throughput/VRAM."""
+    if temporal_stride is not None and (
+        not is_strict_int(temporal_stride) or temporal_stride < 4 or temporal_stride % 4 != 0
+    ):
+        raise ValueError(
+            f"temporal_stride must be a positive multiple of 4, got {temporal_stride!r}"
+        )
     dev = resolve_device(device)
     model: BaseFrameGenerator | None = None
     loader: DataLoader[Any] | None = None
@@ -324,12 +332,13 @@ def evaluate_checkpoint(
     try:
         model, cfg = load_model_from_checkpoint(checkpoint_path, device=dev)
         dtype = resolve_amp_dtype(cfg.train.amp_dtype, dev)
+        eff_stride = temporal_stride if temporal_stride is not None else cfg.data.temporal_stride
 
         ds = HighFPSSequenceDataset(
             manifest_path=manifest_path if manifest_path is not None else cfg.data.manifest_path,
             split=split,
             context_frames=cfg.model.context_frames,
-            temporal_stride=cfg.data.temporal_stride,
+            temporal_stride=eff_stride,
             patch_size=patch_size,
             augment=False,
             align_bounds_to_k4=True,

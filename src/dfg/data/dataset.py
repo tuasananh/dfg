@@ -225,6 +225,17 @@ class HighFPSSequenceDataset(Dataset[dict[str, Any]]):
             if float(torch.rand(()).item()) < 0.5:
                 anchor_imgs = list(reversed(anchor_imgs))
                 target_imgs = list(reversed(target_imgs))
+            if anchor_imgs[0].shape[0] == anchor_imgs[0].shape[1]:
+                k_rot = int(torch.randint(0, 4, ()).item()) % 4
+                if k_rot > 0:
+                    anchor_imgs = [
+                        np.ascontiguousarray(np.rot90(img, k=k_rot, axes=(0, 1)))
+                        for img in anchor_imgs
+                    ]
+                    target_imgs = [
+                        np.ascontiguousarray(np.rot90(img, k=k_rot, axes=(0, 1)))
+                        for img in target_imgs
+                    ]
 
         anchors_tensor = torch.from_numpy(
             np.stack([np.transpose(img, (2, 0, 1)) for img in anchor_imgs], axis=0)

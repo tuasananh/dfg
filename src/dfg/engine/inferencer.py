@@ -6,7 +6,7 @@ import contextlib
 import gc
 import math
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ import torch
 from dfg.config import ExperimentConfig
 from dfg.models import build_model
 from dfg.models.base import BaseFrameGenerator, get_model_device, pad_to_multiple, unpad
-from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter
+from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter, VideoMetadata
 
 
 @dataclass(frozen=True)
@@ -123,11 +123,28 @@ def resolve_effective_tile_size(
     height: int,
     width: int,
 ) -> int | None:
-    """Resolve explicit or `'auto'` spatial tile size (`768px` when max dim > `960px`)."""
+    """Resolve explicit or `'auto'` spatial tile size (`768px` above 1080p)."""
     if tile_size == "auto":
-        return 768 if max(height, width) > 960 else None
+        return 768 if (max(height, width) > 1920 or min(height, width) > 1088) else None
     assert not isinstance(tile_size, str)
     return tile_size
+
+
+def estimate_total_frames(meta: VideoMetadata) -> int | None:
+    """Estimate total input frame count from probed video metadata."""
+    if meta.nb_frames is not None and meta.nb_frames > 0:
+        return int(meta.nb_frames)
+    if meta.duration_sec is not None and meta.duration_sec > 0.0 and meta.fps > 0.0:
+        return max(1, int(round(meta.duration_sec * meta.fps)))
+    return None
+
+
+def estimate_total_intervals(meta: VideoMetadata) -> int | None:
+    """Estimate total inter-frame intervals (`max(1, N - 1)`) from probed video metadata."""
+    n_frames = estimate_total_frames(meta)
+    if n_frames is None:
+        return None
+    return max(1, n_frames - 1)
 
 
 def discover_run_checkpoints(runs_dir: str | Path) -> list[Path]:
@@ -517,14 +534,25 @@ class VideoSlowMoInferencer:
         eff_tile_size = self._resolve_tile_size(height, width)
         tiles = compute_tile_grid(height, width, tile_size=eff_tile_size, overlap=self.tile_overlap)
 
+        def _run_untiled() -> torch.Tensor:
+            batch_anchors = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
+            padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
+            with autocast_context(self.device, self.amp_dtype):
+                out = self.model.predict_interval(padded).frames
+            return unpad(out, orig_hw)[0].float().clamp(0.0, 1.0).cpu()
+
         with torch.inference_mode():
             if len(tiles) == 1 and tiles[0] == (0, height, 0, width):
-                batch_anchors = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
-                padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
-                with autocast_context(self.device, self.amp_dtype):
-                    out = self.model.predict_interval(padded).frames
-                cropped = unpad(out, orig_hw)[0].float().clamp(0.0, 1.0).cpu()
-                return cropped, False
+                try:
+                    return _run_untiled(), False
+                except torch.OutOfMemoryError:
+                    if self.tile_size != "auto" or max(height, width) <= 768:
+                        raise
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    tiles = compute_tile_grid(
+                        height, width, tile_size=768, overlap=self.tile_overlap
+                    )
 
             accum = torch.zeros(3, 3, height, width, dtype=torch.float32, device=self.device)
             weight_sum = torch.zeros(1, 1, height, width, dtype=torch.float32, device=self.device)
@@ -557,11 +585,14 @@ class VideoSlowMoInferencer:
         frames: Iterable[np.ndarray | torch.Tensor],
         *,
         stats: dict[str, int] | None = None,
+        progress_callback: Callable[[int, int | None], None] | None = None,
+        total_intervals: int | None = None,
     ) -> Iterator[np.ndarray]:
         """Yield 4*N - 3 RGB uint8 frames streaming over an arbitrary frame iterable."""
         stats_dict = stats if stats is not None else {}
         stats_dict["output_frames"] = 0
         stats_dict["scene_cuts"] = 0
+        stats_dict["intervals_done"] = 0
 
         for anchor_frame, interval_anchors in iter_context_windows(
             frames,
@@ -576,6 +607,11 @@ class VideoSlowMoInferencer:
             interp_3, cut = self.interpolate_interval(interval_anchors)
             if cut:
                 stats_dict["scene_cuts"] += 1
+            stats_dict["intervals_done"] += 1
+            if progress_callback is not None:
+                done = stats_dict["intervals_done"]
+                total = max(total_intervals, done) if total_intervals is not None else None
+                progress_callback(done, total)
             for idx in range(3):
                 yield _chw_float_to_uint8_hwc(interp_3[idx])
                 stats_dict["output_frames"] += 1
@@ -589,6 +625,7 @@ class VideoSlowMoInferencer:
         crf: int = 18,
         codec: str = "libx264",
         slow_audio: bool = False,
+        progress_callback: Callable[[int, int | None], None] | None = None,
     ) -> InterpolationResult:
         """Stream an input video file through 4x slow-motion interpolation and encode MP4 output."""
         if self.device.type == "cuda":
@@ -608,6 +645,9 @@ class VideoSlowMoInferencer:
                 tile_size=eff_tile,
                 overlap=self.tile_overlap,
             )
+            total_intervals = estimate_total_intervals(meta)
+            if progress_callback is not None:
+                progress_callback(0, total_intervals)
 
             audio_tempo: float | None = None
             if slow_audio and meta.has_audio:
@@ -624,10 +664,19 @@ class VideoSlowMoInferencer:
                 audio_source=meta.path if audio_tempo is not None else None,
                 audio_tempo=audio_tempo,
             ) as writer:
-                for out_frame in self.iter_interpolated_frames(reader, stats=stats):
+                for out_frame in self.iter_interpolated_frames(
+                    reader,
+                    stats=stats,
+                    progress_callback=progress_callback,
+                    total_intervals=total_intervals,
+                ):
                     writer.write_frame(out_frame)
                 out_w = writer.encoded_width
                 out_h = writer.encoded_height
+
+        if progress_callback is not None:
+            done = max(1, stats.get("intervals_done", 0))
+            progress_callback(done, done)
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
