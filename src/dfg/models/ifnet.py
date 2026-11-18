@@ -76,20 +76,19 @@ class ContextEncoder(nn.Module):
 
 
 class IFBlock(nn.Module):
-    """Native-scale feature-aware optical flow and occlusion mask refinement block."""
+    """RIFE-style 4x internally downsampled feature-aware flow and mask refinement block."""
 
     def __init__(
         self,
         in_ch: int,
         mid_ch: int,
         dilations: tuple[int, ...],
-        down_factor: int = 1,
     ) -> None:
         super().__init__()
-        self.down_factor = down_factor
-        self.stem = nn.Sequential(
-            _conv_prelu(in_ch, mid_ch, 3, down_factor),
-            _conv_prelu(mid_ch, mid_ch, 3, 1),
+        half_ch = max(8, mid_ch // 2)
+        self.down = nn.Sequential(
+            _conv_prelu(in_ch, half_ch, 3, 2),
+            _conv_prelu(half_ch, mid_ch, 3, 2),
         )
         self.blocks = nn.ModuleList(
             [
@@ -102,15 +101,10 @@ class IFBlock(nn.Module):
             ]
         )
         self.act = nn.PReLU(mid_ch)
-        self.up_head = nn.Sequential(
-            _conv_prelu(mid_ch, mid_ch // 2, 3, 1),
-            nn.Conv2d(mid_ch // 2, 5, kernel_size=3, padding=1),
-        )
-        out_conv = self.up_head[-1]
-        assert isinstance(out_conv, nn.Conv2d)
-        nn.init.normal_(out_conv.weight, std=1e-3)
-        if out_conv.bias is not None:
-            nn.init.zeros_(out_conv.bias)
+        self.up_head = nn.ConvTranspose2d(mid_ch, 5, kernel_size=4, stride=4, padding=0)
+        nn.init.normal_(self.up_head.weight, std=1e-3)
+        if self.up_head.bias is not None:
+            nn.init.zeros_(self.up_head.bias)
 
     def forward(
         self,
@@ -118,18 +112,14 @@ class IFBlock(nn.Module):
         prev_flow: torch.Tensor | None,
         prev_mask_res: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        feat = self.stem(x_in)
+        feat = self.down(x_in)
         del x_in
         for blk in self.blocks:
             feat = self.act(feat + blk(feat))
-        if self.down_factor > 1:
-            feat = F.interpolate(
-                feat, scale_factor=float(self.down_factor), mode="bilinear", align_corners=False
-            )
         # Accumulate coarse-to-fine flow and mask residuals in float32 across scales.
         delta = self.up_head(feat).float()
         del feat
-        delta_flow, delta_mask = delta[:, :4], delta[:, 4:5]
+        delta_flow, delta_mask = delta[:, :4] * 4.0, delta[:, 4:5]
         flow = delta_flow if prev_flow is None else (prev_flow.float() + delta_flow)
         mask_res = delta_mask if prev_mask_res is None else (prev_mask_res.float() + delta_mask)
         return flow, mask_res
@@ -262,25 +252,21 @@ class IFNet(BaseFrameGenerator):
                     in_ch=6 + c3 * 2 + 1 + o3,
                     mid_ch=mid_s8,
                     dilations=(1, 2, 2, 1),
-                    down_factor=1,
                 ),
                 IFBlock(
                     in_ch=12 + c2 * 2 + 6 + o2,
                     mid_ch=mid_s4,
                     dilations=(1, 2, 2, 1),
-                    down_factor=1,
                 ),
                 IFBlock(
                     in_ch=12 + c1 * 2 + 6 + o1,
                     mid_ch=mid_s2,
                     dilations=(1, 2, 1),
-                    down_factor=1,
                 ),
                 IFBlock(
                     in_ch=12 + c0 * 2 + 6 + o0,
                     mid_ch=mid_s1,
                     dilations=(1, 1),
-                    down_factor=2,
                 ),
             ]
         )

@@ -34,28 +34,39 @@ def _extrapolate_outer_flows(flow: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 
 
 class _FlowMaskHead(nn.Module):
-    """Predict 4-channel bidirectional flow [F_{t->0}, F_{t->1}] and 1-channel mask residual."""
+    """RIFE-style 4x internally downsampled residual head predicting (flow[4], mask_res[1])."""
 
-    def __init__(self, in_ch: int, hidden_ch: int) -> None:
+    def __init__(self, in_ch: int, hidden_ch: int, num_res: int = 2) -> None:
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(in_ch, hidden_ch, kernel_size=1),
-            nn.GELU(),
-            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(hidden_ch, 5, kernel_size=3, padding=1),
+        mid_ch = max(8, hidden_ch // 2)
+        self.down = nn.Sequential(
+            nn.Conv2d(in_ch, mid_ch, kernel_size=3, stride=2, padding=1),
+            nn.PReLU(mid_ch),
+            nn.Conv2d(mid_ch, hidden_ch, kernel_size=3, stride=2, padding=1),
+            nn.PReLU(hidden_ch),
         )
-        out_conv = self.net[-1]
-        assert isinstance(out_conv, nn.Conv2d)
-        nn.init.normal_(out_conv.weight, std=1e-3)
-        if out_conv.bias is not None:
-            nn.init.zeros_(out_conv.bias)
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, stride=1, padding=1),
+                    nn.PReLU(hidden_ch),
+                    nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, stride=1, padding=1),
+                )
+                for _ in range(num_res)
+            ]
+        )
+        self.act = nn.PReLU(hidden_ch)
+        self.up_head = nn.ConvTranspose2d(hidden_ch, 5, kernel_size=4, stride=4, padding=0)
+        nn.init.normal_(self.up_head.weight, std=1e-3)
+        if self.up_head.bias is not None:
+            nn.init.zeros_(self.up_head.bias)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        out = self.net(x).float()
-        return out[:, :4], out[:, 4:5]
+        feat = self.down(x)
+        for blk in self.blocks:
+            feat = self.act(feat + blk(feat))
+        out = self.up_head(feat).float()
+        return out[:, :4] * 4.0, out[:, 4:5]
 
 
 def _window_partition(x: torch.Tensor, window_size: int) -> torch.Tensor:
@@ -369,9 +380,9 @@ class EMAVFINet(BaseFrameGenerator):
             self.outer_proj_s1 = None
 
         # Coarse-to-fine optical flow & occlusion mask residual heads at H/8, H/4, H/2.
-        self.flow_head_s3 = _FlowMaskHead(c3 * 3 + 1 + o3, hidden_ch=c * 4)
+        self.flow_head_s3 = _FlowMaskHead(c3 * 3 + 1 + o3, hidden_ch=c * 3)
         self.dec_s2 = _conv_gelu_stage(c3 + c2, c2, stride=1)
-        self.flow_head_s2 = _FlowMaskHead(c2 * 3 + 5 + o2, hidden_ch=c * 3)
+        self.flow_head_s2 = _FlowMaskHead(c2 * 3 + 5 + o2, hidden_ch=max(16, (c * 5) // 2))
         self.dec_s1 = _conv_gelu_stage(c2 + c1 * 2 + 5 + o1, c1, stride=1)
         self.flow_head_s1 = _FlowMaskHead(c1 * 3 + 5, hidden_ch=c * 2)
 

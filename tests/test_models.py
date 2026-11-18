@@ -302,3 +302,48 @@ def test_estimate_macs_all_archs_and_cross_device() -> None:
         macs_gpu = estimate_macs(m_cpu, height=64, width=64, device=torch.device("cuda"))
         assert macs_gpu > 0
         assert next(m_cpu.parameters()).device.type == "cpu"
+
+
+def test_ifnet_and_emavfi_coarse_flow_head_downsampling_and_scale() -> None:
+    """Verify 4x stride-2 flow heads reach H/32 and maintain 8.5M-12.0M capacity parity."""
+    for arch in ("flavr", "ifnet", "emavfi"):
+        for k in (2, 4):
+            model = build_model(arch, context_frames=k)
+            params = count_parameters(model)
+            assert 8_500_000 <= params <= 12_000_000, f"{arch} K={k} params={params}"
+
+    anchors = torch.rand(1, 4, 3, 256, 256)
+    for arch, heads_fn in (
+        ("ifnet", lambda m: list(m.blocks)),
+        ("emavfi", lambda m: [m.flow_head_s3, m.flow_head_s2, m.flow_head_s1]),
+    ):
+        model = build_model(arch, context_frames=4).eval()
+        heads = heads_fn(model)
+        assert heads
+        for head in heads:
+            stride2_convs = [
+                mod
+                for mod in head.down.modules()
+                if isinstance(mod, torch.nn.Conv2d) and mod.stride == (2, 2)
+            ]
+            assert len(stride2_convs) == 2
+            assert isinstance(head.up_head, torch.nn.ConvTranspose2d)
+            assert head.up_head.kernel_size == (4, 4)
+            assert head.up_head.stride == (4, 4)
+
+        seen_hw: list[tuple[int, int]] = []
+        hook = (
+            heads[0]
+            .blocks[0]
+            .register_forward_hook(
+                lambda _mod, inp, _out, hw=seen_hw: hw.append(
+                    (int(inp[0].shape[-2]), int(inp[0].shape[-1]))
+                )
+            )
+        )
+        try:
+            with torch.no_grad():
+                _ = model.predict_at_t(anchors, 0.5)
+        finally:
+            hook.remove()
+        assert seen_hw == [(256 // 32, 256 // 32)]
