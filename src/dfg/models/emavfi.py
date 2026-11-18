@@ -358,33 +358,32 @@ class EMAVFINet(BaseFrameGenerator):
             ]
         )
 
-        # Outer-frame temporal projections for K=4 (omitted for K=2 to avoid unused params).
+        # Outer-frame temporal projection for K=4 at s1 decoder (omitted for K=2).
         if context_frames == 4:
-            o3, o2, o1 = c3 // 2, c2 // 2, c1 // 2
-            self.outer_proj_s3: nn.Module | None = nn.Sequential(
-                nn.Conv2d(c3 * 2, o3, kernel_size=1),
-                nn.GELU(),
-            )
-            self.outer_proj_s2: nn.Module | None = nn.Sequential(
-                nn.Conv2d(c2 * 2, o2, kernel_size=1),
-                nn.GELU(),
-            )
+            o1 = c1 // 2
             self.outer_proj_s1: nn.Module | None = nn.Sequential(
                 nn.Conv2d(c1 * 2, o1, kernel_size=1),
                 nn.GELU(),
             )
         else:
-            o3 = o2 = o1 = 0
-            self.outer_proj_s3 = None
-            self.outer_proj_s2 = None
+            o1 = 0
             self.outer_proj_s1 = None
 
+        # Normalized compact Transformer motion cues so RGB flow estimation is never drowned out.
+        cue3 = max(8, c // 2)
+        cue2 = max(8, c // 3)
+        self.q3_cue = nn.Sequential(nn.GroupNorm(1, c3), nn.Conv2d(c3, cue3, kernel_size=1))
+        self.q2_cue = nn.Sequential(nn.GroupNorm(1, c2), nn.Conv2d(c2, cue2, kernel_size=1))
+
+        in_s3_rgb = 13 if context_frames == 4 else 7
+        in_ref_rgb = 24 if context_frames == 4 else 18
+
         # Coarse-to-fine optical flow & occlusion mask residual heads at H/8, H/4, H/2.
-        self.flow_head_s3 = _FlowMaskHead(c3 * 3 + 1 + o3, hidden_ch=c * 3)
+        self.flow_head_s3 = _FlowMaskHead(in_s3_rgb + cue3, hidden_ch=c * 4)
         self.dec_s2 = _conv_gelu_stage(c3 + c2, c2, stride=1)
-        self.flow_head_s2 = _FlowMaskHead(c2 * 3 + 5 + o2, hidden_ch=max(16, (c * 5) // 2))
+        self.flow_head_s2 = _FlowMaskHead(in_ref_rgb + cue2, hidden_ch=c * 3)
         self.dec_s1 = _conv_gelu_stage(c2 + c1 * 2 + 5 + o1, c1, stride=1)
-        self.flow_head_s1 = _FlowMaskHead(c1 * 3 + 5, hidden_ch=c * 2)
+        self.flow_head_s1 = _FlowMaskHead(in_ref_rgb, hidden_ch=c * 2)
 
         # Full-resolution synthesis decoder outputting [delta_rgb (3), res_gate_logit (1)].
         s0_in_ch = c1 + c0 * 2 + 17 + (6 if context_frames == 4 else 0)
@@ -467,12 +466,32 @@ class EMAVFINet(BaseFrameGenerator):
         for blk in self.attn_s3:
             q3 = blk(q3, f3_k, t_emb)
 
-        # H/8 flow & mask residual estimation.
-        fh3_parts = [q3, f3_0, f3_1, w_t.expand(b, 1, q3.shape[-2], q3.shape[-1])]
-        if self.outer_proj_s3 is not None:
-            fh3_parts.append(self.outer_proj_s3(torch.cat((f3_k[:, 0], f3_k[:, 3]), dim=1)))
+        i0, i1 = extract_central_pair(padded_anchors)
+        i0_s2 = F.interpolate(i0, scale_factor=0.5, mode="bilinear", align_corners=False)
+        i1_s2 = F.interpolate(i1, scale_factor=0.5, mode="bilinear", align_corners=False)
+        i0_s4 = F.interpolate(i0_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
+        i1_s4 = F.interpolate(i1_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
+        i0_s8 = F.interpolate(i0_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
+        i1_s8 = F.interpolate(i1_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
+
+        if self.context_frames == 4:
+            im1, i2 = padded_anchors[:, 0], padded_anchors[:, 3]
+            im1_s2 = F.interpolate(im1, scale_factor=0.5, mode="bilinear", align_corners=False)
+            i2_s2 = F.interpolate(i2, scale_factor=0.5, mode="bilinear", align_corners=False)
+            im1_s4 = F.interpolate(im1_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
+            i2_s4 = F.interpolate(i2_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
+            im1_s8 = F.interpolate(im1_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
+            i2_s8 = F.interpolate(i2_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
+        else:
+            im1 = i2 = im1_s2 = i2_s2 = im1_s4 = i2_s4 = im1_s8 = i2_s8 = None
+
+        # H/8 flow & mask residual estimation using clean RGB + normalized Transformer cue.
+        fh3_parts = [i0_s8, i1_s8]
+        if im1_s8 is not None and i2_s8 is not None:
+            fh3_parts.extend((im1_s8, i2_s8))
+        fh3_parts.extend((w_t.expand(b, 1, q3.shape[-2], q3.shape[-1]), self.q3_cue(q3)))
         fh3_in = torch.cat(fh3_parts, dim=1)
-        del fh3_parts
+        del fh3_parts, i0_s8, i1_s8, im1_s8, i2_s8
         flow_3, mask_res_3 = self.flow_head_s3(fh3_in)
         del fh3_in
 
@@ -488,17 +507,29 @@ class EMAVFINet(BaseFrameGenerator):
         wf2_0, wf2_1 = extract_central_pair(wf2_k)
         mask_2_init = torch.sigmoid(base_logit + mask_res_2_init).to(dtype=dtype)
         q2 = mask_2_init * wf2_0 + (1.0 - mask_2_init) * wf2_1
-        del mask_2_init
+        del mask_2_init, wf2_0, wf2_1
 
         for blk in self.attn_s2:
             q2 = blk(q2, wf2_k, t_emb)
-
-        fh2_parts = [q2, wf2_0, wf2_1, flow_2_init.to(dtype=dtype), mask_res_2_init.to(dtype=dtype)]
-        if self.outer_proj_s2 is not None:
-            fh2_parts.append(self.outer_proj_s2(torch.cat((wf2_k[:, 0], wf2_k[:, 3]), dim=1)))
         del wf2_k
+
+        w0_s4 = backward_warp(i0_s4, flow_2_init[:, :2])
+        w1_s4 = backward_warp(i1_s4, flow_2_init[:, 2:4])
+        fh2_parts = [i0_s4, i1_s4, w0_s4, w1_s4]
+        if im1_s4 is not None and i2_s4 is not None:
+            fm1_s4, fp2_s4 = _extrapolate_outer_flows(flow_2_init)
+            fh2_parts.extend((backward_warp(im1_s4, fm1_s4), backward_warp(i2_s4, fp2_s4)))
+            del fm1_s4, fp2_s4
+        fh2_parts.extend(
+            (
+                w_t.expand(b, 1, q2.shape[-2], q2.shape[-1]),
+                flow_2_init.to(dtype=dtype),
+                mask_res_2_init.to(dtype=dtype),
+                self.q2_cue(q2),
+            )
+        )
         fh2_in = torch.cat(fh2_parts, dim=1)
-        del fh2_parts
+        del fh2_parts, w0_s4, w1_s4, i0_s4, i1_s4, im1_s4, i2_s4
         dflow_2, dmask_2 = self.flow_head_s2(fh2_in)
         del fh2_in
         flow_2 = flow_2_init + dflow_2
@@ -531,17 +562,28 @@ class EMAVFINet(BaseFrameGenerator):
         ]
         if self.outer_proj_s1 is not None:
             d1_parts.append(self.outer_proj_s1(torch.cat((wf1_k[:, 0], wf1_k[:, 3]), dim=1)))
-        del wf1_k
+        del wf1_k, wf1_0, wf1_1
         d1_in = torch.cat(d1_parts, dim=1)
         del d1_parts, d2_up
         d1 = self.dec_s1(d1_in)
         del d1_in
 
-        fh1_in = torch.cat(
-            (d1, wf1_0, wf1_1, flow_1_init.to(dtype=dtype), mask_res_1_init.to(dtype=dtype)),
-            dim=1,
+        w0_s2 = backward_warp(i0_s2, flow_1_init[:, :2])
+        w1_s2 = backward_warp(i1_s2, flow_1_init[:, 2:4])
+        fh1_parts = [i0_s2, i1_s2, w0_s2, w1_s2]
+        if im1_s2 is not None and i2_s2 is not None:
+            fm1_s2, fp2_s2 = _extrapolate_outer_flows(flow_1_init)
+            fh1_parts.extend((backward_warp(im1_s2, fm1_s2), backward_warp(i2_s2, fp2_s2)))
+            del fm1_s2, fp2_s2
+        fh1_parts.extend(
+            (
+                w_t.expand(b, 1, d1.shape[-2], d1.shape[-1]),
+                flow_1_init.to(dtype=dtype),
+                mask_res_1_init.to(dtype=dtype),
+            )
         )
-        del wf1_0, wf1_1
+        fh1_in = torch.cat(fh1_parts, dim=1)
+        del fh1_parts, w0_s2, w1_s2, i0_s2, i1_s2, im1_s2, i2_s2
         dflow_1, dmask_1 = self.flow_head_s1(fh1_in)
         del fh1_in
         flow_1 = flow_1_init + dflow_1
@@ -553,7 +595,6 @@ class EMAVFINet(BaseFrameGenerator):
         mask_res = F.interpolate(mask_res_1, scale_factor=2.0, mode="bilinear", align_corners=False)
         del flow_1, mask_res_1
 
-        i0, i1 = extract_central_pair(padded_anchors)
         f0_0, f0_1 = extract_central_pair(f0_k)
 
         w0 = backward_warp(torch.cat((i0, f0_0), dim=1), flow[:, :2])

@@ -226,7 +226,6 @@ class IFNet(BaseFrameGenerator):
         if context_frames == 4:
             outer_dims = (c0 // 2, c1 // 2, c2 // 2, c3 // 2)
             o0, o1, o2, o3 = outer_dims
-            self.outer_proj3: nn.Module | None = _conv_prelu(c3 * 2, o3, 1, 1)
             self.outer_proj2: nn.Module | None = _conv_prelu(6 + c2 * 2, o2, 1, 1)
             self.outer_proj1: nn.Module | None = _conv_prelu(6 + c1 * 2, o1, 1, 1)
             self.outer_proj0: nn.Module | None = _conv_prelu(6 + c0 * 2, o0, 1, 1)
@@ -234,37 +233,39 @@ class IFNet(BaseFrameGenerator):
         else:
             outer_dims = (0, 0, 0, 0)
             o0 = o1 = o2 = o3 = 0
-            self.outer_proj3 = None
             self.outer_proj2 = None
             self.outer_proj1 = None
             self.outer_proj0 = None
             self.outer_proj_u3 = None
         self._outer_dims = outer_dims
 
-        mid_s8 = max(16, ((c * 9 // 2) // 8) * 8)
-        mid_s4 = max(16, c * 4)
-        mid_s2 = max(16, ((c * 9 // 4) // 8) * 8)
-        mid_s1 = max(16, c * 2)
+        # Pure-RGB flow inputs prevent unnormalized CNN features from diluting pixel motion cues.
+        in_s8 = 13 if context_frames == 4 else 7
+        in_refine = 24 if context_frames == 4 else 18
+        mid_s8 = max(16, c * 6)
+        mid_s4 = max(16, c * 5)
+        mid_s2 = max(16, (c * 15) // 4)
+        mid_s1 = max(16, (c * 5) // 2)
 
         self.blocks = nn.ModuleList(
             [
                 IFBlock(
-                    in_ch=6 + c3 * 2 + 1 + o3,
+                    in_ch=in_s8,
                     mid_ch=mid_s8,
                     dilations=(1, 2, 2, 1),
                 ),
                 IFBlock(
-                    in_ch=12 + c2 * 2 + 6 + o2,
+                    in_ch=in_refine,
                     mid_ch=mid_s4,
                     dilations=(1, 2, 2, 1),
                 ),
                 IFBlock(
-                    in_ch=12 + c1 * 2 + 6 + o1,
+                    in_ch=in_refine,
                     mid_ch=mid_s2,
                     dilations=(1, 2, 1),
                 ),
                 IFBlock(
-                    in_ch=12 + c0 * 2 + 6 + o0,
+                    in_ch=in_refine,
                     mid_ch=mid_s1,
                     dilations=(1, 1),
                 ),
@@ -279,7 +280,7 @@ class IFNet(BaseFrameGenerator):
 
     def encode_context(
         self, padded_anchors: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Extract multi-scale ContextEncoder pyramids across all K anchor frames once."""
         self._validate_padded_anchors(padded_anchors)
         b, k, c, h, w = padded_anchors.shape
@@ -289,18 +290,14 @@ class IFNet(BaseFrameGenerator):
         f1_k = f1.reshape(b, k, -1, h // 2, w // 2)
         f2_k = f2.reshape(b, k, -1, h // 4, w // 4)
         f3_k = f3.reshape(b, k, -1, h // 8, w // 8)
-
-        outer_s3: torch.Tensor | None = None
-        if self.outer_proj3 is not None:
-            outer_s3 = self.outer_proj3(torch.cat((f3_k[:, 0], f3_k[:, 3]), dim=1))
-        return f0_k, f1_k, f2_k, f3_k, outer_s3
+        return f0_k, f1_k, f2_k, f3_k
 
     def _validate_cached_context(
         self, cached_context: Any, padded_anchors: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if not isinstance(cached_context, tuple) or len(cached_context) != 5:
-            raise ValueError("Invalid IFNet cached_context: expected 5-tuple")
-        f0_k, f1_k, f2_k, f3_k, outer_s3 = cached_context
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not isinstance(cached_context, tuple) or len(cached_context) != 4:
+            raise ValueError("Invalid IFNet cached_context: expected 4-tuple")
+        f0_k, f1_k, f2_k, f3_k = cached_context
         b, k, _, h, w = padded_anchors.shape
         c0, c1, c2, c3 = self._feat_dims
         expected_shapes = (
@@ -318,17 +315,7 @@ class IFNet(BaseFrameGenerator):
                 raise ValueError(
                     f"Invalid IFNet cached_context tensor; expected {exp} on {padded_anchors.device}"
                 )
-        if k == 4:
-            o3 = self._outer_dims[3]
-            if (
-                not isinstance(outer_s3, torch.Tensor)
-                or outer_s3.shape != (b, o3, h // 8, w // 8)
-                or outer_s3.device != padded_anchors.device
-            ):
-                raise ValueError("Invalid IFNet cached_context outer_s3 for K=4")
-        elif outer_s3 is not None:
-            raise ValueError("Invalid IFNet cached_context: outer_s3 must be None for K=2")
-        return f0_k, f1_k, f2_k, f3_k, outer_s3
+        return f0_k, f1_k, f2_k, f3_k
 
     def _warp_outer_with_rgb(
         self,
@@ -352,7 +339,7 @@ class IFNet(BaseFrameGenerator):
         t: torch.Tensor,
         cached_context: Any = None,
     ) -> ModelOutput:
-        f0_k, f1_k, f2_k, f3_k, outer_s3 = (
+        f0_k, f1_k, f2_k, f3_k = (
             self._validate_cached_context(cached_context, padded_anchors)
             if cached_context is not None
             else self.encode_context(padded_anchors)
@@ -380,44 +367,45 @@ class IFNet(BaseFrameGenerator):
             i2_s2 = F.interpolate(i2, scale_factor=0.5, mode="bilinear", align_corners=False)
             im1_s4 = F.interpolate(im1_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
             i2_s4 = F.interpolate(i2_s2, scale_factor=0.5, mode="bilinear", align_corners=False)
+            im1_s8 = F.interpolate(im1_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
+            i2_s8 = F.interpolate(i2_s4, scale_factor=0.5, mode="bilinear", align_corners=False)
         else:
-            im1 = i2 = im1_s2 = i2_s2 = im1_s4 = i2_s4 = None
+            im1 = i2 = im1_s2 = i2_s2 = im1_s4 = i2_s4 = im1_s8 = i2_s8 = None
 
         t_col = t.to(device=device, dtype=dtype).view(b, 1, 1, 1)
 
-        # Scale 8 (H/8): initial flow & mask residual.
-        s8_parts = [i0_s8, i1_s8, feat3_0, feat3_1, t_col.expand(b, 1, h // 8, w // 8)]
-        if outer_s3 is not None:
-            s8_parts.append(outer_s3)
+        # Scale 8 (H/8 -> H/32 internally): initial RGB flow & mask residual.
+        s8_parts = [i0_s8, i1_s8]
+        if im1_s8 is not None and i2_s8 is not None:
+            s8_parts.extend((im1_s8, i2_s8))
+        s8_parts.append(t_col.expand(b, 1, h // 8, w // 8))
         flow, mask_res = self.blocks[0](torch.cat(s8_parts, dim=1), None, None)
-        del s8_parts, i0_s8, i1_s8
+        del s8_parts, i0_s8, i1_s8, im1_s8, i2_s8
 
-        # Scale 4, 2, 1 native-resolution feature-aware refinement.
+        # Scale 4, 2, 1 pure-RGB coarse-to-fine flow refinement.
         scale_specs = (
-            (self.blocks[1], i0_s4, i1_s4, feat2_0, feat2_1, im1_s4, i2_s4, f2_k, self.outer_proj2),
-            (self.blocks[2], i0_s2, i1_s2, feat1_0, feat1_1, im1_s2, i2_s2, f1_k, self.outer_proj1),
-            (self.blocks[3], i0, i1, feat0_0, feat0_1, im1, i2, f0_k, self.outer_proj0),
+            (self.blocks[1], i0_s4, i1_s4, im1_s4, i2_s4),
+            (self.blocks[2], i0_s2, i1_s2, im1_s2, i2_s2),
+            (self.blocks[3], i0, i1, im1, i2),
         )
-        for blk, ci0, ci1, cf0, cf1, cm1, cp2, cf_k, o_proj in scale_specs:
+        for blk, ci0, ci1, cm1, cp2 in scale_specs:
             flow = F.interpolate(flow, scale_factor=2.0, mode="bilinear", align_corners=False) * 2.0
             mask_res = F.interpolate(
                 mask_res, scale_factor=2.0, mode="bilinear", align_corners=False
             )
-            w0 = backward_warp(torch.cat((ci0, cf0), dim=1), flow[:, :2])
-            w1 = backward_warp(torch.cat((ci1, cf1), dim=1), flow[:, 2:4])
-            parts = [
-                ci0,
-                ci1,
-                w0,
-                w1,
-                t_col.expand(b, 1, ci0.shape[-2], ci0.shape[-1]),
-                flow.to(dtype=dtype),
-                mask_res.to(dtype=dtype),
-            ]
-            if o_proj is not None and cm1 is not None and cp2 is not None:
-                parts.append(
-                    self._warp_outer_with_rgb(cm1, cf_k[:, 0], cp2, cf_k[:, 3], flow, o_proj)
+            w0, w1 = _warp_pair(ci0, ci1, flow)
+            parts = [ci0, ci1, w0, w1]
+            if cm1 is not None and cp2 is not None:
+                fm1, fp2 = _extrapolate_outer_flows(flow)
+                parts.extend((backward_warp(cm1, fm1), backward_warp(cp2, fp2)))
+                del fm1, fp2
+            parts.extend(
+                (
+                    t_col.expand(b, 1, ci0.shape[-2], ci0.shape[-1]),
+                    flow.to(dtype=dtype),
+                    mask_res.to(dtype=dtype),
                 )
+            )
             stage_in = torch.cat(parts, dim=1)
             del parts, w0, w1
             flow, mask_res = blk(stage_in, flow, mask_res)
