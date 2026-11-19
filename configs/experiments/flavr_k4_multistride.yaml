@@ -1,0 +1,24 @@
+_base_: ../base.yaml
+name: flavr_k4_multistride
+
+model:
+  arch: flavr
+  context_frames: 4
+
+data:
+  manifest_path: data/adobe240/manifest.json
+  patch_size: 384
+  temporal_stride: 4
+  temporal_strides: [4, 8, 12, 16]
+
+loss:
+  perceptual_weight: 0.12
+
+train:
+  epochs: 15
+  batch_size: 2
+  grad_accum_steps: 4
+  max_train_batches: 2000
+  max_val_batches: 250
+  train_all_timesteps: false
+  output_dir: runs/flavr_k4_multistride
