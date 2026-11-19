@@ -13,10 +13,18 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from dfg.config import ExperimentConfig
 from dfg.models import build_model
-from dfg.models.base import BaseFrameGenerator, get_model_device, pad_to_multiple, unpad
+from dfg.models.base import (
+    BaseFrameGenerator,
+    backward_warp,
+    extract_central_pair,
+    get_model_device,
+    pad_to_multiple,
+    unpad,
+)
 from dfg.video.ffmpeg_io import VideoFrameReader, VideoFrameWriter, VideoMetadata
 
 
@@ -451,6 +459,71 @@ def iter_context_windows(
         pending_after = _next_validated_frame(it, ref_shape, stats_dict)
 
 
+def suppress_static_background_bleed(
+    anchors: torch.Tensor,
+    pred_frames: torch.Tensor,
+    *,
+    flows: torch.Tensor | None = None,
+    timesteps: tuple[float, float, float] = (0.25, 0.5, 0.75),
+) -> torch.Tensor:
+    """Lock genuinely stationary pixels against coarse optical-flow bleed and subpixel shimmer."""
+    squeeze_batch = pred_frames.ndim == 4
+    anc_5d = anchors.unsqueeze(0) if anchors.ndim == 4 else anchors
+    pred_5d = pred_frames.unsqueeze(0) if pred_frames.ndim == 4 else pred_frames
+    flows_5d = (flows.unsqueeze(0) if flows.ndim == 4 else flows) if flows is not None else None
+
+    if anc_5d.ndim != 5 or pred_5d.ndim != 5:
+        raise ValueError(
+            f"Expected 4D/5D anchors and pred_frames; got {tuple(anchors.shape)} and {tuple(pred_frames.shape)}"
+        )
+
+    dev = pred_5d.device
+    anc_f = anc_5d.to(device=dev, dtype=torch.float32)
+    pred_f = pred_5d.to(dtype=torch.float32)
+    b, k, c, h, w = anc_f.shape
+
+    flat = anc_f.reshape(b * k, c, h, w)
+    blurred = F.avg_pool2d(F.avg_pool2d(flat, 5, 1, 2), 5, 1, 2).reshape(b, k, c, h, w)
+    i0, i1 = extract_central_pair(anc_f)
+    b0, b1 = extract_central_pair(blurred)
+    d_center = (b0 - b1).abs().mean(dim=1, keepdim=True)
+    if k == 4:
+        d_outer = torch.maximum(
+            (blurred[:, 0] - b0).abs().mean(dim=1, keepdim=True),
+            (b1 - blurred[:, 3]).abs().mean(dim=1, keepdim=True),
+        )
+        motion = torch.maximum(d_center, 0.7 * d_outer)
+    else:
+        motion = d_center
+
+    motion = F.avg_pool2d(motion, 13, 1, 6)
+    base_static = ((0.012 - motion) / (0.012 - 0.005)).clamp(0.0, 1.0)
+
+    if flows_5d is not None:
+        flows_f = flows_5d.to(device=dev, dtype=torch.float32)
+        raw_anchor_err = F.avg_pool2d((i0 - i1).abs().mean(dim=1, keepdim=True), 7, 1, 3)
+        low_motion = ((0.022 - motion) / 0.010).clamp(0.0, 1.0)
+    else:
+        flows_f = raw_anchor_err = low_motion = None
+
+    gated_frames: list[torch.Tensor] = []
+    for ti, tv in enumerate(timesteps):
+        if flows_f is not None and raw_anchor_err is not None and low_motion is not None:
+            f_t = flows_f[:, ti]
+            w0 = backward_warp(i0, f_t[:, :2])
+            w1 = backward_warp(i1, f_t[:, 2:4])
+            warp_err = F.avg_pool2d((w0 - w1).abs().mean(dim=1, keepdim=True), 7, 1, 3)
+            warp_worse = ((warp_err - raw_anchor_err) / 0.010).clamp(0.0, 1.0)
+            s_conf = torch.maximum(base_static, warp_worse * low_motion)
+        else:
+            s_conf = base_static
+        static_ref = (1.0 - float(tv)) * i0 + float(tv) * i1
+        gated_frames.append(s_conf * static_ref + (1.0 - s_conf) * pred_f[:, ti])
+
+    out = torch.stack(gated_frames, dim=1).clamp(0.0, 1.0)
+    return out[0] if squeeze_batch else out
+
+
 class VideoSlowMoInferencer:
     """Memory-safe 4x slow-motion inferencer supporting tiling, boundaries, and scene cuts."""
 
@@ -463,6 +536,7 @@ class VideoSlowMoInferencer:
         tile_size: int | str | None = "auto",
         tile_overlap: int = 64,
         scene_threshold: float | None = 0.35,
+        static_gate: bool = True,
     ) -> None:
         if device is None:
             has_tensors = (
@@ -499,6 +573,7 @@ class VideoSlowMoInferencer:
             )
         self.tile_overlap = int(tile_overlap)
         self.scene_threshold = scene_threshold
+        self.static_gate = bool(static_gate)
 
     def _resolve_tile_size(self, height: int, width: int) -> int | None:
         return resolve_effective_tile_size(self.tile_size, height, width)
@@ -534,12 +609,21 @@ class VideoSlowMoInferencer:
         eff_tile_size = self._resolve_tile_size(height, width)
         tiles = compute_tile_grid(height, width, tile_size=eff_tile_size, overlap=self.tile_overlap)
 
+        def _apply_static_gate(
+            anchors_dev: torch.Tensor, pred_3: torch.Tensor, flows_3: torch.Tensor | None
+        ) -> torch.Tensor:
+            if not self.static_gate:
+                return pred_3
+            return suppress_static_background_bleed(anchors_dev, pred_3, flows=flows_3)
+
         def _run_untiled() -> torch.Tensor:
             batch_anchors = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
             padded, orig_hw = pad_to_multiple(batch_anchors, multiple=64)
             with autocast_context(self.device, self.amp_dtype):
-                out = self.model.predict_interval(padded).frames
-            return unpad(out, orig_hw)[0].float().clamp(0.0, 1.0).cpu()
+                out = self.model.predict_interval(padded)
+            pred_3 = unpad(out.frames, orig_hw)[0].float().clamp(0.0, 1.0)
+            flows_3 = unpad(out.flows, orig_hw)[0].float() if out.flows is not None else None
+            return _apply_static_gate(batch_anchors, pred_3, flows_3).cpu()
 
         with torch.inference_mode():
             if len(tiles) == 1 and tiles[0] == (0, height, 0, width):
@@ -555,6 +639,7 @@ class VideoSlowMoInferencer:
                     )
 
             accum = torch.zeros(3, 3, height, width, dtype=torch.float32, device=self.device)
+            flow_accum: torch.Tensor | None = None
             weight_sum = torch.zeros(1, 1, height, width, dtype=torch.float32, device=self.device)
             anchors_dev = anchors_4d.unsqueeze(0).to(self.device, non_blocking=True)
 
@@ -562,8 +647,8 @@ class VideoSlowMoInferencer:
                 tile_anchors = anchors_dev[:, :, :, y0:y1, x0:x1]
                 padded, orig_hw = pad_to_multiple(tile_anchors, multiple=64)
                 with autocast_context(self.device, self.amp_dtype):
-                    out = self.model.predict_interval(padded).frames
-                tile_pred = unpad(out, orig_hw)[0].float()
+                    out = self.model.predict_interval(padded)
+                tile_pred = unpad(out.frames, orig_hw)[0].float()
                 w2d = build_tile_weight_2d(
                     y0,
                     y1,
@@ -575,10 +660,20 @@ class VideoSlowMoInferencer:
                     device=self.device,
                 )
                 accum[:, :, y0:y1, x0:x1] += tile_pred * w2d
+                if self.static_gate and out.flows is not None:
+                    if flow_accum is None:
+                        flow_accum = torch.zeros(
+                            3, 4, height, width, dtype=torch.float32, device=self.device
+                        )
+                    tile_flows = unpad(out.flows, orig_hw)[0].float()
+                    flow_accum[:, :, y0:y1, x0:x1] += tile_flows * w2d
                 weight_sum[:, :, y0:y1, x0:x1] += w2d
 
-            blended = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0).cpu()
-            return blended, False
+            blended = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0)
+            blended_flows = (
+                (flow_accum / weight_sum.clamp_min(1e-6)) if flow_accum is not None else None
+            )
+            return _apply_static_gate(anchors_dev, blended, blended_flows).cpu(), False
 
     def iter_interpolated_frames(
         self,

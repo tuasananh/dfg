@@ -832,6 +832,13 @@ def slowmo(
     flow_out: Annotated[
         Path | None, typer.Option(help="Optional output MP4 path for IFNet HSV optical flow.")
     ] = None,
+    static_gate: Annotated[
+        bool,
+        typer.Option(
+            "--static-gate/--no-static-gate",
+            help="Suppress flow bleed & keycap deformation on stationary background pixels.",
+        ),
+    ] = True,
 ) -> None:
     """Convert any input video clip into 4x slow-motion MP4 using FLAVR, IFNet, or EMA-VFI."""
     from dfg.engine import (
@@ -892,6 +899,7 @@ def slowmo(
                 tile_size=parsed_tile,
                 tile_overlap=tile_overlap,
                 scene_threshold=effective_cut,
+                static_gate=static_gate,
             )
             res = inferencer.interpolate_video(
                 input_video,

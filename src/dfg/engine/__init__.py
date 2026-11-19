@@ -18,6 +18,7 @@ from dfg.engine.inferencer import (
     parse_tile_size,
     read_checkpoint_model_spec,
     release_model,
+    suppress_static_background_bleed,
 )
 from dfg.engine.trainer import Trainer, TrainResult, train_from_config
 
@@ -39,5 +40,6 @@ __all__ = [
     "parse_tile_size",
     "read_checkpoint_model_spec",
     "release_model",
+    "suppress_static_background_bleed",
     "train_from_config",
 ]

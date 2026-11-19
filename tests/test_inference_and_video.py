@@ -449,3 +449,57 @@ def test_visualizers_flow_heatmap_grid_and_reports(tmp_path: Path) -> None:
     assert csv_p.is_file() and "ifnet" in csv_p.read_text(encoding="utf-8")
     assert md_p.is_file() and "Benchmark Summary" in md_p.read_text(encoding="utf-8")
     assert png_p.is_file() and png_p.stat().st_size > 10_000
+
+
+def test_static_background_bleed_suppression() -> None:
+    """Static gate locks stationary background stripes while preserving moving regions."""
+
+    class _BleedFlowModel(BaseFrameGenerator):
+        supports_flow: bool = True
+
+        def __init__(self) -> None:
+            super().__init__(context_frames=4, base_channels=None)
+            self.dummy = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+
+        def _forward_at_t(
+            self,
+            padded_anchors: torch.Tensor,
+            t: torch.Tensor,
+            cached_context: object = None,
+        ) -> ModelOutput:
+            _ = cached_context
+            b, _, _, h, w = padded_anchors.shape
+            i0 = padded_anchors[:, 1]
+            # Simulate coarse flow bleed (+8 px x-shift across the entire frame).
+            pred = torch.roll(i0, shifts=8, dims=-1)
+            flows = torch.zeros(b, 4, h, w, dtype=i0.dtype, device=i0.device)
+            flows[:, 0] = -8.0
+            flows[:, 2] = 8.0
+            return ModelOutput(frames=pred.unsqueeze(1), flows=flows.unsqueeze(1))
+
+    # Crisp stationary keycap-like vertical stripes + localized moving square.
+    yy, xx = torch.meshgrid(torch.arange(128), torch.arange(128), indexing="ij")
+    stripes = ((xx % 6) < 2).float() * 0.9 + 0.05
+    bg = torch.stack([stripes, stripes * 0.9, stripes * 0.8], dim=0)
+
+    def _frame(cx: int) -> torch.Tensor:
+        fr = bg.clone()
+        fr[:, 64:96, cx - 12 : cx + 12] = 0.75
+        return fr
+
+    anchors = torch.stack([_frame(32), _frame(48), _frame(64), _frame(80)], dim=0)
+    model = _BleedFlowModel()
+
+    ungated = VideoSlowMoInferencer(
+        model, device="cpu", tile_size=None, scene_threshold=None, static_gate=False
+    ).interpolate_interval(anchors)[0]
+    gated = VideoSlowMoInferencer(
+        model, device="cpu", tile_size=None, scene_threshold=None, static_gate=True
+    ).interpolate_interval(anchors)[0]
+
+    # Top strip (y in [4, 36]) is 100% stationary background: bleed corrupts ungated, gated locks it.
+    static_ref = anchors[1][:, 4:36, 12:116]
+    assert float((ungated[1, :, 4:36, 12:116] - static_ref).abs().max()) > 0.5
+    assert float((gated[1, :, 4:36, 12:116] - static_ref).abs().max()) < 1e-4
+    # Moving square center (y in [68, 92], x in [44, 68]) stays fully ungated.
+    assert torch.allclose(gated[:, :, 68:92, 44:68], ungated[:, :, 68:92, 44:68], atol=1e-5)
