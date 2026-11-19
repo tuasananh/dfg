@@ -459,6 +459,22 @@ def iter_context_windows(
         pending_after = _next_validated_frame(it, ref_shape, stats_dict)
 
 
+def _gradient_magnitude(tensor: torch.Tensor) -> torch.Tensor:
+    """Compute per-pixel horizontal+vertical finite-difference edge magnitude."""
+    if tensor.shape[-1] < 2 or tensor.shape[-2] < 2:
+        return torch.zeros_like(tensor[:, :1])
+    gx = (tensor[:, :, :, 1:] - tensor[:, :, :, :-1]).abs().mean(dim=1, keepdim=True)
+    gy = (tensor[:, :, 1:, :] - tensor[:, :, :-1, :]).abs().mean(dim=1, keepdim=True)
+    return F.pad(gx, (0, 1, 0, 0)) + F.pad(gy, (0, 0, 0, 1))
+
+
+def _morphological_close(mask: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Fill interior holes inside foreground motion masks without dilating outer edges."""
+    pad = kernel_size // 2
+    dilated = F.max_pool2d(mask, kernel_size, 1, pad)
+    return -F.max_pool2d(-dilated, kernel_size, 1, pad)
+
+
 def suppress_static_background_bleed(
     anchors: torch.Tensor,
     pred_frames: torch.Tensor,
@@ -480,43 +496,65 @@ def suppress_static_background_bleed(
     dev = pred_5d.device
     anc_f = anc_5d.to(device=dev, dtype=torch.float32)
     pred_f = pred_5d.to(dtype=torch.float32)
-    b, k, c, h, w = anc_f.shape
+    _, _, _, h, w = anc_f.shape
 
-    flat = anc_f.reshape(b * k, c, h, w)
-    blurred = F.avg_pool2d(F.avg_pool2d(flat, 5, 1, 2), 5, 1, 2).reshape(b, k, c, h, w)
     i0, i1 = extract_central_pair(anc_f)
-    b0, b1 = extract_central_pair(blurred)
-    d_center = (b0 - b1).abs().mean(dim=1, keepdim=True)
-    if k == 4:
-        d_outer = torch.maximum(
-            (blurred[:, 0] - b0).abs().mean(dim=1, keepdim=True),
-            (b1 - blurred[:, 3]).abs().mean(dim=1, keepdim=True),
-        )
-        motion = torch.maximum(d_center, 0.7 * d_outer)
-    else:
-        motion = d_center
+    b0 = F.avg_pool2d(F.avg_pool2d(i0, 5, 1, 2), 5, 1, 2)
+    b1 = F.avg_pool2d(F.avg_pool2d(i1, 5, 1, 2), 5, 1, 2)
+    d_blur = (b0 - b1).abs().mean(dim=1, keepdim=True)
+    d_struct = (_gradient_magnitude(b0) - _gradient_magnitude(b1)).abs()
 
-    motion = F.avg_pool2d(motion, 13, 1, 6)
-    base_static = ((0.012 - motion) / (0.012 - 0.005)).clamp(0.0, 1.0)
+    # Keep intensity-only gating tight so low-contrast panning motion isn't linear-blended.
+    quiet_strict = ((0.0045 - d_blur) / 0.0020).clamp(0.0, 1.0) * (
+        (0.005 - d_struct) / 0.003
+    ).clamp(0.0, 1.0)
+
+    # Close interior holes (e.g. uniform overlapping skin) inside strong motion regions without
+    # expanding outward boundaries onto adjacent stationary textures.
+    fg_strong = ((d_blur - 0.025) / 0.025).clamp(0.0, 1.0)
+    fg_clean = -F.max_pool2d(-fg_strong, 3, 1, 1)
+    if h >= 8 and w >= 8:
+        fg_low = F.avg_pool2d(fg_clean, 4, 4)
+        fg_closed = F.interpolate(
+            _morphological_close(fg_low, kernel_size=11),
+            size=(h, w),
+            mode="bilinear",
+            align_corners=False,
+        ).clamp(0.0, 1.0)
+    else:
+        fg_closed = fg_clean
 
     if flows_5d is not None:
         flows_f = flows_5d.to(device=dev, dtype=torch.float32)
-        raw_anchor_err = F.avg_pool2d((i0 - i1).abs().mean(dim=1, keepdim=True), 7, 1, 3)
-        low_motion = ((0.022 - motion) / 0.010).clamp(0.0, 1.0)
+        raw_anchor_err = F.avg_pool2d((i0 - i1).abs().mean(dim=1, keepdim=True), 3, 1, 1)
     else:
-        flows_f = raw_anchor_err = low_motion = None
+        flows_f = raw_anchor_err = None
 
     gated_frames: list[torch.Tensor] = []
     for ti, tv in enumerate(timesteps):
-        if flows_f is not None and raw_anchor_err is not None and low_motion is not None:
+        if flows_f is not None and raw_anchor_err is not None:
             f_t = flows_f[:, ti]
+            flow_mag = torch.maximum(
+                f_t[:, :2].pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt(),
+                f_t[:, 2:4].pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt(),
+            )
+            no_flow = ((0.8 - flow_mag) / 0.5).clamp(0.0, 1.0) * ((0.010 - d_blur) / 0.005).clamp(
+                0.0, 1.0
+            )
             w0 = backward_warp(i0, f_t[:, :2])
             w1 = backward_warp(i1, f_t[:, 2:4])
-            warp_err = F.avg_pool2d((w0 - w1).abs().mean(dim=1, keepdim=True), 7, 1, 3)
-            warp_worse = ((warp_err - raw_anchor_err) / 0.010).clamp(0.0, 1.0)
-            s_conf = torch.maximum(base_static, warp_worse * low_motion)
+            warp_err = F.avg_pool2d((w0 - w1).abs().mean(dim=1, keepdim=True), 3, 1, 1)
+            warp_worse = ((warp_err - raw_anchor_err - 0.0025) / 0.006).clamp(0.0, 1.0)
+            warp_worse = F.avg_pool2d(F.max_pool2d(warp_worse, 5, 1, 2), 3, 1, 1)
+            static_struct = ((0.012 - d_struct) / 0.007).clamp(0.0, 1.0)
+            outside_fg = (
+                (1.0 - fg_closed) * ((0.040 - d_blur) / 0.020).clamp(0.0, 1.0) * static_struct
+            )
+            s_conf = torch.maximum(quiet_strict, torch.maximum(no_flow, warp_worse * outside_fg))
         else:
-            s_conf = base_static
+            s_conf = quiet_strict
+
+        s_conf = s_conf * (1.0 - fg_closed)
         static_ref = (1.0 - float(tv)) * i0 + float(tv) * i1
         gated_frames.append(s_conf * static_ref + (1.0 - s_conf) * pred_f[:, ti])
 

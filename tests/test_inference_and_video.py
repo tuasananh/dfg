@@ -503,3 +503,37 @@ def test_static_background_bleed_suppression() -> None:
     assert float((gated[1, :, 4:36, 12:116] - static_ref).abs().max()) < 1e-4
     # Moving square center (y in [68, 92], x in [44, 68]) stays fully ungated.
     assert torch.allclose(gated[:, :, 68:92, 44:68], ungated[:, :, 68:92, 44:68], atol=1e-5)
+
+
+def test_suppress_static_background_bleed_shadow_and_closed_interior() -> None:
+    """Verify soft shadows over static texture still lock against bled flow while closed interiors stay unlocked."""
+    from dfg.engine.inferencer import suppress_static_background_bleed
+
+    h, w = 128, 128
+    stripes = torch.zeros((3, h, w), dtype=torch.float32)
+    stripes[:, :, ::4] = 0.7
+
+    i0 = stripes.clone()
+    i1 = stripes.clone()
+    # Soft spatial shadow (-0.025 brightness) on top half over static crisp stripes.
+    i1[:, 8:52, 12:116] = (i1[:, 8:52, 12:116] - 0.025).clamp(0.0, 1.0)
+    # Moving square (y=68..108, x=44..84 -> shifted +20px) with uniform interior in [76..100, 56..72].
+    i0[:, 68:108, 40:80] = 0.65
+    i1[:, 68:108, 52:92] = 0.65
+
+    anchors = torch.stack([i0, i0, i1, i1], dim=0).unsqueeze(0)  # (1, 4, 3, H, W)
+    # Corrupt predictions everywhere (warped stripes + shifted interior marker).
+    preds = anchors[:, 1:2].repeat(1, 3, 1, 1, 1)
+    preds[:, :, :, 8:52, 12:116] = torch.roll(stripes[:, 8:52, 12:116], shifts=2, dims=-1)
+    preds[:, :, :, 82:94, 58:70] = 0.25
+
+    flows = torch.zeros((1, 3, 4, h, w), dtype=torch.float32)
+    flows[:, :, 0] = 2.0
+    flows[:, :, 2] = -1.0
+
+    gated = suppress_static_background_bleed(anchors, preds, flows=flows)
+    static_ref = 0.5 * i0 + 0.5 * i1
+    # Shadowed crisp stripes remain locked to static reference despite bled optical flow.
+    assert float((gated[0, 1, :, 16:44, 20:108] - static_ref[:, 16:44, 20:108]).abs().max()) < 1e-3
+    # Enclosed uniform moving interior (y=84..92, x=60..68) remains unlocked at model prediction.
+    assert torch.allclose(gated[0, :, :, 84:92, 60:68], preds[0, :, :, 84:92, 60:68], atol=1e-4)
