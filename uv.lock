@@ -340,6 +340,7 @@ source = { editable = "." }
 dependencies = [
     { name = "gdown" },
     { name = "gradio" },
+    { name = "huggingface-hub" },
     { name = "lpips" },
     { name = "matplotlib" },
     { name = "mcp" },
@@ -365,6 +366,7 @@ dev = [
 requires-dist = [
     { name = "gdown", specifier = ">=5.2.0" },
     { name = "gradio", specifier = ">=6.0.0" },
+    { name = "huggingface-hub", specifier = ">=0.25.0" },
     { name = "lpips", specifier = ">=0.1.4" },
     { name = "matplotlib", specifier = ">=3.9.0" },
     { name = "mcp", specifier = ">=1.2.0" },

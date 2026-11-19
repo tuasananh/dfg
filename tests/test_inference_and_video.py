@@ -537,3 +537,67 @@ def test_suppress_static_background_bleed_shadow_and_closed_interior() -> None:
     assert float((gated[0, 1, :, 16:44, 20:108] - static_ref[:, 16:44, 20:108]).abs().max()) < 1e-3
     # Enclosed uniform moving interior (y=84..92, x=60..68) remains unlocked at model prediction.
     assert torch.allclose(gated[0, :, :, 84:92, 60:68], preds[0, :, :, 84:92, 60:68], atol=1e-4)
+
+
+def test_film_torchscript_adapter_recursive_bisection_and_ui(tmp_path: Path) -> None:
+    """Verify TorchScript FILM adapter padding, recursive t=0.5 bisection, video render, and UI helpers."""
+    from dfg.app import discover_checkpoint_choices, inspect_checkpoint_for_ui
+    from dfg.engine import load_model_from_checkpoint, read_checkpoint_model_spec
+    from dfg.models import FILMNet, is_film_alias, is_torchscript_archive
+
+    class _TinyScriptFILM(torch.nn.Module):
+        def forward(
+            self, x0: torch.Tensor, x1: torch.Tensor, batch_dt: torch.Tensor
+        ) -> torch.Tensor:
+            w = batch_dt.view(-1, 1, 1, 1).to(dtype=x0.dtype)
+            return (1.0 - w) * x0 + w * x1
+
+    pt_path = tmp_path / "film_net_fp16.pt"
+    scripted = torch.jit.script(_TinyScriptFILM().eval())
+    scripted.save(str(pt_path))
+
+    assert is_film_alias("film") is True
+    assert is_film_alias(pt_path) is False
+    assert is_torchscript_archive(pt_path) is True
+    assert read_checkpoint_model_spec(pt_path) == ("film", 2)
+    assert read_checkpoint_model_spec("film") == ("film", 2)
+
+    model, cfg = load_model_from_checkpoint(pt_path, device="cpu")
+    assert isinstance(model, FILMNet)
+    assert model.arch == "film"
+    assert cfg.model.context_frames == 2
+
+    # Non-multiple-of-128 anchors validate internal padding & recursive bisection [0.25, 0.5, 0.75].
+    i0 = torch.full((1, 3, 70, 90), 0.2)
+    i1 = torch.full((1, 3, 70, 90), 0.6)
+    anchors = torch.stack([i0, i1], dim=1)
+    out_4x = model.predict_interval(anchors)
+    assert out_4x.frames.shape == (1, 3, 3, 70, 90)
+    assert torch.allclose(out_4x.frames[:, 0], torch.full_like(i0, 0.3), atol=1e-4)
+    assert torch.allclose(out_4x.frames[:, 1], torch.full_like(i0, 0.4), atol=1e-4)
+    assert torch.allclose(out_4x.frames[:, 2], torch.full_like(i0, 0.5), atol=1e-4)
+
+    out_t = model.predict_at_t(anchors, 0.25)
+    assert out_t.frames.shape == (1, 1, 3, 70, 90)
+    assert torch.allclose(out_t.frames[:, 0], torch.full_like(i0, 0.3), atol=1e-4)
+
+    # Full VideoFrameWriter -> VideoSlowMoInferencer -> ffprobe 4N-3 verification.
+    in_mp4 = tmp_path / "clip.mp4"
+    out_mp4 = tmp_path / "clip_film_4x.mp4"
+    with VideoFrameWriter(in_mp4, width=96, height=70, fps=30.0) as writer:
+        for idx in range(4):
+            frame = np.full((70, 96, 3), fill_value=idx * 40, dtype=np.uint8)
+            writer.write_frame(frame)
+    res = VideoSlowMoInferencer(model, device="cpu", tile_size=None).interpolate_video(
+        in_mp4, out_mp4
+    )
+    assert res.input_frames == 4 and res.output_frames == 4 * 4 - 3 == 13
+    assert probe_video(out_mp4).nb_frames == 13
+
+    # UI discovery & inspection cleanly handle FILM alias & TorchScript archive.
+    choices = discover_checkpoint_choices(tmp_path)
+    assert "film" in choices and "film-fp32" in choices
+    _, k_alias, inter_alias, md_alias = inspect_checkpoint_for_ui("film")
+    assert (k_alias, inter_alias) == (2, False) and "FILM" in md_alias
+    _, k_pt, inter_pt, md_pt = inspect_checkpoint_for_ui(pt_path)
+    assert (k_pt, inter_pt) == (2, False) and "FILM" in md_pt

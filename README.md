@@ -12,10 +12,11 @@
 
 ### Shared Engineering Guarantees
 - **Standardized Tensor Contract**: Inputs are `(B, K, 3, H, W)` normalized to `[0, 1]` (`K ∈ {2, 4}`); `predict_interval()` yields `(B, 3, 3, H, W)` for `(0.25, 0.50, 0.75)` and `predict_at_t()` yields `(B, 1, 3, H, W)`.
-- **Spatial Alignment**: Arbitrary resolutions are padded with `pad_to_multiple(..., multiple=64)` and cropped with `unpad()` via [`src/dfg/models/base.py`](src/dfg/models/base.py).
+- **Spatial Alignment**: Arbitrary resolutions are padded with `pad_to_multiple(..., multiple=64)` (`128` for `FILMNet`) and cropped with `unpad()` via [`src/dfg/models/base.py`](src/dfg/models/base.py).
 - **Zero Split Leakage**: Datasets partition strictly by clip directory (`clip_id`) in `manifest.json`.
-- **Composite Loss**: Charbonnier (`weight=1.0`, `eps=1e-3`) + 4-level Laplacian pyramid (`weight=0.5`) + `float32`-cast VGG LPIPS perceptual loss (`weight=0.05` in [`configs/base.yaml`](configs/base.yaml)).
-- **Streaming Video I/O & Inference**: Constant-memory FFmpeg subprocess pipes (`yuv420p` / `libx264`), `768`-pixel raised-cosine spatial tiling above `960px`, optional `0.25x` audio slowdown (`atempo=0.5,atempo=0.5`), and EMD/MAD hard scene-cut frame duplication (`threshold=0.35`).
+- **Composite Loss**: Charbonnier (`weight=1.0`, `eps=1e-3`) + 4-level Laplacian pyramid (`weight=0.5`) + `float32`-cast VGG/Alex LPIPS (`weight=0.05` in [`configs/base.yaml`](configs/base.yaml)) + optional VGG-16 Gram-matrix style loss (`style_weight`).
+- **Pretrained `FILM` Backend (`film`)**: Built-in `FILMNet` adapter ([`src/dfg/models/film.py`](src/dfg/models/film.py)) supporting `--checkpoint film` (`film-fp16` / `film-fp32`, auto-cached from HuggingFace) or local TorchScript `.pt` exports with Google Research's recursive `t=0.5` bisection (`0.5 -> 0.25, 0.75`) for large non-rigid motion.
+- **Streaming Video I/O & Inference**: Constant-memory FFmpeg subprocess pipes (`yuv420p` / `libx264`), `768`-pixel raised-cosine spatial tiling, static-background flow-bleed suppression, optional `0.25x` audio slowdown (`atempo=0.5,atempo=0.5`), and MAD hard scene-cut frame duplication (`threshold=0.35`).
 
 ## Quickstart
 
@@ -84,11 +85,17 @@ Generated report artifacts under `--out-dir`:
 ### 5. Render 4x Slow-Motion Videos
 
 ```bash
+# Using a trained dfg checkpoint
 uv run dfg slowmo input.mp4 output_4x.mp4 \
   --checkpoint runs/ifnet_k4/best_psnr.pt \
   --tile-size auto \
   --slow-audio \
   --flow-out output_flow.mp4
+
+# Using pretrained Google FILM (auto-fetched on first run)
+uv run dfg slowmo input.mp4 output_film_4x.mp4 \
+  --checkpoint film \
+  --tile-size auto
 ```
 
 ### 6. Interactive Gradio Studio
@@ -118,8 +125,8 @@ src/dfg/
   data/                  # Dataset download/synthetic/MP4 prep & clip-split loaders
   engine/                # AMP bf16 trainer & streaming tiled video inferencer
   eval/                  # PSNR/SSIM/LPIPS/flicker metrics, profiler, flow/grid/Pareto visualizers
-  losses/                # Charbonnier, Laplacian pyramid, and fp32 VGG/Alex LPIPS losses
-  models/                # FLAVRNet, IFNet, EMAVFINet + shared grid warping & padding
+  losses/                # Charbonnier, Laplacian pyramid, LPIPS, and VGG Gram-matrix style losses
+  models/                # FLAVRNet, IFNet, EMAVFINet, FILMNet + shared grid warping & padding
   video/                 # FFmpeg/ffprobe streaming reader & writer (audio atempo support)
 tests/                   # Comprehensive unit, GPU smoke, video/eval, and CLI/Gradio E2E tests
 ```

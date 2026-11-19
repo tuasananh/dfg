@@ -99,6 +99,7 @@ class LossConfig:
     charbonnier_weight: float = 1.0
     laplacian_weight: float = 0.5
     perceptual_weight: float = 0.05
+    style_weight: float = 0.0
     charbonnier_eps: float = 1e-3
     laplacian_levels: int = 4
     perceptual_net: str = "vgg"
@@ -108,10 +109,16 @@ class LossConfig:
             ("charbonnier_weight", self.charbonnier_weight),
             ("laplacian_weight", self.laplacian_weight),
             ("perceptual_weight", self.perceptual_weight),
+            ("style_weight", self.style_weight),
         ):
             if not _is_finite_number(val) or val < 0.0:
                 raise ValueError(f"{name} must be a finite number >= 0, got {val!r}")
-        if self.charbonnier_weight + self.laplacian_weight + self.perceptual_weight <= 0.0:
+        if (
+            self.charbonnier_weight
+            + self.laplacian_weight
+            + self.perceptual_weight
+            + self.style_weight
+        ) <= 0.0:
             raise ValueError("At least one composite loss weight must be > 0")
         if not _is_finite_number(self.charbonnier_eps) or self.charbonnier_eps <= 0.0:
             raise ValueError(f"charbonnier_eps must be > 0, got {self.charbonnier_eps!r}")

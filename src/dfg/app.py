@@ -30,18 +30,26 @@ from dfg.engine import (
 )
 from dfg.engine.inferencer import resolve_amp_dtype, resolve_device
 from dfg.eval import render_comparison_grid_video, render_flow_video
-from dfg.models import BaseFrameGenerator, build_model, count_parameters
+from dfg.models import (
+    BaseFrameGenerator,
+    build_model,
+    count_parameters,
+    is_film_alias,
+    is_torchscript_archive,
+)
 from dfg.video import VideoFrameWriter
 
 _ARCH_LABELS: dict[str, str] = {
     "flavr": "FLAVR (3D U-Net)",
     "ifnet": "IFNet (Optical Flow)",
     "emavfi": "EMA-VFI (Hybrid Transformer)",
+    "film": "FILM (Large Motion Pyramid)",
 }
 _ARCH_SHORT_LABELS: dict[str, str] = {
     "flavr": "FLAVR",
     "ifnet": "IFNet",
     "emavfi": "EMA-VFI",
+    "film": "FILM",
 }
 _TILE_CHOICES: list[str] = ["auto", "off", "512", "768"]
 _NO_CHECKPOINT_LABEL = "(None — untrained demo weights)"
@@ -313,19 +321,22 @@ def _resolve_model(
         ckpt_text = ""
     if ckpt_text:
         ckpt = Path(ckpt_text)
-        if not ckpt.is_file():
+        is_alias = is_film_alias(ckpt_text)
+        if not is_alias and not ckpt.is_file():
             raise gr.Error(f"Checkpoint file not found: {ckpt}")
         try:
-            model, cfg = load_model_from_checkpoint(ckpt, device=device)
+            model, cfg = load_model_from_checkpoint(ckpt_text if is_alias else ckpt, device=device)
         except Exception as exc:
-            raise gr.Error(f"Failed to load checkpoint {ckpt}: {exc}") from exc
+            raise gr.Error(f"Failed to load checkpoint {ckpt_text}: {exc}") from exc
+        resolved_arch = getattr(model, "arch", cfg.model.arch)
         mismatch_note: str | None = None
-        if cfg.model.arch != arch or cfg.model.context_frames != int(context_frames):
+        if resolved_arch != arch or cfg.model.context_frames != int(context_frames):
             mismatch_note = (
                 f"Loaded checkpoint overrides selection ({arch} K={context_frames}) "
-                f"with saved config ({cfg.model.arch} K={cfg.model.context_frames})."
+                f"with saved config ({resolved_arch} K={cfg.model.context_frames})."
             )
-        return model.eval(), cfg.model.arch, f"checkpoint ({ckpt.name})", mismatch_note
+        weight_label = ckpt_text if is_alias else ckpt.name
+        return model.eval(), resolved_arch, f"checkpoint ({weight_label})", mismatch_note
 
     if arch not in SUPPORTED_ARCHS:
         raise gr.Error(f"Unsupported architecture {arch!r}; expected one of {SUPPORTED_ARCHS}.")
@@ -692,11 +703,15 @@ def discover_checkpoint_choices(
             seen_resolved.add(resolved)
             choices.append(str(p))
 
+    for alias in ("film", "film-fp32"):
+        if alias not in choices:
+            choices.append(alias)
+
     if extra_checkpoint is not None:
         extra_str = str(extra_checkpoint).strip()
-        if extra_str and extra_str != _NO_CHECKPOINT_LABEL:
+        if extra_str and extra_str != _NO_CHECKPOINT_LABEL and extra_str not in choices:
             extra_path = Path(extra_str)
-            if extra_path.resolve() not in seen_resolved:
+            if is_film_alias(extra_str) or extra_path.resolve() not in seen_resolved:
                 choices.append(extra_str)
     return choices
 
@@ -739,6 +754,14 @@ def inspect_checkpoint_for_ui(
             "*No checkpoint selected — choose Architecture & Context Frames manually (untrained demo weights).*",
         )
 
+    if is_film_alias(ckpt_text):
+        return (
+            safe_arch,
+            2,
+            False,
+            f"**Detected Checkpoint**: `{_ARCH_LABELS['film']}` · `K=2` · `{ckpt_text}`",
+        )
+
     ckpt = Path(ckpt_text)
     if not ckpt.is_file():
         return (
@@ -756,6 +779,14 @@ def inspect_checkpoint_for_ui(
             safe_k,
             True,
             f"**Warning**: Could not infer architecture from `{ckpt.name}` ({exc}).",
+        )
+
+    if detected_arch == "film" or is_torchscript_archive(ckpt):
+        return (
+            safe_arch,
+            2,
+            False,
+            f"**Detected Checkpoint**: `{_ARCH_LABELS['film']}` · `K=2` · `{ckpt.name}`",
         )
 
     if detected_arch not in SUPPORTED_ARCHS or detected_k not in VALID_CONTEXT_FRAMES:
@@ -795,16 +826,22 @@ def build_demo(
     ckpt_choices = discover_checkpoint_choices(runs_dir, extra_checkpoint=default_ckpt_str or None)
     initial_dropdown_val = _NO_CHECKPOINT_LABEL
     if default_ckpt_str:
-        default_resolved = Path(default_ckpt_str).resolve()
-        match = next(
-            (
-                c
-                for c in ckpt_choices
-                if c != _NO_CHECKPOINT_LABEL and Path(c).resolve() == default_resolved
-            ),
-            default_ckpt_str,
-        )
-        initial_dropdown_val = match
+        if is_film_alias(default_ckpt_str):
+            alias = default_ckpt_str.lower()
+            initial_dropdown_val = alias if alias in ckpt_choices else default_ckpt_str
+        else:
+            default_resolved = Path(default_ckpt_str).resolve()
+            match = next(
+                (
+                    c
+                    for c in ckpt_choices
+                    if c != _NO_CHECKPOINT_LABEL
+                    and not is_film_alias(c)
+                    and Path(c).resolve() == default_resolved
+                ),
+                default_ckpt_str,
+            )
+            initial_dropdown_val = match
 
     init_arch, init_k, init_interactive, init_ckpt_info = inspect_checkpoint_for_ui(
         default_ckpt_str or None

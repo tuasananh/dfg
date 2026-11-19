@@ -144,8 +144,63 @@ class PerceptualLoss(nn.Module):
             return self.lpips_fn(pred_norm, target_norm).mean()
 
 
+class VGGStyleLoss(nn.Module):
+    """Frozen multi-scale VGG-16 Gram-matrix style loss evaluated strictly in float32."""
+
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    def __init__(self) -> None:
+        super().__init__()
+        from torchvision.models import VGG16_Weights, vgg16
+
+        backbone = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features[:16]
+        backbone.eval()
+        for param in backbone.parameters():
+            param.requires_grad_(False)
+        self.slices = nn.ModuleList([backbone[:4], backbone[4:9], backbone[9:16]])
+        self.register_buffer(
+            "mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+
+    def train(self, mode: bool = True) -> VGGStyleLoss:
+        """Keep the VGG backbone permanently in eval mode."""
+        super().train(False)
+        self.slices.eval()
+        return self
+
+    @staticmethod
+    def _gram_matrix(feat: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = feat.shape
+        flat = feat.reshape(b, c, h * w)
+        return torch.bmm(flat, flat.transpose(1, 2)) / float(c * h * w)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred_4d, target_4d = _prepare_frame_pair(pred, target, channels=3)
+        mean = self.mean.to(device=pred_4d.device, dtype=torch.float32)
+        std = self.std.to(device=pred_4d.device, dtype=torch.float32)
+        p_feat = (pred_4d.float().clamp(0.0, 1.0) - mean) / std
+        t_feat = (target_4d.float().clamp(0.0, 1.0) - mean) / std
+
+        losses: list[torch.Tensor] = []
+        with torch.amp.autocast(pred_4d.device.type, enabled=False):
+            for stage in self.slices:
+                p_feat = stage(p_feat)
+                with torch.no_grad():
+                    t_feat = stage(t_feat)
+                losses.append(F.l1_loss(self._gram_matrix(p_feat), self._gram_matrix(t_feat)))
+        return torch.stack(losses).mean()
+
+
 class CompositeLoss(nn.Module):
-    """Shared weighted composite loss (Charbonnier + Laplacian Pyramid + optional LPIPS)."""
+    """Shared weighted composite loss (Charbonnier + Laplacian Pyramid + LPIPS + Gram Style)."""
 
     def __init__(self, cfg: LossConfig) -> None:
         super().__init__()
@@ -153,12 +208,14 @@ class CompositeLoss(nn.Module):
         self.charbonnier_weight = float(cfg.charbonnier_weight)
         self.laplacian_weight = float(cfg.laplacian_weight)
         self.perceptual_weight = float(cfg.perceptual_weight)
+        self.style_weight = float(cfg.style_weight)
 
         self.charbonnier = CharbonnierLoss(eps=cfg.charbonnier_eps)
         self.laplacian = LaplacianPyramidLoss(levels=cfg.laplacian_levels)
         self.perceptual: PerceptualLoss | None = (
             PerceptualLoss(net=cfg.perceptual_net) if self.perceptual_weight > 0.0 else None
         )
+        self.style: VGGStyleLoss | None = VGGStyleLoss() if self.style_weight > 0.0 else None
 
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor
@@ -171,6 +228,7 @@ class CompositeLoss(nn.Module):
             ("loss/charbonnier", self.charbonnier_weight, self.charbonnier),
             ("loss/laplacian", self.laplacian_weight, self.laplacian),
             ("loss/perceptual", self.perceptual_weight, self.perceptual),
+            ("loss/style", self.style_weight, self.style),
         )
         for key, weight, module in terms:
             if module is not None and weight > 0.0:

@@ -434,7 +434,7 @@ def evaluate_checkpoint(
 
         return EvalMetrics(
             checkpoint_path=Path(checkpoint_path),
-            arch=cfg.model.arch,
+            arch=_model_arch_name(model),
             context_frames=cfg.model.context_frames,
             split=split,
             num_samples=sample_count,

@@ -521,3 +521,43 @@ def test_composite_loss_autocast_odd_dims_and_perceptual(monkeypatch: pytest.Mon
     assert comp_p.perceptual.lpips_fn.last_range == pytest.approx((-1.0, 1.0), abs=1e-5)
     assert comp_p.perceptual.lpips_fn.dummy_param.grad is None
     assert stats_p["loss/perceptual"] > 0.0
+
+
+def test_vgg_style_loss_and_composite_style_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify optional Gram-matrix style loss in float32 without impacting default style_weight=0."""
+    import torchvision.models as tv_models
+
+    class _DummyVGG(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            layers: list[nn.Module] = []
+            in_ch = 3
+            for i in range(16):
+                if i in (0, 2, 5, 7, 10, 12, 14):
+                    out_ch = 4 if i < 5 else (8 if i < 10 else 12)
+                    layers.append(nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1))
+                    in_ch = out_ch
+                elif i in (4, 9):
+                    layers.append(nn.MaxPool2d(2))
+                else:
+                    layers.append(nn.ReLU(inplace=False))
+            self.features = nn.Sequential(*layers)
+
+    monkeypatch.setattr(tv_models, "vgg16", lambda **kwargs: _DummyVGG())
+
+    comp = CompositeLoss(LossConfig(perceptual_weight=0.0, style_weight=0.25))
+    comp.train(True)
+    assert comp.style is not None
+    assert comp.style.training is False
+    assert all(not p.requires_grad for p in comp.style.parameters())
+
+    pred = torch.rand(1, 2, 3, 64, 64, requires_grad=True)
+    targ = torch.rand(1, 2, 3, 64, 64)
+    loss_same, stats_same = comp(targ, targ)
+    assert stats_same["loss/style"] == pytest.approx(0.0, abs=1e-6)
+    assert float(loss_same.item()) > 0.0  # Charbonnier eps > 0
+
+    loss_diff, stats_diff = comp(pred, targ)
+    loss_diff.backward()
+    assert stats_diff["loss/style"] > 0.0
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()

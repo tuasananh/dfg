@@ -5,6 +5,13 @@ from __future__ import annotations
 from dfg.config import SUPPORTED_ARCHS, VALID_CONTEXT_FRAMES, ArchName, is_strict_int
 from dfg.models.base import BaseFrameGenerator, ModelOutput, count_parameters
 from dfg.models.emavfi import EMAVFINet
+from dfg.models.film import (
+    FILMNet,
+    is_film_alias,
+    is_torchscript_archive,
+    load_film_model,
+    resolve_film_checkpoint_path,
+)
 from dfg.models.flavr import FLAVRNet
 from dfg.models.ifnet import IFNet
 
@@ -34,9 +41,14 @@ def build_model(
 __all__ = [
     "BaseFrameGenerator",
     "EMAVFINet",
+    "FILMNet",
     "FLAVRNet",
     "IFNet",
     "ModelOutput",
     "build_model",
     "count_parameters",
+    "is_film_alias",
+    "is_torchscript_archive",
+    "load_film_model",
+    "resolve_film_checkpoint_path",
 ]

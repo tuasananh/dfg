@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from dfg.config import ExperimentConfig
-from dfg.models import build_model
+from dfg.models import build_model, is_film_alias, is_torchscript_archive, load_film_model
 from dfg.models.base import (
     BaseFrameGenerator,
     backward_warp,
@@ -189,9 +189,13 @@ def discover_run_checkpoints(runs_dir: str | Path) -> list[Path]:
 
 def read_checkpoint_model_spec(checkpoint_path: str | Path) -> tuple[str, int]:
     """Read `(arch, context_frames)` from checkpoint metadata without instantiating GPU tensors."""
+    if is_film_alias(checkpoint_path):
+        return "film", 2
     path = Path(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    if is_torchscript_archive(path):
+        return "film", 2
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(ckpt, dict) or not isinstance(ckpt.get("config"), dict):
         raise ValueError(f"Checkpoint {checkpoint_path} is missing config metadata")
@@ -209,7 +213,15 @@ def load_model_from_checkpoint(
     checkpoint_path: str | Path,
     device: torch.device | str | None = None,
 ) -> tuple[BaseFrameGenerator, ExperimentConfig]:
-    """Load an ExperimentConfig and eval-mode model cleanly from a training checkpoint."""
+    """Load an ExperimentConfig and eval-mode model cleanly from a training or FILM checkpoint."""
+    target_device = resolve_device(device)
+    if is_film_alias(checkpoint_path) or is_torchscript_archive(checkpoint_path):
+        film_model = load_film_model(checkpoint_path, device=target_device)
+        cfg = ExperimentConfig()
+        cfg.model.context_frames = film_model.context_frames
+        cfg.train.amp_dtype = "fp32" if film_model._runtime_dtype() == torch.float32 else "fp16"
+        return film_model, cfg
+
     path = Path(checkpoint_path)
     if not path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
@@ -223,7 +235,6 @@ def load_model_from_checkpoint(
         raise ValueError(f"Checkpoint {checkpoint_path} contains malformed 'config'")
 
     cfg = ExperimentConfig.from_dict(ckpt["config"])
-    target_device = resolve_device(device)
     model = build_model(
         arch=cfg.model.arch,
         context_frames=cfg.model.context_frames,

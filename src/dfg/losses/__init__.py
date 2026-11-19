@@ -5,6 +5,7 @@ from dfg.losses.composite import (
     CompositeLoss,
     LaplacianPyramidLoss,
     PerceptualLoss,
+    VGGStyleLoss,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "CompositeLoss",
     "LaplacianPyramidLoss",
     "PerceptualLoss",
+    "VGGStyleLoss",
 ]

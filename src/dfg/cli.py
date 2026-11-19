@@ -54,6 +54,14 @@ def _require_file(path: Path, label: str) -> Path:
     return path
 
 
+def _require_checkpoint_spec(path: Path, label: str = "Checkpoint") -> Path:
+    from dfg.models import is_film_alias
+
+    if is_film_alias(path):
+        return path
+    return _require_file(path, label)
+
+
 def _parse_override_value(raw_val: str) -> Any:
     """Parse CLI override value via YAML while preserving scientific-notation floats (e.g. 1e-4)."""
     parsed = yaml.safe_load(raw_val)
@@ -538,7 +546,7 @@ def evaluate(
     """Evaluate one trained checkpoint on PSNR, SSIM, LPIPS, temporal flicker, and profiling."""
     from dfg.eval import evaluate_checkpoint
 
-    _require_file(checkpoint, "Checkpoint")
+    _require_checkpoint_spec(checkpoint, "Checkpoint")
     if manifest is not None:
         _require_file(manifest, "Manifest")
     backbone = _validate_eval_options(lpips_net, profile_hw, split)
@@ -752,7 +760,7 @@ def compare(
 
     with _guarded_cli():
         if checkpoints:
-            ckpt_paths = [_require_file(p, "Checkpoint") for p in checkpoints]
+            ckpt_paths = [_require_checkpoint_spec(p, "Checkpoint") for p in checkpoints]
         else:
             ckpt_paths = discover_run_checkpoints(runs_dir or Path("runs"))
 
@@ -853,11 +861,15 @@ def slowmo(
 
     _require_file(input_video, "Input video")
     if checkpoint is not None:
-        _require_file(checkpoint, "Checkpoint")
+        _require_checkpoint_spec(checkpoint, "Checkpoint")
     else:
-        if arch not in SUPPORTED_ARCHS:
-            raise typer.BadParameter(f"--arch must be one of {SUPPORTED_ARCHS}; got {arch!r}.")
-        if context not in VALID_CONTEXT_FRAMES:
+        if arch == "film":
+            checkpoint = Path("film")
+        elif arch not in SUPPORTED_ARCHS:
+            raise typer.BadParameter(
+                f"--arch must be one of {(*SUPPORTED_ARCHS, 'film')}; got {arch!r}."
+            )
+        elif context not in VALID_CONTEXT_FRAMES:
             raise typer.BadParameter(
                 f"--context must be one of {VALID_CONTEXT_FRAMES}; got {context}."
             )
@@ -875,8 +887,9 @@ def slowmo(
         try:
             if checkpoint is not None:
                 model, cfg = load_model_from_checkpoint(checkpoint, device=device)
+                model_arch = getattr(model, "arch", cfg.model.arch)
                 weight_note = (
-                    f"checkpoint ({checkpoint}) [{cfg.model.arch} K={cfg.model.context_frames}]"
+                    f"checkpoint ({checkpoint}) [{model_arch} K={cfg.model.context_frames}]"
                 )
             else:
                 console.print(
@@ -954,7 +967,7 @@ def demo(
     from dfg.app import launch_demo
 
     if checkpoint is not None:
-        _require_file(checkpoint, "Checkpoint")
+        _require_checkpoint_spec(checkpoint, "Checkpoint")
     console.print(f"[bold cyan]Starting dfg Gradio studio[/bold cyan] on http://{host}:{port}")
     with _guarded_cli():
         launch_demo(
