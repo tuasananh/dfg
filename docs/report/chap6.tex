@@ -1,0 +1,57 @@
+\chapter{Kết luận và Hướng phát triển}
+
+\section{Các thách thức kỹ thuật và Giải pháp đã triển khai}
+
+Trong quá trình nghiên cứu, cài đặt và đánh giá hệ thống \texttt{dfg}, nhóm đã đối mặt và giải quyết triệt để nhiều bài toán kỹ thuật thực tế:
+
+\begin{enumerate}
+    \item \textbf{Lỗi nguồn dữ liệu 30\,FPS và chẩn đoán hội tụ:}
+    \begin{itemize}
+        \item \textit{Thách thức:} Các lần huấn luyện ban đầu cho chất lượng thấp bất thường ($\sim 23\text{ dB}$) do giải mã nhầm bản video proxy 30\,FPS thay vì luồng 240\,FPS gốc.
+        \item \textit{Giải pháp:} Khắc phục pipeline trích xuất đọc trực tiếp nguồn 240\,FPS gốc kèm chuẩn hóa nhãn thời gian PTS, kiểm định tính không rò rỉ dữ liệu ở mức \texttt{clip\_id} và lưu trữ checkpoint lịch sử vào thư mục tách biệt \texttt{runs\_archive/} để không ảnh hưởng trình diễn trực tiếp.
+    \end{itemize}
+    \item \textbf{Mất ổn định ước lượng Optical Flow trong \texttt{IFNet} và \texttt{EMAVFINet}:}
+    \begin{itemize}
+        \item \textit{Thách thức:} Khi ghép trực tiếp đặc trưng CNN chưa chuẩn hóa vào đầu vào khối ước lượng dòng quang học và giảm tầng nội bộ, mô hình tạo trường flow nhiễu và mờ khi mở rộng sang đa bước thời gian.
+        \item \textit{Giải pháp:} Khôi phục cấu trúc giảm mẫu nội bộ $4\times$ với đầu \texttt{ConvTranspose2d}, tách biệt hoàn toàn nhánh \texttt{ContextEncoder} khỏi nhánh ước lượng flow, và nâng cấp \texttt{IFNet} lên 4 tỷ lệ \texttt{(8, 4, 2, 1)} cộng dồn ở độ chính xác \texttt{float32}.
+    \end{itemize}
+    \item \textbf{Giới hạn bộ nhớ 12\,GB VRAM trên GPU laptop:}
+    \begin{itemize}
+        \item \textit{Thách thức:} Huấn luyện vùng cắt $384 \times 384$ cho mạng 3D U-Net (\texttt{FLAVRNet}) và Transformer (\texttt{EMAVFINet}) kết hợp tổn thất VGG LPIPS/Style dễ gây tràn bộ nhớ (\textit{CUDA OOM}).
+        \item \textit{Giải pháp:} Áp dụng \texttt{AMP bfloat16} kết hợp tích lũy gradient (\texttt{grad\_accum\_steps}), giới hạn Attention trong cửa sổ cục bộ $8 \times 8$ tại $H/4, H/8$, ép kiểu \texttt{float32} có kiểm soát cho các tầng tổn thất tri giác, và dùng \textit{Raised-Cosine Spatial Tiling} khi suy luận video độ phân giải cao.
+    \end{itemize}
+    \item \textbf{Hiện tượng mờ chi tiết động và lem nền tĩnh trên video đời thực:}
+    \begin{itemize}
+        \item \textit{Thách thức:} Hàm mất mát Charbonnier/L1 làm mềm chi tiết chuyển động nhanh; flow thô làm rung các nền tĩnh giàu họa tiết.
+        \item \textit{Giải pháp:} Bổ sung cơ chế tinh chỉnh trọng số \texttt{--init-from} với \texttt{VGG-16 Gram-Matrix Style Loss} giúp sắc nét hóa mạnh mẽ tiền cảnh chuyển động, đồng thời triển khai bộ lọc \textit{Shadow-Aware Static-Background Anti-Bleed Gate} khóa chặt nền tĩnh.
+    \end{itemize}
+\end{enumerate}
+
+\section{Công nghệ và Tài nguyên sử dụng}
+
+\begin{itemize}
+    \item \textbf{Khung học sâu và Phần cứng:} \texttt{PyTorch} (Python 3.12 quản lý bằng \texttt{uv}), tăng tốc CUDA với \texttt{AMP bfloat16} trên GPU NVIDIA GeForce RTX 4080 Laptop (12\,GB VRAM).
+    \item \textbf{Xử lý đa phương tiện:} \texttt{FFmpeg} / \texttt{ffprobe} qua subprocess pipes, \texttt{OpenCV} và \texttt{Matplotlib} (xuất đồ thị 300\,DPI).
+    \item \textbf{Tổ chức mã nguồn và Giao diện:} Công cụ CLI hợp nhất bằng \texttt{Typer} + \texttt{Rich}, cấu hình YAML phân cấp kế thừa, giao diện web tương tác \texttt{Gradio 6}, theo dõi thực nghiệm \texttt{TensorBoard}, và giao thức introspection \texttt{FastMCP} (\texttt{dfg-lab}).
+    \item \textbf{Kiểm thử và Chất lượng mã nguồn:} Kiểm tra tĩnh và định dạng bằng \texttt{Ruff}; hơn \textbf{117 kiểm thử tự động (\texttt{pytest})} bao phủ từ tính bất biến hình dạng tensor, hội tụ huấn luyện, khớp chính xác $4N - 3$ khung hình video, cho tới luồng giao diện Gradio đầu-cuối.
+\end{itemize}
+
+\section{Kết luận}
+
+Đề tài \textbf{Deep Frame Generation (\texttt{dfg})} đã hoàn thành toàn diện cả chiều sâu nghiên cứu lẫn độ hoàn thiện kỹ thuật hệ thống:
+\begin{itemize}
+    \item Xây dựng thành công nền tảng huấn luyện, đánh giá và suy luận thống nhất cho ba trường phái kiến trúc nội suy khung hình 4$\times$ cân bằng dung lượng ($9.99\text{M}$--$11.35\text{M}$ tham số): \texttt{FLAVRNet}, \texttt{EMAVFINet}, và \texttt{IFNet}, đồng thời tích hợp mô hình đối chiếu SOTA tiền huấn luyện \texttt{Google FILM} ($34.44\text{M}$).
+    \item Thực nghiệm cân bằng trên toàn bộ 20 clip kiểm thử độc lập của \texttt{Adobe240} khẳng định \textbf{\texttt{IFNet ($K=4$)}} là kiến trúc tối ưu nhất trên đường biên Pareto ở chuẩn 720p HD: đạt \textbf{34.48 / 30.04 / 26.40\,dB PSNR} ở Stride 4/8/12 (vượt cả \texttt{FILM} lớn gấp $3\times$ về PSNR, SSIM và Temporal Flicker), đạt tốc độ \textbf{13.0 FPS} (nhanh gấp $2.4\times$ \texttt{FILM}, $1.7\times$ \texttt{FLAVR}) với chỉ $2.69\text{ GB}$ VRAM.
+    \item Nghiên cứu \textit{Ablation Study} với \textbf{VGG-16 Gram-Matrix Style Loss} (chỉ 3 epoch tinh chỉnh) đã khắc phục rõ rệt hiện tượng làm mờ trên các đối tượng chuyển động lớn, cải thiện \texttt{LPIPS} ở Stride 8/12 và minh họa sắc nét sự đánh đổi \textit{Perception--Distortion}.
+    \item Hoàn thiện pipeline suy luận thực tế với bộ lọc chống lem nền tĩnh, bảo vệ chuyển cảnh đột ngột, chia ô không đường ghép và giao diện \texttt{Gradio 6 Studio} sẵn sàng trình diễn trực tiếp.
+\end{itemize}
+
+\section{Hướng phát triển tương lai}
+
+Từ những phân tích giới hạn ở Chương 5, nhóm đề xuất bốn hướng mở rộng trọng tâm:
+\begin{enumerate}
+    \item \textbf{Mở rộng đa dạng dữ liệu huấn luyện với Vimeo-90K + Style Loss:} Kết hợp huấn luyện tiền khởi trên tập \texttt{Vimeo-90K} ($51{,}312$ cảnh đa dạng người và vật thể chuyển động phi tuyến) rồi tinh chỉnh đa bước trên \texttt{Adobe240} với \texttt{VGG Gram Style Loss} nhằm thu hẹp hoàn toàn khoảng cách \texttt{LPIPS} với các mô hình lớn.
+    \item \textbf{Mở rộng kim tự tháp Optical Flow 5 tầng (\texttt{scales = [16, 8, 4, 2, 1]}):} Tăng vùng tiếp nhận thô lên $H/64$ giúp ước lượng chính xác hơn các dịch chuyển cực lớn trên 60\,pixel tại độ phân giải Full-HD/4K.
+    \item \textbf{Tối ưu suy luận thời gian thực ($>30\text{ FPS}$ tại 720p/1080p):} Biên dịch \texttt{IFNet} qua \texttt{torch.compile} và \texttt{NVIDIA TensorRT} (FP16 / INT8 calibration) nhằm đạt tốc độ xuất 4$\times$ Slow-Motion thời gian thực trên GPU tiêu dùng.
+    \item \textbf{Bộ phát hiện chuyển cảnh học sâu nhẹ:} Thay thế ngưỡng cố định \texttt{MAD + EMD} bằng bộ phân loại học máy nhẹ giúp nhận diện chính xác cả các cảnh cắt có độ sáng tương đồng hoặc hiệu ứng chuyển cảnh mờ dần (\textit{dissolve/fade}).
+\end{enumerate}

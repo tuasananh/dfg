@@ -1,0 +1,98 @@
+\chapter{Cơ sở lý thuyết và Các phương pháp liên quan}
+
+\section{Phân loại các hướng tiếp cận Video Frame Interpolation}
+
+Các phương pháp học sâu cho bài toán VFI trong những năm gần đây có thể được phân thành bốn nhóm chính dựa trên cách biểu diễn và tổng hợp chuyển động giữa các khung hình:
+
+\begin{enumerate}
+    \item \textbf{Hướng tiếp cận không dùng Optical Flow (Flow-free Spatiotemporal CNN / Kernel-based):}
+    Tiêu biểu là \textit{AdaConv}, \textit{SepConv} và \textbf{FLAVR} [1]. Thay vì ước lượng tường minh trường vector dịch chuyển pixel, mô hình xếp chồng nhiều khung hình liên tiếp theo chiều thời gian và sử dụng các phép tích chập 3D hoặc tích chập tách biệt không-thời gian $(2+1)\text{D}$ để trực tiếp suy luận ra khung hình trung gian. Ưu điểm là kiến trúc đơn giản, suy luận một lượt cho cả 3 thời điểm, nhưng nhược điểm cố hữu là khả năng xử lý chuyển động lớn bị giới hạn cứng bởi vùng tiếp nhận (\textit{receptive field}) của bộ lọc tích chập.
+    \item \textbf{Hướng tiếp cận ước lượng Optical Flow tường minh (Flow-based + Backward Warping):}
+    Tiêu biểu là \textbf{RIFE / IFNet} [2]. Mô hình trực tiếp ước lượng trường dòng quang học trung gian hai chiều $F_{t \to 0}$ và $F_{t \to 1}$ từ khung hình đích tại thời điểm $t$ ngược về hai khung hình biên $I_0, I_1$ theo cơ chế thô-đến-tinh (\textit{coarse-to-fine}), sau đó dùng phép biến dạng ngược (\textit{backward warping}) để kéo pixel và đặc trưng về đúng vị trí, hòa trộn qua mặt nạ che khuất (\textit{occlusion mask}) $M_t$ rồi tinh chỉnh bằng mạng hậu xử lý \texttt{RefineUNet}.
+    \item \textbf{Hướng tiếp cận lai CNN -- Vision Transformer (Hybrid Attention VFI):}
+    Tiêu biểu là \textbf{EMA-VFI} [3]. Mô hình khai thác cơ chế \textit{Cross-Frame Attention} giữa các khung hình nhằm mô hình hóa đồng thời thông tin chuyển động (\textit{motion}) và diện mạo (\textit{appearance}). Để tránh chi phí tính toán bậc hai $O((HW)^2)$ của Global Attention trên ảnh độ phân giải cao, chú ý được giới hạn trong các cửa sổ cục bộ $8 \times 8$ và cửa sổ dịch chuyển (\textit{shifted windows}) ở các tầng đặc trưng độ phân giải thấp ($H/4, H/8$).
+    \item \textbf{Hướng tiếp cận kim tự tháp đa tỉ lệ cho chuyển động cực lớn (Scale-Agnostic Large-Motion Pyramid):}
+    Tiêu biểu là \textbf{Google FILM} [4] (\textit{Frame Interpolation for Large Motion}). FILM sử dụng bộ trích xuất đặc trưng chia sẻ trọng số trên kim tự tháp sâu 7 mức (xuống tới $H/64$) để các dịch chuyển cực lớn ở độ phân giải gốc thu nhỏ về vài pixel ở đỉnh kim tự tháp, kết hợp nội suy đệ quy chia đôi tại điểm giữa $t = 0.5$ và huấn luyện với hàm mất mát phong cách \textit{VGG Gram-Matrix Style Loss} giúp giữ độ sắc nét rất cao.
+\end{enumerate}
+
+\section{Biến dạng ảnh ngược khả vi (Differentiable Backward Warping)}
+
+Trong các kiến trúc sử dụng \textit{Optical Flow} như \texttt{IFNet} và \texttt{EMAVFINet}, phép biến dạng ảnh ngược (\textit{Backward Warping}) là toán tử lõi giúp tái định vị pixel từ khung hình nguồn $I_s$ sang khung hình đích tại thời điểm $t$ mà vẫn đảm bảo đạo hàm chảy qua được để huấn luyện đầu-cuối (\textit{end-to-end}).
+
+Cho trường dòng quang học $F_{t \to s}(x, y) = (\Delta x, \Delta y) \in \mathbb{R}^{2 \times H \times W}$ biểu diễn vector dịch chuyển (tính bằng đơn vị pixel) từ tọa độ $(x, y)$ trên khung hình đích về tọa độ tương ứng trên khung hình nguồn $I_s$. Tọa độ lấy mẫu trên ảnh nguồn là:
+\begin{equation}
+    x' = x + \Delta x, \qquad y' = y + \Delta y.
+\end{equation}
+Để tương thích với hàm nội suy song tuyến tính \texttt{torch.nn.functional.grid\_sample} ở chế độ \texttt{align\_corners=True}, tọa độ pixel $(x', y')$ được chuẩn hóa về hệ tọa độ $[-1, 1]^2$:
+\begin{equation}
+    u(x') = \frac{2x'}{W - 1} - 1, \qquad v(y') = \frac{2y'}{H - 1} - 1,
+\end{equation}
+và giá trị điểm ảnh sau khi warp được tính bằng nội suy song tuyến tính với chế độ đệm biên \texttt{padding\_mode="border"}:
+\begin{equation}
+    \tilde{I}_{s \to t}(x, y) = \mathcal{W}(I_s, F_{t \to s})(x, y) = \text{BilinearSample}\!\left(I_s,\; u(x + \Delta x),\; v(y + \Delta y)\right).
+\end{equation}
+Khi có hai ảnh đã biến dạng $\tilde{I}_{0 \to t}$ và $\tilde{I}_{1 \to t}$ cùng mặt nạ che khuất $M_t \in [0, 1]^{1 \times H \times W}$, khung hình thô hòa trộn được tổng hợp theo công thức:
+\begin{equation}
+    \hat{I}_t^{\text{merged}} = M_t \odot \tilde{I}_{0 \to t} + (1 - M_t) \odot \tilde{I}_{1 \to t}.
+\end{equation}
+Cơ chế này cho phép mô hình tự học việc chọn hoàn toàn pixel từ $I_0$ ($M_t \approx 1$) tại các vùng bị che khuất ở $I_1$, và ngược lại ($M_t \approx 0$) tại các vùng mới lộ ra ở $I_1$.
+
+\section{Các hàm mất mát tổng hợp (Composite Loss Functions)}
+
+Việc lựa chọn hàm mất mát quyết định trực tiếp sự đánh đổi giữa độ trung thực pixel (\textit{distortion}) và độ sắc nét tri giác (\textit{perceptual quality}). Trong hệ thống \texttt{dfg}, hàm mất mát tổng hợp được định nghĩa trên miền \texttt{float32} như sau:
+\begin{equation}
+    \mathcal{L}_{\text{total}}(\hat{I}, I) = \lambda_{\text{charb}}\mathcal{L}_{\text{Charb}} + \lambda_{\text{lap}}\mathcal{L}_{\text{Lap}} + \lambda_{\text{perc}}\mathcal{L}_{\text{LPIPS}} + \lambda_{\text{style}}\mathcal{L}_{\text{Style}}.
+    \label{eq:composite_loss}
+\end{equation}
+
+\subsection{Charbonnier Loss}
+Là phiên bản trơn hóa khả vi tại $0$ của chuẩn $L_1$, ít nhạy cảm với nhiễu ngoại lai hơn MSE ($L_2$) và giúp hạn chế hiện tượng làm mờ biên:
+\begin{equation}
+    \mathcal{L}_{\text{Charb}}(\hat{I}, I) = \frac{1}{3HW}\sum_{c, y, x} \sqrt{\left(\hat{I}_{c,y,x} - I_{c,y,x}\right)^2 + \varepsilon^2}, \qquad \varepsilon = 10^{-3}.
+\end{equation}
+
+\subsection{Multi-Scale Laplacian Pyramid Loss}
+Để bảo toàn các chi tiết tần số cao (đường viền vật thể, họa tiết nhỏ), ảnh dự đoán và ảnh đích được phân rã qua kim tự tháp Laplacian $L = 4$ mức bằng bộ lọc Gaussian $5 \times 5$ tách biệt ($[1, 4, 6, 4, 1]/16$):
+\begin{equation}
+    \mathcal{L}_{\text{Lap}}(\hat{I}, I) = \frac{1}{L + 1}\sum_{\ell=0}^{L} \left\| \text{Lap}_\ell(\hat{I}) - \text{Lap}_\ell(I) \right\|_1,
+\end{equation}
+trong đó $\text{Lap}_\ell(I) = G_\ell(I) - \text{Up}(G_{\ell+1}(I))$ là dải tần số chi tiết ở mức $\ell$ và $\text{Lap}_L(I) = G_L(I)$ là ảnh nền tần số thấp nhất.
+
+\subsection{Perceptual Loss (LPIPS)}
+Đo khoảng cách tri giác trong không gian đặc trưng sâu của mạng \texttt{VGG-16} tiền huấn luyện (đóng băng trọng số và ép kiểu bắt buộc sang \texttt{float32} nhằm tránh sai số lượng tử của \texttt{bfloat16}):
+\begin{equation}
+    \mathcal{L}_{\text{LPIPS}}(\hat{I}, I) = \sum_{\ell} \frac{1}{H_\ell W_\ell} \sum_{h, w} \left\| w_\ell \odot \left(\hat{\phi}^\ell_{h,w}(\hat{I}) - \hat{\phi}^\ell_{h,w}(I)\right) \right\|_2^2,
+\end{equation}
+với $\hat{\phi}^\ell$ là bản đồ đặc trưng chuẩn hóa đơn vị theo kênh ở tầng $\ell$ và $w_\ell$ là vector trọng số hiệu chuẩn tri giác.
+
+\subsection{VGG-16 Gram-Matrix Style Loss và Đánh đổi Perception--Distortion}
+Theo định lý \textit{Perception--Distortion Trade-off} (Blau \& Michaeli, 2018), một mô hình tối ưu thuần sai số điểm ảnh sẽ hội tụ về trung bình có điều kiện $\mathbb{E}[I_t \mid I_0, I_1]$, tạo ra ảnh mờ khi phân bố hậu nghiệm đa đỉnh (chuyển động lớn bất định). Lấy cảm hứng từ Google FILM, hệ thống tích hợp thêm \textbf{VGG-16 Gram-Matrix Style Loss} trích xuất qua 3 tầng đặc trưng đầu của \texttt{VGG-16} (\texttt{relu1\_2}, \texttt{relu2\_2}, \texttt{relu3\_3}). Với bản đồ đặc trưng $F_\ell \in \mathbb{R}^{C_\ell \times H_\ell W_\ell}$, ma trận Gram chuẩn hóa được tính bởi:
+\begin{equation}
+    \mathcal{G}_\ell(F_\ell) = \frac{1}{C_\ell H_\ell W_\ell} F_\ell F_\ell^\top \in \mathbb{R}^{C_\ell \times C_\ell},
+\end{equation}
+và hàm mất mát phong cách là chuẩn $L_1$ trung bình giữa các ma trận Gram:
+\begin{equation}
+    \mathcal{L}_{\text{Style}}(\hat{I}, I) = \frac{1}{3} \sum_{\ell \in \{1, 2, 3\}} \left\| \mathcal{G}_\ell(\phi_\ell(\hat{I})) - \mathcal{G}_\ell(\phi_\ell(I)) \right\|_1.
+\end{equation}
+Bằng cách khớp tương quan thống kê giữa các kênh đặc trưng, $\mathcal{L}_{\text{Style}}$ phạt mạnh các vùng bị làm mờ và buộc mô hình tái tạo kết cấu sắc nét giống phân bố ảnh thực.
+
+\section{Các độ đo đánh giá chất lượng và hiệu năng}
+
+Để đánh giá toàn diện cả chất lượng khung hình đơn lẻ, độ mượt theo thời gian và chi phí triển khai, nhóm sử dụng 8 chỉ số chuẩn:
+
+\begin{itemize}
+    \item \textbf{PSNR (Peak Signal-to-Noise Ratio, dB, càng cao càng tốt):}
+    \begin{equation}
+        \text{PSNR}(\hat{I}, I) = 10 \log_{10}\!\left(\frac{1.0}{\text{MSE}(\hat{I}, I)}\right).
+    \end{equation}
+    \item \textbf{SSIM (Structural Similarity Index, $[0, 1]$, càng cao càng tốt):} Đo tương đồng về độ sáng ($\mu$), độ tương phản ($\sigma$) và cấu trúc cục bộ bằng cửa sổ Gaussian $11 \times 11$ ($\sigma = 1.5$):
+    \begin{equation}
+        \text{SSIM}(x, y) = \frac{(2\mu_x\mu_y + C_1)(2\sigma_{xy} + C_2)}{(\mu_x^2 + \mu_y^2 + C_1)(\sigma_x^2 + \sigma_y^2 + C_2)}.
+    \end{equation}
+    \item \textbf{LPIPS (Learned Perceptual Image Patch Similarity, VGG backbone, càng thấp càng tốt):} Phản ánh độ sắc nét và mức độ chân thực gần với cảm nhận thị giác con người hơn PSNR.
+    \item \textbf{Temporal Flicker Error (càng thấp càng tốt):} Đo sai lệch độ biến thiên theo thời gian trên chuỗi 5 khung hình hoàn chỉnh $\mathbf{S} = [I_0, \hat{I}_{0.25}, \hat{I}_{0.50}, \hat{I}_{0.75}, I_1]$ so với chuỗi chuẩn $\mathbf{S}^*$:
+    \begin{equation}
+        \text{Flicker}(\mathbf{S}, \mathbf{S}^*) = \frac{1}{4}\sum_{k=0}^{3} \left\| \left|\mathbf{S}_{k+1} - \mathbf{S}_k\right| - \left|\mathbf{S}^*_{k+1} - \mathbf{S}^*_k\right| \right\|_1.
+    \end{equation}
+    \item \textbf{Hiệu năng tính toán tại 720p HD ($720 \times 1280$):} Số lượng tham số (\texttt{Params}, triệu), số phép nhân-cộng (\texttt{GMACs}) cho 1 khoảng 4$\times$, độ trễ suy luận mỗi khoảng (\texttt{Latency}, ms), tốc độ xuất video slow-motion (\texttt{4$\times$ Output FPS} $= 4 / t_{\text{interval}}$), và bộ nhớ GPU đỉnh (\texttt{Peak VRAM}, MB).
+\end{itemize}

@@ -1,0 +1,87 @@
+\chapter{Thiết kế hệ thống, Dữ liệu và Quy trình Huấn luyện}
+
+\section{Bộ dữ liệu Adobe240 và Chống rò rỉ dữ liệu (Zero Split Leakage)}
+
+Nhóm sử dụng tập dữ liệu chuẩn \textbf{Adobe240-fps} [5], bao gồm các đoạn video quay thực tế ở tốc độ 240 khung hình/giây bằng camera hành trình GoPro và điện thoại cầm tay (chủ yếu ở độ phân giải $1280 \times 720$), chứa đa dạng chuyển động camera, xe cộ, người đi bộ, người đi xe đạp và cây cối.
+
+Trong quá trình xây dựng pipeline chuẩn bị dữ liệu (\texttt{src/dfg/data/prepare.py}), nhóm đã phát hiện và xử lý hai vấn đề quan trọng:
+\begin{enumerate}
+    \item \textbf{Bảo toàn tốc độ 240\,FPS gốc và chuẩn hóa PTS:} Phiên bản trích xuất ban đầu vô tình giải mã luồng proxy 30\,FPS khiến khoảng cách chuyển động giữa hai frame liên tiếp lớn bất thường (khiến PSNR bão hòa chỉ ở mức $\sim 23.5\text{ dB}$). Sau khi chuyển sang giải mã trực tiếp các video gốc 240\,FPS kèm chuẩn hóa nhãn thời gian đơn điệu (\textit{monotonic PTS normalization}) và định dạng JPEG chất lượng cao (\texttt{-q:v 2}), chất lượng huấn luyện tăng vọt lên mức $35.5$--$36.4\text{ dB}$ trên tập validation.
+    \item \textbf{Phân tách nghiêm ngặt theo cấp độ clip (\texttt{clip\_id}):} Một sai lầm phổ biến trong VFI là chia ngẫu nhiên các cửa sổ khung hình, dẫn đến các khung hình liền kề cùng một video rơi vào cả tập \texttt{train} và \texttt{test}. Lớp \texttt{HighFPSSequenceDataset} cưỡng chế kiểm tra tính rời nhau tuyệt đối của \texttt{clip\_id} và đường dẫn thư mục trước khi khởi tạo \texttt{DataLoader}.
+\end{enumerate}
+
+\begin{table}[H]
+    \centering
+    \caption{Thống kê phân chia dữ liệu Adobe240 theo cấp độ clip độc lập (Zero Split Leakage)}
+    \label{tab:adobe240_splits}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}lrrl@{}}
+        \toprule
+        \textbf{Tập dữ liệu} & \textbf{Số clip độc lập} & \textbf{Tổng số khung hình (240\,FPS)} & \textbf{Vai trò} \\
+        \midrule
+        \texttt{train} & 93 & 86,657 & Huấn luyện đa bước thời gian \\
+        \texttt{val} & 20 & 20,087 & Theo dõi hội tụ và chọn checkpoint tốt nhất \\
+        \texttt{test} & 20 & 17,395 & Đánh giá độc lập cuối cùng (chưa từng thấy) \\
+        \midrule
+        \textbf{Tổng cộng} & \textbf{133} & \textbf{124,139} & \textbf{Hoàn toàn không chồng lấp clip} \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\section{Chiến lược Multi-Stride Training và Tối ưu trên RTX 4080 12\,GB}
+
+Nếu chỉ huấn luyện ở \texttt{temporal\_stride = 4} (tương ứng nội suy 60\,FPS $\to$ 240\,FPS), khoảng dịch chuyển pixel giữa các khung hình neo rất nhỏ, khiến mô hình suy giảm mạnh khi áp dụng lên video đời thực 30\,FPS hoặc 20\,FPS. Do đó, nhóm thiết kế chiến lược \textbf{Multi-Stride Training}:
+
+\begin{itemize}
+    \item \textbf{Lấy mẫu đa bước thời gian:} Tập huấn luyện sinh đồng thời các cửa sổ ở 4 mức bước nhảy \texttt{temporal\_strides = [4, 8, 12, 16]} (tương ứng video nguồn $60, 30, 20, 15\text{ FPS}$). Với mỗi bước $s$, 3 khung hình đích luôn nằm chính xác tại các vị trí $i + s/4$, $i + s/2$, và $i + 3s/4$.
+    \item \textbf{Kích thước vùng cắt và Tăng cường dữ liệu (Augmentation):} Cắt ngẫu nhiên vùng không gian lớn $384 \times 384$ (giúp chứa trọn các quỹ đạo chuyển động lớn mà không bị mất vật thể ra ngoài biên), kết hợp lật ngang, lật dọc, xoay $90^\circ$ và đảo ngược thứ tự thời gian (\textit{temporal reversal}, xác suất $0.5$).
+    \item \textbf{Cấu hình huấn luyện thống nhất cho cả 3 kiến trúc $K=4$:}
+    \begin{itemize}
+        \item \textbf{Độ chính xác hỗn hợp:} \texttt{torch.amp.autocast(\allowbreak "cuda",\allowbreak\ dtype=torch.bfloat16)} giúp giảm gần một nửa mức tiêu thụ VRAM và tránh lỗi tràn số của \texttt{fp16}; riêng \texttt{LPIPS} và \texttt{VGGStyleLoss} được ép kiểu tường minh sang \texttt{float32}.
+        \item \textbf{Kích thước batch hiệu dụng thống nhất ($B_{\text{eff}} = 8$):} \texttt{IFNet} và \texttt{EMAVFINet} chạy \texttt{batch\_size = 4, grad\_accum = 2}; riêng \texttt{FLAVRNet} chạy \texttt{batch\_size = 2, grad\_accum = 4} để nằm an toàn trong ngưỡng 12\,GB VRAM.
+        \item \textbf{Lịch học và Hàm mất mát nền:} Bộ tối ưu \texttt{AdamW} ($\text{weight\_decay} = 10^{-4}$), lịch học \textit{Cosine Annealing} từ $2 \times 10^{-4}$ xuống $10^{-6}$ với 2 epoch warmup, cắt chuẩn gradient \texttt{grad\_clip\_norm = 1.0}, giới hạn $2{,}000$ batch/epoch trong 15 epoch ($30{,}000$ mini-batch mỗi mô hình). Trọng số hàm mất mát nền: $\lambda_{\text{charb}} = 1.0$, $\lambda_{\text{lap}} = 0.5$, $\lambda_{\text{perc}} = 0.12$.
+        \item \textbf{Tinh chỉnh VGG Gram Style (\texttt{ifnet\_k4\_style\_ft}):} Khởi tạo chỉ phần trọng số mô hình (\texttt{--init-from runs/\allowbreak ifnet\_k4\_multistride/\allowbreak best\_psnr.pt}) với optimizer/scheduler mới, chạy 3 epoch ($1{,}500$ batch/epoch, $lr = 5 \times 10^{-5} \to 10^{-6}$) với $\lambda_{\text{perc}} = 0.25$ và $\lambda_{\text{style}} = 40.0$ (được hiệu chuẩn dựa trên độ lớn đo thực tế $\mathcal{L}_{\text{Style}} \approx 4.4 \times 10^{-4}$ so với $\mathcal{L}_{\text{Charb}} \approx 1.8 \times 10^{-2}$).
+        \item \textbf{Độ tin cậy vận hành:} Lưu checkpoint nguyên tử (\textit{atomic save via tempfile + rename}), tự động tiếp tục huấn luyện từ \texttt{last.pt} (\textit{auto-resume}) và bắt tín hiệu \texttt{SIGINT}/\texttt{SIGTERM} an toàn mà không làm hỏng tệp trọng số.
+    \end{itemize}
+\end{itemize}
+
+\section{Kiến trúc Hệ thống Suy luận Video và Trình diễn Thực tế}
+
+Để biến các mô hình nghiên cứu thành một ứng dụng xử lý video thực tế có khả năng chạy ổn định trên video HD/Full-HD/4K dài tùy ý, nhóm xây dựng đường ống suy luận streaming trong \texttt{src/dfg/engine/inferencer.py} và \texttt{src/dfg/video/ffmpeg\_io.py}:
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[
+        node distance=0.45cm and 0.45cm,
+        stage/.style={rectangle, draw=black!75, rounded corners=3pt, thick, align=center, minimum height=0.95cm, minimum width=2.4cm, font=\scriptsize\bfseries},
+        arr/.style={-{Stealth[length=2.2mm]}, thick, black!75}
+    ]
+        \node[stage, fill=blue!12] (read) {\texttt{FFmpeg} Reader \\ Streaming Pipe};
+        \node[stage, fill=yellow!18, right=of read] (cut) {Scene-Cut Guard \\ \texttt{0.5 MAD + 0.5 EMD}};
+        \node[stage, fill=green!14, right=of cut] (tile) {Raised-Cosine Tiling \\ + \texttt{pad(64)} + Model};
+        \node[stage, fill=orange!15, right=of tile] (gate) {Static-Background \\ Anti-Bleed Gate};
+        \node[stage, fill=purple!12, right=of gate] (write) {\texttt{FFmpeg} Writer \\ \texttt{yuv420p} + Audio $0.25\times$};
+
+        \draw[arr] (read) -- (cut);
+        \draw[arr] (cut) -- (tile);
+        \draw[arr] (tile) -- (gate);
+        \draw[arr] (gate) -- (write);
+    \end{tikzpicture}%
+    }
+    \caption{Đường ống suy luận video 4$\times$ Slow-Motion đầu-cuối với bộ nhớ RAM hằng số}
+    \label{fig:inference_pipeline}
+\end{figure}
+
+\begin{enumerate}
+    \item \textbf{Streaming FFmpeg I/O và làm chậm âm thanh:} Sử dụng cặp tiến trình con \texttt{ffmpeg} và \texttt{ffprobe} đọc/ghi khung hình thô theo luồng (\texttt{stdin}/\texttt{stdout}) với hàng đợi trượt chỉ giữ $K$ khung hình trong RAM, xuất chuẩn \texttt{libx264}/\texttt{yuv420p} tương thích mọi trình phát, kèm tùy chọn làm chậm âm thanh $0.25\times$ bằng chuỗi bộ lọc \texttt{atempo=0.5,atempo=0.5}.
+    \item \textbf{Chia ô không gian Raised-Cosine Spatial Tiling:} Với video vượt quá ngưỡng 1080p (\texttt{tile\_size="auto"}), khung hình được chia thành các ô $768 \times 768$ chồng lấp $64$ pixel. Trọng số pha trộn hai chiều $W(y, x)$ sử dụng cửa sổ cosine nâng cao và được chuẩn hóa sao cho $\sum_m W_m(y, x) = 1$ tại mọi tọa độ (kể cả viền và góc ảnh -- tính chất \textit{Partition of Unity}), triệt tiêu hoàn toàn vết ghép ô (\textit{tiling seams}).
+    \item \textbf{Bảo vệ chuyển cảnh đột ngột (Scene-Cut Guard):} Với mỗi khoảng $[I_0, I_1]$, hệ thống tính điểm khác biệt kết hợp giữa sai lệch điểm ảnh trung bình (MAD) và khoảng cách phân phối màu tích lũy 1D (Earth Mover's Distance trên biểu đồ 16 mức):
+    \begin{equation}
+        S_{\text{cut}}(I_0, I_1) = 0.5 \cdot \text{MAD}(I_0, I_1) + 0.5 \cdot \text{EMD}_{\text{CDF}}(I_0, I_1).
+    \end{equation}
+    Khi $S_{\text{cut}} \ge \theta_{\text{cut}}$, mô hình bỏ qua bước nội suy và nhân bản khung hình neo nhằm tránh hiệu ứng hòa trộn bóng ma qua ranh giới hai cảnh hoàn toàn khác nhau.
+    \item \textbf{Bộ lọc chống lem nền tĩnh nhận biết bóng đổ (Shadow-Aware Static-Background Anti-Bleed Gate):} Khi một vật thể lớn di chuyển nhanh sát nền tĩnh giàu họa tiết (ví dụ bàn tay xoay khối Rubik ngay trên bàn phím cơ), tầng flow thô ($1/8$ và $1/4$) có thể làm rò rỉ vector chuyển động 1--3\,pixel sang các phím tĩnh gần đó. Bộ lọc \texttt{suppress\_static\_\allowbreak background\_bleed} kết hợp phát hiện cấu trúc tĩnh không nhạy với thay đổi độ sáng mềm (bóng đổ bàn tay) và phép đóng hình thái học (\textit{morphological closing}) trên vùng tiền cảnh chuyển động, khóa chặt các điểm ảnh nền tĩnh về tham chiếu tuyến tính trong khi giữ nguyên 100\% dự đoán của mạng trên vật thể đang chuyển động.
+    \item \textbf{Giao diện CLI và Gradio 6 Studio:} Toàn bộ tác vụ dữ liệu, huấn luyện, đánh giá, so sánh và xuất video được hợp nhất dưới công cụ dòng lệnh \texttt{dfg} (\texttt{Typer + Rich}) cùng ứng dụng web \texttt{Gradio 6} hỗ trợ hai chế độ: suy luận đơn mô hình kèm bản đồ \textit{HSV Optical Flow} theo thời gian thực và chế độ \textit{Architecture Race} chạy đua trực tiếp giữa \texttt{FLAVR}, \texttt{IFNet}, \texttt{EMA-VFI} và \texttt{FILM}.
+\end{enumerate}

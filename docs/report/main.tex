@@ -1,0 +1,133 @@
+\documentclass[12pt,a4paper,oneside]{report}
+
+% Language and font encoding
+\usepackage{iftex}
+\ifXeTeX
+  \usepackage{fontspec}
+  \setmainfont{Liberation Serif}
+  \setsansfont{Liberation Sans}
+  \setmonofont[Scale=0.88]{Liberation Mono}
+  \usepackage{babel}
+  \babelprovide[import, main]{vietnamese}
+\else\ifLuaTeX
+  \usepackage{fontspec}
+  \setmainfont{Liberation Serif}
+  \setsansfont{Liberation Sans}
+  \setmonofont[Scale=0.88]{Liberation Mono}
+  \usepackage{babel}
+  \babelprovide[import, main]{vietnamese}
+\else
+  \usepackage[T5]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage[vietnamese]{babel}
+\fi\fi
+
+% Margins and geometry (symmetric 2.5cm margins for clean 2-sided printing)
+\usepackage[margin=2.5cm]{geometry}
+
+% Math packages
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsfonts}
+
+% Graphics and diagrams
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,calc,decorations.pathreplacing,backgrounds}
+\usetikzlibrary{shapes.geometric,arrows.meta,fit}
+\usepackage{xcolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[most]{tcolorbox}
+
+% Tables and formatting
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{float}
+\usepackage{caption}
+
+% Header and footer
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Deep Frame Generation (\texttt{dfg}) -- Báo cáo Bài tập lớn}
+\fancyfoot[C]{\thepage}
+\setlength{\headheight}{14.7pt}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+% Section formatting
+\usepackage{titlesec}
+\titleformat{\chapter}[display]
+  {\normalfont\huge\bfseries\centering}{\chaptername\ \thechapter}{10pt}{\Huge}
+\titleformat{\section}
+  {\normalfont\large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}
+  {\normalfont\normalsize\bfseries}{\thesubsection}{1em}{}
+
+% Listings configuration for Python and YAML
+\usepackage{listings}
+
+\definecolor{codegreen}{rgb}{0,0.55,0}
+\definecolor{codegray}{rgb}{0.48,0.48,0.48}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.96,0.96,0.94}
+
+\lstset{
+  backgroundcolor=\color{backcolour},
+  commentstyle=\color{codegreen},
+  keywordstyle=\color{blue}\bfseries,
+  numberstyle=\tiny\color{codegray},
+  stringstyle=\color{codepurple},
+  basicstyle=\ttfamily\footnotesize,
+  breakatwhitespace=false,
+  breaklines=true,
+  captionpos=b,
+  keepspaces=true,
+  numbers=left,
+  numbersep=5pt,
+  showspaces=false,
+  showstringspaces=false,
+  showtabs=false,
+  tabsize=4
+}
+
+% Hyperref setup
+\usepackage{xurl}
+\usepackage{hyperref}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=black,
+    filecolor=magenta,
+    urlcolor=blue,
+    pdftitle={Bao cao Bai tap lon - Deep Frame Generation (dfg)},
+    pdfauthor={Nhom thuc hien DFG},
+}
+
+\emergencystretch=1.5em
+
+\begin{document}
+
+% Title Page
+\include{title}
+
+% Front matter: Table of Contents, List of Figures, List of Tables
+\pagenumbering{roman}
+\tableofcontents
+\clearpage
+\listoffigures
+\listoftables
+\clearpage
+\pagenumbering{arabic}
+
+% Chapters
+\include{chap1}
+\include{chap2}
+\include{chap3}
+\include{chap4}
+\include{chap5}
+\include{chap6}
+\include{refs}
+
+\end{document}

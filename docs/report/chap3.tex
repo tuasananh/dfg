@@ -1,0 +1,113 @@
+\chapter{Kiến trúc các mô hình nội suy khung hình}
+
+\section{Giao diện chuẩn hóa chung và Cân bằng dung lượng}
+
+Mọi mô hình trong \texttt{dfg} đều kế thừa từ lớp trừu tượng \texttt{BaseFrameGenerator} (\texttt{src/dfg/models/\allowbreak base.py}), áp đặt thống nhất các hợp đồng kỹ thuật:
+\begin{itemize}
+    \item \textbf{Căn chỉnh không gian bội số 64 (\texttt{pad\_to\_multiple(64)}):} Trước khi đưa vào mạng, tensor đầu vào được đệm đối xứng biên (\textit{replicate padding}) lên bội số gần nhất của 64 theo cả chiều cao và chiều rộng; sau khi suy luận xong, \texttt{unpad()} cắt chính xác về kích thước gốc $(H, W)$. Ràng buộc bội 64 đảm bảo đồng bộ hoàn hảo cho 4 tầng giảm mẫu U-Net ($H/16$) và các cửa sổ Transformer $8 \times 8$ tại tỷ lệ $H/8$ ($8 \times 8 = 64$).
+    \item \textbf{Mã hóa thời gian Fourier (\texttt{TimestepEmbedding}):} Thời điểm nội suy vô hướng $t \in (0, 1)$ được ánh xạ qua 32 tần số sin/cos tăng theo thang logarit và mạng MLP 2 tầng (\texttt{SiLU}), giúp mạng điều chế đặc trưng trơn tru cho mọi $t$.
+    \item \textbf{Cân bằng tham số (Capacity Parity):} Ba mô hình tự huấn luyện được tinh chỉnh chiều kênh sao cho tổng số tham số đều nằm sát mốc $10\text{M}$--$11.35\text{M}$, cho phép đánh giá công bằng ưu/nhược điểm của từng trường phái kiến trúc.
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{So sánh tổng quan kiến trúc và dung lượng tham số của 4 mô hình trong nghiên cứu}
+    \label{tab:arch_matrix}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}llcccc@{}}
+        \toprule
+        \textbf{Mô hình} & \textbf{Trường phái kiến trúc} & \textbf{Ngữ cảnh $K$} & \textbf{Tham số (M)} & \textbf{Optical Flow} & \textbf{Nguồn trọng số} \\
+        \midrule
+        \texttt{FLAVRNet} & Flow-free $(2+1)\text{D}$ 3D U-Net & 4 & 9.99 & Không & Tự huấn luyện (Adobe240) \\
+        \texttt{EMAVFINet} & Hybrid CNN + $8\times 8$ Shifted-Window Transformer & 4 & 10.96 & Có (Flow-guided) & Tự huấn luyện (Adobe240) \\
+        \texttt{IFNet} & 4-Scale Coarse-to-Fine Optical Flow + RefineUNet & 4 & 11.35 & Có (4 tỉ lệ) & Tự huấn luyện (Adobe240) \\
+        \midrule
+        \texttt{FILMNet} & 7-Level Scale-Agnostic Pyramid + Recursive $t=0.5$ & 2 & 34.44 & Nội tại (TorchScript) & Pretrained Google (Vimeo-90K) \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\section{Kiến trúc FLAVRNet (Flow-Free 3D Spatiotemporal U-Net)}
+
+\texttt{FLAVRNet} (\texttt{src/dfg/models/flavr.py}, $9.99\text{M}$ tham số) đại diện cho trường phái \textbf{không sử dụng Optical Flow}. Thay vì tính toán vector dịch chuyển pixel tường minh, mô hình xử lý toàn bộ $K=4$ khung hình đầu vào dưới dạng một thể tích không-thời gian $(B, 3, K, H, W)$ thông qua mạng mã hóa--giải mã 3D U-Net với các khối tích chập tách biệt $(2+1)\text{D}$:
+\begin{itemize}
+    \item \textbf{Khối tích chập tách biệt $(2+1)\text{D}$:} Mỗi phép tích chập 3D đầy đủ $3 \times 3 \times 3$ được phân tách thành một tích chập không gian $1 \times 3 \times 3$ theo sau bởi một tích chập thời gian $3 \times 1 \times 1$ kết hợp hàm kích hoạt \texttt{LeakyReLU} và kết nối tắt (\textit{residual skip}). Cách tách này giúp tăng gấp đôi tính phi tuyến đồng thời giảm chi phí tham số so với Conv3D thuần túy.
+    \item \textbf{Kiến trúc Encoder--Decoder 4 tầng:} Bộ mã hóa giảm mẫu chỉ theo chiều không gian $(1, 2, 2)$ qua 4 tầng (xuống $H/16 \times W/16$) nhằm bảo toàn hoàn toàn thông tin thứ tự thời gian $K=4$ tại nút thắt cổ chai (\textit{bottleneck}). Bộ giải mã khôi phục độ phân giải qua \texttt{ConvTranspose3d} kết hợp nối tắt (\textit{skip connections}) đa tầng.
+    \item \textbf{Đầu ra đồng thời 3 khung hình:} Tại tầng cuối cùng, chiều thời gian được gộp thành $3 \times 3 = 9$ kênh RGB tương ứng trực tiếp với $[\hat{I}_{0.25}, \hat{I}_{0.50}, \hat{I}_{0.75}]$ chỉ trong một lần truyền xuôi (\textit{single forward pass}).
+\end{itemize}
+
+\textbf{Đặc tính kỹ thuật:} Mặc dù \texttt{FLAVRNet} có số tham số nhỏ nhất ($9.99\text{M}$), việc duy trì thể tích đặc trưng 5 chiều $(B, C, K, H, W)$ xuyên suốt các tầng độ phân giải cao khiến số phép tính (\texttt{2978.6 GMACs} tại 720p) và bộ nhớ kích hoạt VRAM (\texttt{5889 MB}) tăng gấp hơn $2\times$ so với \texttt{IFNet}. Đồng thời, do thiếu phép warping tường minh, khi biên độ chuyển động vượt quá vùng tiếp nhận hiệu dụng của kernel 3D, mô hình dễ sinh hiện tượng bóng ma.
+
+\section{Kiến trúc IFNet (Coarse-to-Fine Optical Flow + RefineUNet)}
+
+\texttt{IFNet} (\texttt{src/dfg/models/ifnet.py}, $11.35\text{M}$ tham số) đại diện cho trường phái \textbf{ước lượng Optical Flow tường minh đa tỉ lệ} lấy cảm hứng từ RIFE và được nâng cấp sâu cho ngữ cảnh 4 khung hình ($K=4$):
+
+\begin{enumerate}
+    \item \textbf{Bộ trích xuất đặc trưng tách biệt (\texttt{ContextEncoder}):} Một mạng CNN dùng chung trọng số trích xuất kim tự tháp đặc trưng 4 mức $[H, H/2, H/4, H/8]$ cho các khung hình đầu vào. Quan trọng hơn, quá trình phân tích nội bộ cho thấy việc đưa trực tiếp đặc trưng CNN chưa chuẩn hóa vào đầu vào ước lượng flow gây mất ổn định gradient; do đó nhóm đã thiết kế tách bạch hoàn toàn (\textit{decoupled}): bộ ước lượng flow hoạt động trực tiếp trên ảnh RGB và dòng quang học bước trước, còn đặc trưng đa tầng của \texttt{ContextEncoder} được warp bằng flow cuối để nuôi trực tiếp cho \texttt{RefineUNet}.
+    \item \textbf{4 khối ước lượng dòng quang học thô-đến-tinh (\texttt{IFBlock}, tỷ lệ \texttt{scales = [8, 4, 2, 1]}):}
+    Mỗi khối \texttt{IFBlock} nhận vào ảnh biên $I_0, I_1$, ảnh đã warp $\tilde{I}_{0 \to t}, \tilde{I}_{1 \to t}$, bản đồ thời gian $t$, mặt nạ che khuất bước trước và trường flow hiện tại. Bên trong mỗi khối áp dụng giảm mẫu nội bộ $4\times$ (hai tầng Conv stride 2), chuỗi các khối residual có độ giãn (\textit{dilated convolutions}) tăng dần, rồi khôi phục độ phân giải bằng \texttt{ConvTranspose2d} (stride 4) để dự đoán phần dư $(\Delta F_{t \to 0}, \Delta F_{t \to 1}, \Delta M_t)$ cộng dồn ở độ chính xác \texttt{float32}.
+    \item \textbf{Ngoại suy ngữ cảnh 4 khung hình ($K=4$) không kỳ dị:}
+    Từ trường flow trung tâm $(F_{t \to 0}, F_{t \to 1})$, hệ thống ngoại suy dòng quang học trỏ tới hai khung hình biên ngoài $I_{-1}$ và $I_2$ bằng công thức vận tốc đều không phụ thuộc $1/t$ (tránh chia cho 0 tại biên):
+    \begin{equation}
+        F_{t \to -1} = 2F_{t \to 0} - F_{t \to 1}, \qquad F_{t \to 2} = 2F_{t \to 1} - F_{t \to 0}.
+    \end{equation}
+    Các đặc trưng của $I_{-1}$ và $I_2$ sau khi warp theo hai trường flow này cung cấp ngữ cảnh gia tốc và che khuất quý giá cho giai đoạn tổng hợp.
+    \item \textbf{Mạng tổng hợp tinh chỉnh (\texttt{RefineUNet}):}
+    Một mạng U-Net 4 mức ($H \dots H/8$) nhận ảnh hòa trộn thô $\hat{I}_t^{\text{merged}}$, ảnh đã warp, trường flow, mặt nạ $M_t$, và toàn bộ đặc trưng đã warp từ 4 khung hình neo để dự đoán phần dư RGB tinh chỉnh $\Delta \hat{I}_t$ cùng trọng số điều chỉnh cuối cùng.
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[
+        node distance=0.55cm and 0.65cm,
+        box/.style={rectangle, draw=black!75, rounded corners=3pt, thick, align=center, minimum height=0.9cm, font=\footnotesize},
+        enc/.style={box, fill=blue!12, draw=blue!70!black},
+        flow/.style={box, fill=green!14, draw=green!55!black},
+        ref/.style={box, fill=orange!15, draw=orange!75!black},
+        arr/.style={-{Stealth[length=2.3mm]}, thick, black!75}
+    ]
+        \node[box, fill=gray!12] (inp) {Anchors $K=4$ \\ $[I_{-1}, I_0, I_1, I_2],\; t$};
+
+        \node[flow, right=0.8cm of inp, yshift=0.85cm] (f8) {\texttt{IFBlock} \\ Scale $1/8$};
+        \node[flow, right=0.55cm of f8] (f4) {\texttt{IFBlock} \\ Scale $1/4$};
+        \node[flow, right=0.55cm of f4] (f2) {\texttt{IFBlock} \\ Scale $1/2$};
+        \node[flow, right=0.55cm of f2] (f1) {\texttt{IFBlock} \\ Scale $1/1$};
+
+        \node[enc, right=0.8cm of inp, yshift=-0.95cm, minimum width=3.4cm] (ctx) {\texttt{ContextEncoder} \\ Kim tự tháp đặc trưng $[H \dots H/8]$};
+        \node[box, fill=purple!12, draw=purple!70!black, right=0.7cm of ctx, minimum width=3.1cm] (warp) {\texttt{Backward Warp} \\ Ảnh + Đặc trưng $K=4$};
+
+        \node[ref, right=0.85cm of f1, yshift=-0.9cm, minimum width=2.2cm, minimum height=1.35cm] (unet) {\texttt{RefineUNet} \\ (4-Scale U-Net) \\ $\hat{I}_t^{\text{merged}} + \Delta \hat{I}_t$};
+
+        \draw[arr] (inp.east) -- ++(0.35,0) |- (f8.west);
+        \draw[arr] (inp.east) -- ++(0.35,0) |- (ctx.west);
+        \draw[arr] (f8) -- (f4);
+        \draw[arr] (f4) -- (f2);
+        \draw[arr] (f2) -- (f1);
+        \draw[arr] (ctx) -- (warp);
+        \draw[arr] (f1.south) |- (warp.north);
+        \draw[arr] (f1.east) -| (unet.north);
+        \draw[arr] (warp.east) -| (unet.south);
+    \end{tikzpicture}%
+    }
+    \caption{Kiến trúc \texttt{IFNet} ($11.35\text{M}$ tham số) với 4 tầng ước lượng Optical Flow tách biệt khỏi \texttt{ContextEncoder} và mạng hậu xử lý \texttt{RefineUNet}}
+    \label{fig:ifnet_arch}
+\end{figure}
+
+\section{Kiến trúc EMAVFINet (Hybrid CNN + Shifted-Window Transformer)}
+
+\texttt{EMAVFINet} (\texttt{src/dfg/models/emavfi.py}, $10.96\text{M}$ tham số) kết hợp trích xuất đặc trưng CNN đa tầng với cơ chế \textbf{Inter-Frame Cross-Attention Transformer} nhằm nắm bắt tương quan chuyển động--diện mạo phi cục bộ:
+
+\begin{itemize}
+    \item \textbf{Chú ý cửa sổ cục bộ và dịch chuyển ($8 \times 8$ Local/Shifted Window Attention):} Thay vì áp dụng Global Attention trên toàn ảnh (gây tràn bộ nhớ VRAM 12\,GB ở 720p/1080p), mô hình chỉ đặt các khối Cross-Frame Transformer ở tầng $H/4$ và $H/8$ với kích thước cửa sổ cố định $8 \times 8$ và độ dịch chuyển nửa cửa sổ ($4$ pixel) giữa các tầng liên tiếp. Độ phức tạp giảm từ $O((HW)^2)$ xuống tuyến tính $O(HW \cdot 64)$.
+    \item \textbf{Hòa trộn hướng dẫn bởi Flow (Flow-Guided Synthesis):} Tương tự \texttt{IFNet}, phiên bản nâng cấp của \texttt{EMAVFINet} kết hợp các tầng ước lượng dòng quang học đa tỉ lệ với đặc trưng đã được làm giàu qua Inter-Frame Attention trước khi đưa vào bộ giải mã tổng hợp khung hình cuối.
+\end{itemize}
+
+\section{Mô hình đối chiếu FILMNet (Google Research Pretrained)}
+
+Nhằm thiết lập một mốc tham chiếu ngoại lai chuẩn SOTA (\textit{external baseline}), nhóm tích hợp trực tiếp mô hình \textbf{Google FILM} qua lớp bọc \texttt{FILMNet} (\texttt{src/dfg/models/film.py}, $34.44\text{M}$ tham số -- gấp $\sim 3\times$ ba mô hình tự huấn luyện):
+\begin{itemize}
+    \item \textbf{Trọng số và kiến trúc:} Nạp trực tiếp mô hình TorchScript \texttt{film\_net\_fp16.pt} được huấn luyện trên tập \texttt{Vimeo-90K} ($51{,}312$ cảnh độc lập) với kim tự tháp đặc trưng 7 mức (yêu cầu đệm biên \texttt{pad\_to\_multiple(128)}) và hàm mất mát \textit{VGG Gram Style Loss}.
+    \item \textbf{Nội suy 4$\times$ bằng đệ quy chia đôi ($t = 0.5$):} Thay vì nội suy một lượt, \texttt{FILMNet} thực hiện 3 lần gọi đệ quy điểm giữa: $\hat{I}_{0.50} = f(I_0, I_1, 0.5)$, sau đó $\hat{I}_{0.25} = f(I_0, \hat{I}_{0.50}, 0.5)$ và $\hat{I}_{0.75} = f(\hat{I}_{0.50}, I_1, 0.5)$. Cơ chế này rút ngắn biên độ chuyển động một nửa ở tầng đệ quy thứ hai nhưng làm tăng độ trễ suy luận lên $728\text{ ms/khoảng}$ tại 720p HD.
+\end{itemize}
