@@ -23,6 +23,7 @@ dist/
 *.onnx
 *.mp4
 *.mov
+*.MOV
 *.avi
 *.mkv
 *.png

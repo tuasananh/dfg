@@ -210,6 +210,50 @@ Thứ hai, ngay cả khi bị cắt xuống chỉ còn 2 khung hình đầu vào
 
 Thứ ba, khi đặt cạnh Google FILM (cũng là mô hình $K=2$ nhưng lớn gấp ba lần), IFNet ($K=2$) vẫn thua nhẹ FILM ở Stride 8 (28.63 so với 29.19\,dB) và Stride 12 (25.36 so với 25.82\,dB). Chính việc bổ sung thêm hai khung hình biên ngoài ($K=4$) mới là bước ngoặt giúp IFNet vượt lên trên FILM ở cả PSNR, SSIM lẫn Temporal Flicker. Nói ngắn gọn, IFNet ($K=2$) phù hợp khi cần ưu tiên tối đa tốc độ xuất video (16.4\,FPS ở 720p), còn IFNet ($K=4$) là điểm cân bằng tối ưu cho chất lượng tổng thể.
 
+\subsection{Đánh giá ngoài miền dữ liệu trên video tự quay 120\,FPS thực tế}
+\label{sec:ablation_ood_120fps}
+
+Một câu hỏi rất tự nhiên khi đánh giá trên Adobe240 là liệu các mô hình tự huấn luyện chỉ còn lợi thế khi chạy trong cùng miền dữ liệu, hay vẫn giữ được chất lượng khi gặp một video quay trong nhà bằng điện thoại hoàn toàn khác biệt. Để trả lời thẳng thắn câu hỏi này bằng số liệu có ảnh chuẩn thực sự (Ground Truth) thay vì chỉ nhìn bằng mắt, nhóm tự quay một đoạn video giải khối Rubik tốc độ cao ở chuẩn 120\,FPS gốc bằng điện thoại iPhone 11 Pro đặt cố định trên giá đỡ, với bàn phím cơ có nhiều ký tự mảnh ngay phía sau bàn tay.
+
+Từ đoạn 4.5 giây có thao tác xoay dày nhất (541 khung hình 120\,FPS liên tiếp, không mất khung hình, không nhấp nháy ánh sáng điện 50\,Hz), nhóm chủ động bỏ đi đúng 75\% số khung hình để hạ xuống đầu vào 30\,FPS (136 khung hình), sau đó cho toàn bộ các mô hình nội suy ngược 4$\times$ lên lại 120\,FPS và chấm trực tiếp 405 khung hình nội suy với đúng 405 khung hình thật đã bị cắt bỏ. Kết quả định lượng nằm ở Bảng~\ref{tab:rubiks_ood_120fps} và ảnh phóng đại ngay giữa một pha xoay mặt Rubik nhanh nằm ở Hình~\ref{fig:rubiks120_ood}.
+
+\begin{table}[H]
+    \centering
+    \caption{Kết quả kiểm thử ngoài miền dữ liệu trên 405 khung hình nội suy 30$\to$120\,FPS của video tự quay giải Rubik 120\,FPS}
+    \label{tab:rubiks_ood_120fps}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}lcccc@{}}
+        \toprule
+        Mô hình & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & LPIPS (VGG) $\downarrow$ & Temporal Flicker $\downarrow$ \\
+        \midrule
+        IFNet ($K=4$, 11.35M, bật bộ lọc nền tĩnh) & 33.09 & 0.9083 & 0.2074 & 0.01020 \\
+        IFNet ($K=4$, 11.35M, tắt bộ lọc nền tĩnh) & 32.52 & 0.8976 & 0.2158 & 0.01038 \\
+        IFNet + VGG Style FT ($K=4$, bật bộ lọc nền tĩnh) & 32.72 & 0.9043 & 0.2070 & 0.01050 \\
+        IFNet ($K=2$, 10.96M, bật bộ lọc nền tĩnh) & 32.81 & 0.9080 & 0.2088 & 0.01022 \\
+        FLAVR ($K=4$, 9.99M) & 33.07 & 0.9074 & 0.2099 & 0.01010 \\
+        EMA-VFI ($K=4$, 10.96M) & 32.68 & 0.8998 & 0.2122 & 0.01036 \\
+        \midrule
+        \textit{Google FILM (Pretrained, 34.44M)} & \textit{33.63} & \textit{0.9065} & \textit{0.2052} & \textit{0.00971} \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/rubiks120_ood_comparison.png}
+    \caption{So sánh trực tiếp khung hình giữa pha xoay Rubik ($t=0.50$) cùng bản đồ sai số nhân 5 lần so với ảnh camera 120\,FPS thật}
+    \label{fig:rubiks120_ood}
+\end{figure}
+
+Thí nghiệm trên video tự quay 120\,FPS mang lại ba kết quả rất rõ ràng:
+
+Thứ nhất, đây là bằng chứng định lượng trực tiếp trên ảnh chuẩn 120\,FPS thật cho hiệu quả của bộ lọc chống lem nền tĩnh (Static-Background Anti-Bleed Gate). Chỉ riêng việc bật bộ lọc trên IFNet ($K=4$) giúp tăng thẳng +0.57\,dB PSNR (từ 32.52 lên 33.09\,dB), nâng SSIM thêm +0.0107 (lên 0.9083, mức cao nhất trong toàn bộ 7 cấu hình kể cả FILM) và giảm LPIPS tới 0.0084. Nhìn vào hàng dưới của Hình~\ref{fig:rubiks120_ood}, phần bàn phím cơ ở góc trên bên trái sáng rực sai số khi tắt bộ lọc đã chuyển sang tối hoàn toàn khi bật bộ lọc.
+
+Thứ hai, trong nhóm các mô hình tự huấn luyện, IFNet ($K=4$, bật lọc) tiếp tục đứng đầu về PSNR (33.09\,dB) và SSIM (0.9083), nhỉnh hơn bản IFNet ($K=2$) +0.28\,dB, còn bản tinh chỉnh Style FT đạt điểm LPIPS tốt nhất nhóm tự huấn luyện (0.2070). Đáng chú ý là trên cảnh có nền bàn và bàn phím đứng yên chiếm phần lớn khung hình, FLAVR bám rất sát IFNet về điểm trung bình toàn khung (33.07 so với 33.09\,dB), nhưng khi soi vào đúng tầng Rubik đang xoay 90 độ ở Hình~\ref{fig:rubiks120_ood}, tất cả các mô hình đều gặp thách thức rõ rệt bởi chuyển động xoay góc lớn kết hợp che khuất ngón tay.
+
+Thứ ba, khi rời khỏi Adobe240 sang bối cảnh trong nhà hoàn toàn mới, Google FILM (được huấn luyện trên hơn 51 nghìn cảnh Vimeo-90K, gấp 3 lần tham số và chậm hơn 2.4 lần) vượt lên trước IFNet +0.54\,dB PSNR (33.63 so với 33.09\,dB) và nhỉnh hơn về LPIPS (0.2052 so với 0.2074), trong khi IFNet vẫn nhỉnh hơn FILM về SSIM (0.9083 so với 0.9065). Điều này phản ánh trung thực khoảng cách về độ đa dạng dữ liệu huấn luyện mà nhóm phân tích ngay ở mục hạn chế tiếp theo.
+
 \section{Những điểm còn hạn chế và các ca lỗi thường gặp}
 
 Nhìn thẳng vào kết quả thực tế, hệ thống hiện tại vẫn còn bốn điểm chưa thật sự hoàn hảo:
