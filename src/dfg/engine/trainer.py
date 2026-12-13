@@ -50,6 +50,7 @@ _LOSS_KEYS: tuple[str, ...] = (
     "loss/charbonnier",
     "loss/laplacian",
     "loss/perceptual",
+    "loss/style",
 )
 _REQUIRED_CKPT_KEYS: frozenset[str] = frozenset(
     {"epoch", "global_step", "model_state", "optimizer_state", "scheduler_state", "config"}
@@ -1091,6 +1092,26 @@ class Trainer:
                         )
                     )
 
+    def _load_model_weights(self, ckpt_path: Path) -> None:
+        """Load model weights only (fresh optimizer/scheduler/epoch=1) for fine-tuning."""
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Init checkpoint not found: {ckpt_path}")
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict) or "model_state" not in ckpt:
+            raise ValueError(f"Init checkpoint {ckpt_path} is missing 'model_state'")
+        ckpt_cfg = ckpt.get("config")
+        ckpt_model = ckpt_cfg.get("model") if isinstance(ckpt_cfg, dict) else None
+        if isinstance(ckpt_model, dict):
+            if ckpt_model.get("arch") != self.cfg.model.arch:
+                raise ValueError(
+                    f"Init checkpoint arch {ckpt_model.get('arch')!r} != config {self.cfg.model.arch!r}."
+                )
+            if ckpt_model.get("context_frames") != self.cfg.model.context_frames:
+                raise ValueError(
+                    f"Init checkpoint K={ckpt_model.get('context_frames')} != config K={self.cfg.model.context_frames}."
+                )
+        self.model.load_state_dict(ckpt["model_state"])
+
     def run(
         self,
         resume_from: str | Path | None = None,
@@ -1098,6 +1119,7 @@ class Trainer:
         *,
         fresh: bool = False,
         auto_resume: bool = True,
+        init_from: str | Path | None = None,
     ) -> TrainResult:
         """Execute training up to `stop_after_epoch` or `cfg.train.epochs`.
 
@@ -1107,10 +1129,14 @@ class Trainer:
             fresh: If True, remove existing run artifacts in `output_dir` and start at Epoch 1.
             auto_resume: If True and `resume_from` is None, resume from `output_dir/last.pt`
                 when present.
+            init_from: Optional checkpoint to load model weights from when starting a fresh
+                fine-tuning run (ignored if resuming from `last.pt`).
 
         Returns:
             `TrainResult` including `interrupted`, `already_complete`, and `resumed_from` flags.
         """
+        if init_from is not None and resume_from is not None:
+            raise ValueError("Cannot specify both `init_from` and `resume_from`.")
         last_ckpt = self.output_dir / "last.pt"
         best_psnr_ckpt = self.output_dir / "best_psnr.pt"
         best_lpips_ckpt = self.output_dir / "best_lpips.pt"
@@ -1118,6 +1144,8 @@ class Trainer:
         target_epoch, already_complete, skip_noop_writes = self._resolve_resume_and_target(
             resume_from, stop_after_epoch, fresh=fresh, auto_resume=auto_resume
         )
+        if init_from is not None and self._resumed_from is None and not already_complete:
+            self._load_model_weights(Path(init_from))
         if already_complete and skip_noop_writes:
             self._shutdown_loaders()
             summary_path = self.output_dir / "train_summary.json"
@@ -1187,11 +1215,13 @@ def train_from_config(
     *,
     fresh: bool = False,
     auto_resume: bool = True,
+    init_from: str | Path | None = None,
 ) -> TrainResult:
     """Load `config_path` with optional dot overrides and execute training.
 
-    Supports `fresh=True` to discard prior run artifacts in `output_dir`, and
-    `auto_resume=True` (default) to continue automatically from `output_dir/last.pt`.
+    Supports `fresh=True` to discard prior run artifacts in `output_dir`,
+    `init_from=<ckpt>` for weights-only fine-tuning, and `auto_resume=True` (default)
+    to continue automatically from `output_dir/last.pt`.
     """
     cfg = load_config(config_path, overrides=overrides)
     trainer = Trainer(
@@ -1200,4 +1230,9 @@ def train_from_config(
         eval_lpips=eval_lpips,
         show_progress=show_progress,
     )
-    return trainer.run(resume_from=resume_from, fresh=fresh, auto_resume=auto_resume)
+    return trainer.run(
+        resume_from=resume_from,
+        fresh=fresh,
+        auto_resume=auto_resume,
+        init_from=init_from,
+    )

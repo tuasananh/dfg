@@ -632,3 +632,69 @@ def test_interrupt_mid_epoch_preserves_completed_epoch_and_defers_save(
     assert res_term.interrupted
     assert res_term.epochs_completed == 1
     assert res_term.global_step == 2
+
+
+def test_init_from_finetune_weights_only_and_guards(
+    tmp_path: Path,
+    synthetic_smoke_manifest: Path,
+) -> None:
+    """Verify weights-only fine-tune warm-start starts fresh at Epoch 1 and guards mismatches."""
+    base_dir = tmp_path / "base_run"
+    base_overrides = {
+        "model.arch": "ifnet",
+        "model.context_frames": 2,
+        "data.manifest_path": str(synthetic_smoke_manifest),
+        "data.patch_size": 64,
+        "data.num_workers": 0,
+        "loss.perceptual_weight": 0.0,
+        "train.batch_size": 2,
+        "train.grad_accum_steps": 1,
+        "train.max_train_batches": 1,
+        "train.max_val_batches": 1,
+        "train.warmup_epochs": 0,
+        "train.epochs": 2,
+        "train.amp_dtype": "fp32",
+        "train.output_dir": str(base_dir),
+    }
+    res_base = Trainer(
+        load_config("configs/smoke.yaml", overrides=base_overrides),
+        device=torch.device("cpu"),
+        eval_lpips=False,
+        show_progress=False,
+    ).run()
+    assert res_base.epochs_completed == 2
+
+    ft_dir = tmp_path / "ft_run"
+    cfg_ft = load_config(
+        "configs/smoke.yaml",
+        overrides={**base_overrides, "train.epochs": 1, "train.output_dir": str(ft_dir)},
+    )
+    res_ft = Trainer(cfg_ft, device=torch.device("cpu"), eval_lpips=False, show_progress=False).run(
+        init_from=res_base.last_checkpoint
+    )
+    assert res_ft.epochs_completed == 1
+    assert res_ft.global_step == 1
+    assert res_ft.resumed_from is None
+    assert "loss/style" in res_ft.history[0]
+
+    # Mutual exclusivity guard with resume_from
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        Trainer(cfg_ft, device=torch.device("cpu"), eval_lpips=False, show_progress=False).run(
+            init_from=res_base.last_checkpoint,
+            resume_from=res_base.last_checkpoint,
+        )
+
+    # Architecture mismatch guard
+    cfg_mismatch = load_config(
+        "configs/smoke.yaml",
+        overrides={
+            **base_overrides,
+            "model.arch": "flavr",
+            "train.epochs": 1,
+            "train.output_dir": str(tmp_path / "ft_bad"),
+        },
+    )
+    with pytest.raises(ValueError, match="Init checkpoint arch"):
+        Trainer(
+            cfg_mismatch, device=torch.device("cpu"), eval_lpips=False, show_progress=False
+        ).run(init_from=res_base.last_checkpoint)

@@ -448,6 +448,13 @@ def train(
             "(by default, <output_dir>/last.pt is resumed automatically)."
         ),
     ] = None,
+    init_from: Annotated[
+        Path | None,
+        typer.Option(
+            help="Warm-start model weights only from a pretrained checkpoint for fine-tuning "
+            "(fresh optimizer/LR schedule starting at Epoch 1)."
+        ),
+    ] = None,
     fresh: Annotated[
         bool,
         typer.Option(
@@ -488,8 +495,12 @@ def train(
     _require_file(config, "Config")
     if fresh and resume is not None:
         raise typer.BadParameter("Cannot use --fresh and --resume together.")
+    if init_from is not None and resume is not None:
+        raise typer.BadParameter("Cannot use --init-from and --resume together.")
     if resume is not None:
         _require_file(resume, "Resume checkpoint")
+    if init_from is not None:
+        _require_file(init_from, "Init checkpoint")
     if manifest is not None:
         _require_file(manifest, "Manifest")
 
@@ -507,6 +518,7 @@ def train(
             config_path=config,
             overrides=overrides or None,
             resume_from=resume,
+            init_from=init_from,
             eval_lpips=not no_lpips,
             show_progress=progress,
             fresh=fresh,

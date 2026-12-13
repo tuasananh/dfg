@@ -1,0 +1,30 @@
+_base_: ../base.yaml
+name: ifnet_k4_style_ft
+
+model:
+  arch: ifnet
+  context_frames: 4
+
+data:
+  manifest_path: data/adobe240/manifest.json
+  patch_size: 384
+  temporal_stride: 4
+  temporal_strides: [4, 8, 12, 16]
+
+loss:
+  charbonnier_weight: 1.0
+  laplacian_weight: 0.5
+  perceptual_weight: 0.25
+  style_weight: 40.0
+
+train:
+  epochs: 3
+  warmup_epochs: 1
+  lr: 0.00005
+  min_lr: 0.000001
+  batch_size: 4
+  grad_accum_steps: 2
+  max_train_batches: 1500
+  max_val_batches: 250
+  train_all_timesteps: false
+  output_dir: runs/ifnet_k4_style_ft
