@@ -14,6 +14,7 @@ dist/
 # Artifacts, datasets, checkpoints, logs, and generated media
 /data/
 /runs/
+/runs_archive/
 /checkpoints/
 /results/
 *.pt
