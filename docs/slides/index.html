@@ -1,0 +1,1537 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Deep Frame Generation (IT3190 — HUST SoICT) | Defense Presentation</title>
+<style>
+  :root {
+    --navy: #0f172a;
+    --navy-2: #1e293b;
+    --slate: #334155;
+    --muted: #64748b;
+    --bg: #f8fafc;
+    --white: #ffffff;
+    --border: #cbd5e1;
+    --soft: #f1f5f9;
+    --crimson: #b91c1c;
+    --crimson-bg: #fef2f2;
+    --teal: #0f766e;
+    --teal-bg: #f0fdfa;
+    --teal-bright: #2dd4bf;
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --purple: #6d28d9;
+    --purple-bg: #f5f3ff;
+    --sky: #38bdf8;
+    --slide-w: 1280px;
+    --slide-h: 720px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #020617;
+    font-family: "Liberation Sans", "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: var(--slate);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #deck {
+    position: relative;
+    width: var(--slide-w);
+    height: var(--slide-h);
+    transform-origin: center center;
+    box-shadow: 0 28px 90px rgba(0, 0, 0, 0.65);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  .slide {
+    position: absolute;
+    inset: 0;
+    width: var(--slide-w);
+    height: var(--slide-h);
+    background: var(--bg);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .slide.active { display: flex; }
+
+  /* Top Accent Stripe */
+  .top-bar { height: 7px; width: 100%; flex-shrink: 0; }
+  .bg-teal { background: var(--teal); }
+  .bg-crimson { background: var(--crimson); }
+  .bg-blue { background: var(--blue); }
+  .bg-amber { background: var(--amber); }
+  .bg-navy { background: var(--navy); }
+
+  /* Standard Slide Header */
+  .s-header {
+    padding: 14px 48px 10px 48px;
+    flex-shrink: 0;
+  }
+  .tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--soft);
+    border: 1px solid var(--border);
+    margin-bottom: 6px;
+  }
+  .tag-teal { color: var(--teal); }
+  .tag-crimson { color: var(--crimson); }
+  .tag-blue { color: var(--blue); }
+  .tag-amber { color: var(--amber); }
+  .tag-navy { color: var(--navy); }
+
+  .s-title {
+    font-size: 29px;
+    font-weight: 800;
+    color: var(--navy);
+    line-height: 1.18;
+    letter-spacing: -0.015em;
+  }
+  .s-sub {
+    font-size: 14.5px;
+    color: var(--muted);
+    margin-top: 4px;
+    line-height: 1.3;
+  }
+  .s-divider {
+    height: 1.5px;
+    background: var(--border);
+    margin: 0 48px;
+    flex-shrink: 0;
+  }
+
+  /* Main Slide Body */
+  .s-body {
+    flex: 1;
+    padding: 14px 48px 10px 48px;
+    display: flex;
+    gap: 20px;
+    min-height: 0;
+  }
+  .s-body.col { flex-direction: column; gap: 14px; }
+
+  /* Standard Slide Footer */
+  .s-footer {
+    height: 36px;
+    padding: 0 48px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--muted);
+    flex-shrink: 0;
+    background: var(--bg);
+  }
+  .s-footer strong { color: var(--navy); font-size: 12px; }
+
+  /* Cards */
+  .card {
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+  }
+  .card.accent-top::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 5px;
+    background: var(--accent, var(--blue));
+  }
+  .card-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--accent, var(--navy));
+    margin-bottom: 8px;
+    margin-top: 2px;
+  }
+  .card-soft-blue { background: var(--blue-bg); border-color: #93c5fd; }
+  .card-soft-teal { background: var(--teal-bg); border-color: #5eead4; }
+  .card-soft-amber { background: var(--amber-bg); border-color: #fcd34d; }
+  .card-soft-crimson { background: var(--crimson-bg); border-color: #fca5a5; }
+  .card-soft-purple { background: var(--purple-bg); border-color: #c4b5fd; }
+  .card-dark { background: var(--navy); border-color: var(--teal); color: #e2e8f0; }
+
+  /* Bullet Lists */
+  ul.clean { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+  ul.clean.tight { gap: 5px; }
+  ul.clean li {
+    font-size: 13.8px;
+    line-height: 1.38;
+    padding-left: 16px;
+    position: relative;
+    color: var(--slate);
+  }
+  ul.clean li::before {
+    content: "▪";
+    position: absolute;
+    left: 0;
+    top: 0;
+    font-weight: 800;
+    color: var(--bullet, var(--teal));
+  }
+  ul.clean li strong { color: var(--navy); }
+  ul.clean.sm li { font-size: 12.8px; line-height: 1.34; }
+
+  /* Tables */
+  table.data {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.4px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  table.data th {
+    background: var(--navy);
+    color: #fff;
+    padding: 7px 8px;
+    font-weight: 700;
+    text-align: center;
+    line-height: 1.2;
+  }
+  table.data th:first-child, table.data td:first-child { text-align: left; padding-left: 12px; }
+  table.data td {
+    padding: 6px 8px;
+    text-align: center;
+    border-bottom: 1px solid #e2e8f0;
+    color: var(--slate);
+  }
+  table.data tbody tr:nth-child(even) { background: var(--soft); }
+  table.data tbody tr:nth-child(odd) { background: var(--white); }
+  table.data tbody tr.hi { background: var(--teal-bg) !important; }
+  table.data tbody tr.hi td { color: var(--teal); font-weight: 700; }
+  table.data td:first-child { font-weight: 700; color: var(--navy); }
+  table.data tbody tr.hi td:first-child { color: var(--teal); }
+  table.data.amber-head th { background: var(--amber); }
+  table.data.crimson-head th { background: var(--crimson); }
+  table.data.compact { font-size: 11.6px; }
+  table.data.compact th, table.data.compact td { padding: 5px 7px; }
+
+  /* Media / Figure Containers */
+  .fig-box {
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .fig-box img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    display: block;
+    border-radius: 4px;
+  }
+  .fig-cap {
+    font-size: 11.8px;
+    font-weight: 700;
+    text-align: center;
+    margin-top: 6px;
+    line-height: 1.25;
+  }
+
+  /* Interactive Media Switcher (Image <-> Embedded HTML5 Videos) */
+  .media-stage {
+    background: #0b1120;
+    border: 1.5px solid #334155;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .media-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 10px;
+    background: #0f172a;
+    border-bottom: 1px solid #334155;
+    flex-shrink: 0;
+  }
+  .m-tab {
+    background: #1e293b;
+    color: #cbd5e1;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .m-tab:hover { background: #334155; color: #fff; }
+  .m-tab.active {
+    background: var(--teal);
+    color: #fff;
+    border-color: var(--teal-bright);
+  }
+  .media-viewport {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #020617;
+    padding: 6px;
+  }
+  .media-pane {
+    display: none;
+    width: 100%;
+    height: 100%;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+  }
+  .media-pane.active { display: flex; }
+  .media-pane img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    background: #fff;
+    border-radius: 4px;
+  }
+  .media-pane video {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    border-radius: 4px;
+    background: #000;
+    outline: none;
+  }
+  .video-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    background: #0f172a;
+    border-top: 1px solid #1e293b;
+    font-size: 11.5px;
+    color: #94a3b8;
+    flex-shrink: 0;
+  }
+  .v-btns { display: flex; gap: 6px; align-items: center; }
+  .v-btn {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #475569;
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .v-btn:hover { background: #334155; }
+  .v-btn.on { background: var(--teal); border-color: var(--teal-bright); color: #fff; }
+
+  /* Cover Slide (Slide 1) */
+  .slide.cover {
+    background: linear-gradient(135deg, #0b1224 0%, #0f172a 58%, #132238 100%);
+    color: #fff;
+    flex-direction: row;
+  }
+  .cover-stripe-1 { width: 20px; background: var(--crimson); flex-shrink: 0; }
+  .cover-stripe-2 { width: 7px; background: #14b8a6; flex-shrink: 0; }
+  .cover-inner {
+    flex: 1;
+    padding: 46px 68px 40px 60px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .cover-uni {
+    font-size: 14px;
+    font-weight: 700;
+    color: #94a3b8;
+    letter-spacing: 0.04em;
+    border-top: 1.5px solid #334155;
+    padding-top: 14px;
+  }
+  .cover-course {
+    font-size: 13.5px;
+    color: var(--sky);
+    margin-top: 6px;
+    font-weight: 600;
+  }
+  .cover-title {
+    font-size: 56px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    color: #fff;
+    line-height: 1.08;
+    margin-top: 16px;
+  }
+  .cover-subtitle {
+    font-size: 24px;
+    color: #e2e8f0;
+    margin-top: 14px;
+    line-height: 1.32;
+    max-width: 1020px;
+  }
+  .cover-team-box {
+    background: rgba(30, 41, 59, 0.86);
+    border: 1px solid #334155;
+    border-radius: 12px;
+    padding: 20px 28px;
+    display: grid;
+    grid-template-columns: 320px 1px 1fr;
+    gap: 28px;
+    align-items: center;
+  }
+  .cover-label { font-size: 12px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
+  .cover-val { font-size: 21px; font-weight: 800; color: #fff; margin-top: 6px; }
+  .cover-date { font-size: 13.5px; color: var(--sky); margin-top: 6px; font-weight: 600; }
+  .cover-vsep { height: 76px; background: #475569; }
+  .cover-members { font-size: 17px; font-weight: 700; color: #fff; margin-top: 8px; line-height: 1.5; }
+  .cover-kpis {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 20px;
+  }
+  .kpi-pill {
+    background: rgba(30, 41, 59, 0.9);
+    border-radius: 10px;
+    padding: 14px 18px;
+    border: 1.5px solid var(--kc);
+    border-top: 6px solid var(--kc);
+  }
+  .kpi-pill .kt { font-size: 15px; font-weight: 800; color: #fff; }
+  .kpi-pill .ks { font-size: 12.8px; color: #cbd5e1; margin-top: 5px; }
+
+  /* Pipeline Ribbon (Slide 10) */
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 1fr 22px 1fr 22px 1fr 22px 1fr 22px 1fr;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .pipe-step {
+    border-radius: 8px;
+    padding: 7px 8px;
+    text-align: center;
+    background: var(--soft);
+    border: 1.5px solid var(--blue);
+  }
+  .pipe-step.hi { background: var(--crimson-bg); border-color: var(--crimson); }
+  .pipe-step .pt { font-size: 12px; font-weight: 800; color: var(--blue); }
+  .pipe-step.hi .pt { color: var(--crimson); }
+  .pipe-step .ps { font-size: 10.8px; color: var(--slate); margin-top: 2px; }
+  .pipe-arr { text-align: center; font-size: 16px; font-weight: 800; color: var(--muted); }
+
+  /* Floating Presenter HUD */
+  #hud {
+    position: fixed;
+    bottom: 14px;
+    right: 18px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(15, 23, 42, 0.88);
+    backdrop-filter: blur(8px);
+    color: #e2e8f0;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    font-size: 12px;
+    z-index: 100;
+    opacity: 0.32;
+    transition: opacity 0.2s ease;
+  }
+  #hud:hover { opacity: 1; }
+  #hud button {
+    background: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  #hud button:hover { background: var(--teal); border-color: var(--teal-bright); }
+  #hud .timer { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--teal-bright); min-width: 44px; text-align: center; }
+
+  /* Speaker Notes Drawer (toggle with N) */
+  #notes-drawer {
+    position: fixed;
+    left: 20px;
+    bottom: 58px;
+    width: 620px;
+    max-width: calc(100vw - 40px);
+    max-height: 36vh;
+    overflow-y: auto;
+    background: rgba(15, 23, 42, 0.96);
+    color: #e2e8f0;
+    border: 1.5px solid var(--teal);
+    border-radius: 12px;
+    padding: 14px 18px;
+    z-index: 120;
+    display: none;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  }
+  #notes-drawer.open { display: block; }
+  #notes-meta { font-size: 12px; font-weight: 800; color: var(--teal-bright); margin-bottom: 6px; }
+  #notes-text { font-size: 13.5px; line-height: 1.5; white-space: pre-line; }
+
+  /* Slide Overview Grid (toggle with G) */
+  #grid-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.94);
+    z-index: 150;
+    display: none;
+    flex-direction: column;
+    padding: 28px 40px;
+    overflow-y: auto;
+  }
+  #grid-overlay.open { display: flex; }
+  .grid-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: #fff;
+    margin-bottom: 18px;
+  }
+  .grid-cards {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+  }
+  .g-item {
+    background: #1e293b;
+    border: 1.5px solid #334155;
+    border-radius: 10px;
+    padding: 14px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    color: #e2e8f0;
+  }
+  .g-item:hover, .g-item.current { border-color: var(--teal-bright); background: #0f2937; }
+  .g-num { font-size: 11px; font-weight: 800; color: var(--teal-bright); }
+  .g-title { font-size: 14px; font-weight: 700; color: #fff; margin-top: 4px; line-height: 1.3; }
+  .g-time { font-size: 11.5px; color: #94a3b8; margin-top: 6px; }
+
+  /* Hero Stat Boxes (Slide 9) */
+  .hero-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; flex-shrink: 0; }
+  .hero-box { border-radius: 10px; padding: 12px 16px; border: 1.5px solid var(--hc); background: var(--hbg); }
+  .hero-big { font-size: 22px; font-weight: 800; color: var(--hc); }
+  .hero-sub { font-size: 12.6px; color: var(--navy); margin-top: 4px; line-height: 1.35; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="deck">
+
+    <!-- ==================== SLIDE 1 ==================== -->
+    <section class="slide cover active" data-title="Trang bìa & Nhóm thực hiện" data-time="0:00 – 0:30" data-speaker="Trần Tuấn Anh"
+      data-notes="• Chào Thầy Thân Quang Khoát và Hội đồng.&#10;• Nhóm em gồm Trần Tuấn Anh, Lê Thành Trung và Nguyễn Tuấn Long trình bày đề tài Deep Frame Generation: tự xây dựng, huấn luyện từ đầu và so sánh công bằng 3 trường phái kiến trúc học sâu cho nội suy khung hình video 4× (30 → 120 FPS), đối chiếu với Google FILM (34.44M) và kiểm chứng trên video tự quay 120 FPS thật.&#10;• Thời lượng trình bày: 11 phút kèm Demo trực tiếp trên laptop RTX 4080.">
+      <div class="cover-stripe-1"></div>
+      <div class="cover-stripe-2"></div>
+      <div class="cover-inner">
+        <div>
+          <div class="cover-uni">ĐẠI HỌC BÁCH KHOA HÀ NỘI &nbsp;·&nbsp; TRƯỜNG CÔNG NGHỆ THÔNG TIN &amp; TRUYỀN THÔNG (SoICT)</div>
+          <div class="cover-course">BÁO CÁO BÀI TẬP LỚN &nbsp;·&nbsp; NHẬP MÔN HỌC MÁY &amp; KHAI PHÁ DỮ LIỆU (IT3190 — Mã lớp: 175684)</div>
+          <h1 class="cover-title">Deep Frame Generation</h1>
+          <p class="cover-subtitle">Nghiên cứu và So sánh các Kiến trúc Học sâu cho Bài toán Nội suy Khung hình Video 4×</p>
+        </div>
+
+        <div class="cover-team-box">
+          <div>
+            <div class="cover-label">Giảng viên hướng dẫn</div>
+            <div class="cover-val">Thân Quang Khoát</div>
+            <div class="cover-date">Ngày bảo vệ: 16/12/2025</div>
+          </div>
+          <div class="cover-vsep"></div>
+          <div>
+            <div class="cover-label">Nhóm sinh viên thực hiện</div>
+            <div class="cover-members">
+              Trần Tuấn Anh (202416124) &nbsp;·&nbsp; Lê Thành Trung (202400076)<br>
+              Nguyễn Tuấn Long (202416269)
+            </div>
+          </div>
+        </div>
+
+        <div class="cover-kpis">
+          <div class="kpi-pill" style="--kc:#0d9488;">
+            <div class="kt">3 Kiến trúc Tự huấn luyện</div>
+            <div class="ks">FLAVR · EMA-VFI · IFNet (~10–11.35M)</div>
+          </div>
+          <div class="kpi-pill" style="--kc:#0284c7;">
+            <div class="kt">Đánh giá Đa miền Minh bạch</div>
+            <div class="ks">20 clip Adobe240 + Video 120 FPS thật</div>
+          </div>
+          <div class="kpi-pill" style="--kc:#dc2626;">
+            <div class="kt">IFNet (K=4) Dẫn đầu Pareto</div>
+            <div class="ks">30.04 dB (Stride 8) · 13.0 FPS (720p)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 2 ==================== -->
+    <section class="slide" data-title="Bài toán & Động lực" data-time="0:30 – 1:20" data-speaker="Trần Tuấn Anh"
+      data-notes="• Để tạo hiệu ứng quay chậm 4× từ video điện thoại 30 FPS thông thường, mô hình cần sinh thêm 3 khung hình tại t = 0.25, 0.50, 0.75 giữa mỗi cặp khung hình gốc (N_out = 4N − 3).&#10;• Phép lấy trung bình (I_0 + I_1)/2 không tạo chuyển động mà chỉ sinh 2 bóng ma mờ chồng lên nhau.&#10;• 4 thách thức lớn nhóm xử lý xuyên suốt đề tài: chuyển động nhanh phi tuyến (40–80 px), che khuất/lộ nền (occlusion), đánh đổi giữa PSNR và độ nét (Perception–Distortion), cùng giới hạn 12 GB VRAM và lỗi thực tế trên video quay thật.">
+      <div class="top-bar bg-crimson"></div>
+      <div class="s-header">
+        <span class="tag tag-crimson">01 · Đặt vấn đề</span>
+        <h2 class="s-title">Vì sao nội suy khung hình video không đơn giản là lấy trung bình?</h2>
+        <p class="s-sub">Mục tiêu 4× Slow-Motion: từ hai khung hình gốc sinh 3 khung hình sắc nét tại t = 0.25, 0.50, 0.75</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body">
+        <div class="card" style="flex:1.12; justify-content:space-between; align-items:center;">
+          <svg viewBox="0 0 600 410" style="width:100%; height:auto; max-height:430px;">
+            <!-- Frame I0 -->
+            <rect x="16" y="14" width="260" height="112" rx="12" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
+            <circle cx="78" cy="70" r="28" fill="#1d4ed8" stroke="#1e3a8a" stroke-width="2.5"/>
+            <text x="146" y="146" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">I₀: vật thể ở bên trái</text>
+
+            <!-- Frame I1 -->
+            <rect x="324" y="14" width="260" height="112" rx="12" fill="#f8fafc" stroke="#64748b" stroke-width="2"/>
+            <circle cx="522" cy="70" r="28" fill="#1d4ed8" stroke="#1e3a8a" stroke-width="2.5"/>
+            <text x="454" y="146" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">I₁: vật thể ở bên phải</text>
+
+            <!-- Averaging Ghosting -->
+            <rect x="16" y="168" width="260" height="112" rx="12" fill="#fef2f2" stroke="#dc2626" stroke-width="2.5"/>
+            <circle cx="78" cy="224" r="28" fill="#1d4ed8" fill-opacity="0.28" stroke="#1d4ed8" stroke-dasharray="4 3" stroke-width="1.5"/>
+            <circle cx="214" cy="224" r="28" fill="#1d4ed8" fill-opacity="0.28" stroke="#1d4ed8" stroke-dasharray="4 3" stroke-width="1.5"/>
+            <text x="146" y="300" text-anchor="middle" font-size="13.5" font-weight="700" fill="#b91c1c">Trung bình (I₀ + I₁)/2: 2 bóng ma mờ</text>
+
+            <!-- True VFI -->
+            <rect x="324" y="168" width="260" height="112" rx="12" fill="#f0fdfa" stroke="#0f766e" stroke-width="2.5"/>
+            <line x1="382" y1="224" x2="520" y2="224" stroke="#0f766e" stroke-opacity="0.45" stroke-width="3"/>
+            <polygon points="528,224 516,217 516,231" fill="#0f766e" fill-opacity="0.6"/>
+            <circle cx="454" cy="224" r="28" fill="#0f766e" stroke="#115e59" stroke-width="2.5"/>
+            <text x="454" y="300" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Nội suy VFI (t = 0.5): 1 vật thể sắc nét</text>
+
+            <!-- 4x Timeline -->
+            <text x="300" y="334" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Mục tiêu 4× Slow-Motion: sinh 3 khung hình trung gian mỗi khoảng</text>
+            <g transform="translate(22,346)" font-size="14" font-weight="800" text-anchor="middle">
+              <rect x="0"   y="0" width="68" height="44" rx="8" fill="#e2e8f0" stroke="#475569" stroke-width="2"/><text x="34"  y="27" fill="#475569">I₋₁</text>
+              <rect x="81"  y="0" width="68" height="44" rx="8" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/><text x="115" y="27" fill="#1d4ed8">I₀</text>
+              <rect x="162" y="0" width="68" height="44" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="2" stroke-dasharray="5 3"/><text x="196" y="27" fill="#0f766e">Î₀.₂₅</text>
+              <rect x="243" y="0" width="68" height="44" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="2" stroke-dasharray="5 3"/><text x="277" y="27" fill="#0f766e">Î₀.₅₀</text>
+              <rect x="324" y="0" width="68" height="44" rx="8" fill="#ccfbf1" stroke="#0f766e" stroke-width="2" stroke-dasharray="5 3"/><text x="358" y="27" fill="#0f766e">Î₀.₇₅</text>
+              <rect x="405" y="0" width="68" height="44" rx="8" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/><text x="439" y="27" fill="#1d4ed8">I₁</text>
+              <rect x="486" y="0" width="68" height="44" rx="8" fill="#e2e8f0" stroke="#475569" stroke-width="2"/><text x="520" y="27" fill="#475569">I₂</text>
+            </g>
+          </svg>
+          <div style="font-size:13px; font-weight:800; color:var(--teal); text-align:center; padding-top:4px;">
+            Quy tắc 4×: N khung hình vào &nbsp;→&nbsp; N<sub>out</sub> = 4N − 3 khung hình ra
+          </div>
+        </div>
+
+        <div style="flex:1; display:flex; flex-direction:column; gap:14px;">
+          <div class="card accent-top" style="--accent:var(--crimson); flex:1.55;">
+            <div class="card-title">Bốn thách thức cốt lõi của bài toán VFI</div>
+            <ul class="clean" style="--bullet:var(--crimson);">
+              <li><strong>Chuyển động lớn &amp; phi tuyến:</strong> Ở 20–30 FPS, vật thể dịch chuyển 40–80 pixel/khung hình, kèm tăng tốc hoặc rẽ cong.</li>
+              <li><strong>Che khuất &amp; lộ nền (Occlusion):</strong> Điểm ảnh biến mất trước vật thể và mới lộ ra phía sau — trộn thô sẽ gây bóng ma (ghosting).</li>
+              <li><strong>Đánh đổi PSNR vs độ sắc nét:</strong> Hàm mất mát thiên về L1/Charbonnier tối ưu PSNR nhưng làm mờ chi tiết chuyển động nhanh.</li>
+              <li><strong>Giới hạn 12 GB VRAM &amp; video thật:</strong> Attention toàn ảnh tràn bộ nhớ HD; video thực tế gặp cắt cảnh đột ngột và rung nền tĩnh.</li>
+            </ul>
+          </div>
+          <div class="card accent-top card-soft-blue" style="--accent:var(--blue); flex:0.8;">
+            <div class="card-title">Ứng dụng thực tế</div>
+            <ul class="clean sm" style="--bullet:var(--blue);">
+              <li><strong>Quay chậm 4× (30 → 120 FPS):</strong> Thể thao, điện thoại thiếu sáng không quay được 240 FPS gốc.</li>
+              <li><strong>Tăng mượt màn hình &amp; hậu kỳ:</strong> Nâng tần số quét video, phục chế phim cũ mà giữ độ sắc nét tự nhiên.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>2 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 3 ==================== -->
+    <section class="slide" data-title="Các khối nền tảng cốt lõi" data-time="1:20 – 2:20" data-speaker="Trần Tuấn Anh"
+      data-notes="• Ba trụ cột kỹ thuật giúp các mô hình VFI hiện đại vượt qua bài toán bóng ma:&#10;1) Optical Flow + Backward Warping: kéo trực tiếp pixel sắc nét từ I_0, I_1 về thời điểm t — không để lại lỗ trống như forward splatting và khả vi hoàn toàn, kết hợp mặt nạ che khuất M_t để tự chọn khung nhìn thấy rõ điểm ảnh.&#10;2) Kim tự tháp Coarse-to-Fine: ở tỷ lệ 1/8, khoảng nhảy 64 pixel thu về chỉ còn 8 pixel nên tích chập 3×3 dễ dàng bắt hướng chuyển động lớn, sau đó phóng đôi ×2 và cộng phần hiệu chỉnh dư qua 4 tầng.&#10;3) Cửa sổ ngữ cảnh K=4 (thêm I_{-1}, I_2) nắm bắt gia tốc & quỹ đạo cong thay vì bị ép nối thẳng như K=2.">
+      <div class="top-bar bg-blue"></div>
+      <div class="s-header">
+        <span class="tag tag-blue">02 · Cơ sở lý thuyết</span>
+        <h2 class="s-title">Các khối nền tảng cốt lõi của nội suy khung hình hiện đại</h2>
+        <p class="s-sub">Optical Flow, Backward Warping, kim tự tháp Coarse-to-Fine và ngữ cảnh thời gian K = 2 vs K = 4</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col">
+        <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:16px; flex:1.08;">
+          <div class="card accent-top" style="--accent:var(--blue);">
+            <div class="card-title">1. Backward Warping &amp; Mặt nạ M<sub>t</sub></div>
+            <ul class="clean sm" style="--bullet:var(--blue);">
+              <li><strong>Kéo ngược khả vi:</strong> Mỗi tọa độ (x, y) ở thời điểm t tra ngược sang ảnh nguồn qua Optical Flow F<sub>t→0</sub>, F<sub>t→1</sub> bằng nội suy song tuyến tính — không tạo lỗ trống pixel.</li>
+              <li><strong>Hòa trộn Occlusion Mask M<sub>t</sub>:</strong> Î<sub>t</sub> = M<sub>t</sub> ⊙ W<sub>0</sub> + (1 − M<sub>t</sub>) ⊙ W<sub>1</sub> — tự chọn khung hình còn thấy rõ điểm ảnh bị che khuất.</li>
+            </ul>
+          </div>
+          <div class="card accent-top" style="--accent:var(--teal);">
+            <div class="card-title">2. Ước lượng Coarse-to-Fine</div>
+            <ul class="clean sm" style="--bullet:var(--teal);">
+              <li><strong>Thu nhỏ để thấy xa:</strong> Ở ảnh gốc, bộ lọc 3×3 không nhìn tới chuyển động 64 pixel. Ở tỷ lệ 1/8, 64 pixel chỉ còn 8 pixel.</li>
+              <li><strong>Phóng ×2 + cộng phần dư:</strong> Qua 4 tầng (1/8 → 1/4 → 1/2 → 1/1), mạng phóng đôi flow, warp lại ảnh rồi chỉ sửa sai số nhỏ còn sót.</li>
+            </ul>
+          </div>
+          <div class="card accent-top" style="--accent:var(--amber);">
+            <div class="card-title">3. Chuẩn hóa &amp; Ngữ cảnh K = 2 vs 4</div>
+            <ul class="clean sm" style="--bullet:var(--amber);">
+              <li><strong>Hợp đồng chung:</strong> Đệm biên bội số 64 (thỏa cả U-Net H/16 lẫn cửa sổ 8×8 ở H/8), nhúng thời gian Fourier 32 tần số.</li>
+              <li><strong>K = 2 vs K = 4:</strong> Thêm khung hình quá khứ I<sub>−1</sub> và tương lai I<sub>2</sub> giúp suy ra gia tốc &amp; quỹ đạo cong thay vì đoán thẳng đều.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card" style="flex:1; padding:10px 18px; justify-content:center;">
+          <svg viewBox="0 0 1140 210" style="width:100%; height:100%;">
+            <!-- Left: Coarse-to-fine -->
+            <text x="295" y="20" text-anchor="middle" font-size="14.5" font-weight="800" fill="#0f172a">Kim tự tháp Optical Flow từ thô đến tinh (Coarse-to-Fine)</text>
+            <g>
+              <rect x="24" y="88" width="66" height="62" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2.2"/>
+              <line x1="38" y1="128" x2="72" y2="108" stroke="#0f766e" stroke-width="3"/><polygon points="78,105 68,105 73,113" fill="#0f766e"/>
+              <text x="57" y="169" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">1/8 (8 px)</text>
+
+              <line x1="98" y1="118" x2="136" y2="118" stroke="#b45309" stroke-width="2.5"/><polygon points="142,118 133,113 133,123" fill="#b45309"/>
+              <text x="119" y="109" text-anchor="middle" font-size="11" font-weight="800" fill="#b45309">×2 + Δ</text>
+
+              <rect x="148" y="72" width="90" height="84" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2.2"/>
+              <line x1="168" y1="128" x2="216" y2="100" stroke="#0f766e" stroke-width="3"/><polygon points="222,96 211,97 216,105" fill="#0f766e"/>
+              <text x="193" y="175" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">1/4 (16 px)</text>
+
+              <line x1="246" y1="114" x2="286" y2="114" stroke="#b45309" stroke-width="2.5"/><polygon points="292,114 283,109 283,119" fill="#b45309"/>
+              <text x="268" y="105" text-anchor="middle" font-size="11" font-weight="800" fill="#b45309">×2 + Δ</text>
+
+              <rect x="298" y="54" width="116" height="108" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2.2"/>
+              <line x1="322" y1="126" x2="386" y2="88" stroke="#0f766e" stroke-width="3.2"/><polygon points="393,84 381,85 386,93" fill="#0f766e"/>
+              <text x="356" y="182" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">1/2 (32 px)</text>
+
+              <line x1="422" y1="108" x2="460" y2="108" stroke="#b45309" stroke-width="2.5"/><polygon points="466,108 457,103 457,113" fill="#b45309"/>
+              <text x="443" y="99" text-anchor="middle" font-size="11" font-weight="800" fill="#b45309">×2 + Δ</text>
+
+              <rect x="472" y="34" width="136" height="132" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2.4"/>
+              <line x1="500" y1="124" x2="578" y2="76" stroke="#0f766e" stroke-width="3.4"/><polygon points="585,72 573,73 578,81" fill="#0f766e"/>
+              <text x="540" y="186" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">1/1 gốc (64 px)</text>
+            </g>
+
+            <line x1="635" y1="14" x2="635" y2="196" stroke="#e2e8f0" stroke-width="1.5"/>
+
+            <!-- Right: K=2 vs K=4 trajectory -->
+            <text x="890" y="20" text-anchor="middle" font-size="14.5" font-weight="800" fill="#0f172a">Ngữ cảnh thời gian: K = 2 (thẳng đều) vs K = 4 (quỹ đạo cong)</text>
+            <path d="M 680 162 Q 890 -10 1100 162" fill="none" stroke="#0f766e" stroke-width="3.5"/>
+            <!-- K=2 chord -->
+            <line x1="775" y1="98" x2="1005" y2="98" stroke="#dc2626" stroke-width="2.8" stroke-dasharray="8 5"/>
+            <!-- Keypoints -->
+            <circle cx="705" cy="143" r="6.5" fill="#64748b"/><text x="705" y="168" text-anchor="middle" font-size="13" font-weight="700" fill="#64748b">I₋₁</text>
+            <circle cx="775" cy="98" r="7" fill="#1d4ed8"/><text x="775" y="124" text-anchor="middle" font-size="13" font-weight="800" fill="#1d4ed8">I₀</text>
+            <circle cx="1005" cy="98" r="7" fill="#1d4ed8"/><text x="1005" y="124" text-anchor="middle" font-size="13" font-weight="800" fill="#1d4ed8">I₁</text>
+            <circle cx="1075" cy="143" r="6.5" fill="#64748b"/><text x="1075" y="168" text-anchor="middle" font-size="13" font-weight="700" fill="#64748b">I₂</text>
+            <!-- Midpoint error -->
+            <circle cx="890" cy="76" r="7.5" fill="#0f766e"/>
+            <text x="890" y="103" text-anchor="middle" font-size="16" font-weight="900" fill="#dc2626">×</text>
+            <line x1="890" y1="84" x2="890" y2="94" stroke="#b45309" stroke-width="2.2"/>
+            <text x="975" y="60" text-anchor="middle" font-size="12.5" font-weight="800" fill="#b45309">Sai lệch gia tốc</text>
+            <path d="M 926 62 Q 908 74 897 86" fill="none" stroke="#b45309" stroke-width="1.8"/>
+            <!-- Legend -->
+            <line x1="722" y1="194" x2="752" y2="194" stroke="#0f766e" stroke-width="3.5"/>
+            <text x="760" y="198" font-size="12" font-weight="700" fill="#334155">Quỹ đạo thật (K=4 nắm gia tốc)</text>
+            <line x1="958" y1="194" x2="988" y2="194" stroke="#dc2626" stroke-width="2.8" stroke-dasharray="7 4"/>
+            <text x="996" y="198" font-size="12" font-weight="700" fill="#334155">K=2 buộc nối thẳng</text>
+          </svg>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>3 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 4 ==================== -->
+    <section class="slide" data-title="Ba kiến trúc ngang tầm tham số" data-time="2:20 – 3:20" data-speaker="Trần Tuấn Anh"
+      data-notes="• Để so sánh thực sự công bằng, cả 3 kiến trúc tự huấn luyện đều nằm gọn trong dải 10–11.35M tham số:&#10;• FLAVR (9.99M): 3D CNN (2+1)D không dùng Optical Flow, 1 lượt ra 3 khung hình, nhưng không warp pixel nên dễ bóng ma khi chuyển động lớn và khối 5D lại ngốn GMACs/VRAM cao nhất.&#10;• EMA-VFI (10.96M): Lai CNN + Cross-Frame Attention cửa sổ 8×8 dịch 4 pixel ở H/8 và H/4 (tránh O((HW)²) tràn 12 GB VRAM) để dẫn đường 3 tầng flow.&#10;• IFNet (11.35M): Tách hẳn nhánh trích đặc trưng ngữ cảnh khỏi 4 tầng Optical Flow (1/8 → 1/1) cộng dồn float32 + công thức ngoại suy tuyến tính không chia cho t sang I_{-1}, I_2 + U-Net tinh chỉnh.&#10;• Ngoài ra tích hợp mốc đối chiếu ngoài Google FILM (34.44M, học trên 51K cảnh Vimeo-90K). Chuyển lời cho Lê Thành Trung.">
+      <div class="top-bar bg-blue"></div>
+      <div class="s-header">
+        <span class="tag tag-blue">03 · Kiến trúc mô hình</span>
+        <h2 class="s-title">Ba kiến trúc ngang tầm tham số (~10–11.35M)</h2>
+        <p class="s-sub">Tự xây dựng &amp; huấn luyện từ đầu trên cùng dữ liệu, đặt cạnh mốc đối chiếu Google FILM (34.44M)</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col">
+        <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:18px; flex:1;">
+          <div class="card" style="border:1.8px solid var(--blue); padding:0;">
+            <div style="background:var(--blue-bg); padding:12px 16px; border-bottom:1px solid #bfdbfe;">
+              <div style="font-size:17px; font-weight:800; color:var(--blue);">FLAVR · 9.99M tham số</div>
+              <div style="font-size:13px; font-weight:700; color:var(--navy); margin-top:2px;">3D CNN Không dùng Optical Flow</div>
+            </div>
+            <div style="padding:14px 16px;">
+              <ul class="clean sm" style="--bullet:var(--blue); gap:10px;">
+                <li><strong>Cơ chế:</strong> Xếp 4 khung hình thành khối 5D, đi qua 3D U-Net tách biệt (2+1)D (không gian 1×3×3 + thời gian 3×1×1).</li>
+                <li><strong>Điểm mạnh:</strong> Gọn gàng, chỉ 1 lượt chạy sinh đồng thời cả 3 khung hình (0.25, 0.50, 0.75).</li>
+                <li><strong>Điểm yếu:</strong> Không warp pixel → bóng ma khi vật thể vượt tầm nhìn 3D; khối 5D ngốn tới 2,979 GMACs &amp; 5.89 GB VRAM.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card" style="border:1.8px solid var(--amber); padding:0;">
+            <div style="background:var(--amber-bg); padding:12px 16px; border-bottom:1px solid #fde68a;">
+              <div style="font-size:17px; font-weight:800; color:var(--amber);">EMA-VFI · 10.96M tham số</div>
+              <div style="font-size:13px; font-weight:700; color:var(--navy); margin-top:2px;">CNN lai Shifted-Window Transformer</div>
+            </div>
+            <div style="padding:14px 16px;">
+              <ul class="clean sm" style="--bullet:var(--amber); gap:10px;">
+                <li><strong>Cơ chế:</strong> Cross-Frame Attention ở tầng H/8 (4 khối) và H/4 (2 khối), cửa sổ 8×8 dịch 4 px, dẫn đường 3 tầng Flow.</li>
+                <li><strong>Điểm mạnh:</strong> Tránh độ phức tạp bậc hai O((HW)²) trên 12 GB VRAM; giữ cấu trúc cạnh tốt hơn FLAVR.</li>
+                <li><strong>Điểm yếu:</strong> Chi phí cửa sổ Attention đa tầng đẩy độ trễ 720p lên 640 ms (6.2 FPS) dù ít tham số.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card" style="border:1.8px solid var(--teal); padding:0;">
+            <div style="background:var(--teal-bg); padding:12px 16px; border-bottom:1px solid #99f6e4;">
+              <div style="font-size:17px; font-weight:800; color:var(--teal);">IFNet · 11.35M tham số</div>
+              <div style="font-size:13px; font-weight:700; color:var(--navy); margin-top:2px;">Multiscale Optical Flow + RefineUNet</div>
+            </div>
+            <div style="padding:14px 16px;">
+              <ul class="clean sm" style="--bullet:var(--teal); gap:10px;">
+                <li><strong>Cơ chế:</strong> Tách riêng nhánh đặc trưng ngữ cảnh và 4 tầng Optical Flow (1/8 → 1/1) cộng dồn float32 + U-Net tinh chỉnh.</li>
+                <li><strong>Mở rộng K=4 ổn định:</strong> Ngoại suy flow F<sub>t→−1</sub> = 2F<sub>t→0</sub> − F<sub>t→1</sub> (không chia cho t, tránh bùng nổ số học).</li>
+                <li><strong>Điểm mạnh:</strong> Tối ưu cả chất lượng lẫn tốc độ (13.0 FPS ở 720p, 2.69 GB VRAM).</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-soft-purple" style="flex-direction:row; align-items:center; gap:24px; padding:12px 22px; flex-shrink:0;">
+          <div style="min-width:295px;">
+            <div style="font-size:15.5px; font-weight:800; color:var(--purple);">Mốc đối chiếu: Google FILM</div>
+            <div style="font-size:13px; font-weight:700; color:var(--navy); margin-top:3px;">34.44M tham số (gấp 3×) &nbsp;·&nbsp; K = 2</div>
+          </div>
+          <div style="font-size:13px; color:var(--slate); line-height:1.4;">
+            Huấn luyện sẵn trên &gt;51,000 cảnh Vimeo-90K với VGG Gram Style Loss · Kim tự tháp 7 mức sâu tới H/64 · Nội suy 4× bằng đệ quy 3 lượt t = 0.5 (nhấn mạnh chuyển động cực lớn, đổi lại chậm nhất: 5.5 FPS ở 720p).
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>4 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 5 ==================== -->
+    <section class="slide" data-title="Dữ liệu, Multi-Stride & Hàm mất mát" data-time="3:20 – 4:15" data-speaker="Lê Thành Trung"
+      data-notes="• Dữ liệu Adobe240-fps gồm 133 clip (124,139 khung hình) được phân tách tuyệt đối theo từng clip (93 train / 20 val / 20 test) để tuyệt đối không rò rỉ dữ liệu.&#10;• Bài học thực tế: đợt đầu tải nhầm nhánh 30 FPS khiến PSNR đứng im ở 23 dB; chuyển sang trích thẳng 240 FPS gốc lập tức tăng vọt +12 dB!&#10;• Chiến lược Multi-Stride Training học đồng thời Stride 4, 8, 12, 16 (60/30/20/15 FPS) với vùng cắt 384×384 và AMP bfloat16 (B_eff = 8) trên RTX 4080.&#10;• Hàm mất mát tính ở float32: Charbonnier + Laplacian 4 mức + VGG LPIPS (+ tùy chọn VGG-16 Gram Style Loss). Cả 4 mô hình hội tụ rất êm sau 15 epoch.">
+      <div class="top-bar bg-teal"></div>
+      <div class="s-header">
+        <span class="tag tag-teal">04 · Dữ liệu &amp; Huấn luyện</span>
+        <h2 class="s-title">Phân tách theo Clip, Huấn luyện Multi-Stride và Thiết kế Hàm mất mát</h2>
+        <p class="s-sub">Chống rò rỉ dữ liệu tuyệt đối và tối ưu hóa ngân sách 12 GB VRAM trên RTX 4080 Laptop</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body">
+        <div style="flex:0.95; display:flex; flex-direction:column; gap:14px;">
+          <div class="card accent-top" style="--accent:var(--blue); flex:0.88;">
+            <div class="card-title">1. Dữ liệu Adobe240-fps (133 clip · 124,139 khung hình)</div>
+            <ul class="clean sm" style="--bullet:var(--blue);">
+              <li><strong>Tách tuyệt đối theo clip:</strong> 93 clip Train / 20 clip Val / 20 clip Test — 0% trùng lặp cảnh giữa các tập.</li>
+              <li><strong>Bài học thực tế (Bẫy 30 FPS):</strong> Đợt đầu đọc nhầm bản 30 FPS khiến PSNR kẹt ở 23 dB; chuyển sang trích 240 FPS gốc tăng vọt +12 dB!</li>
+            </ul>
+          </div>
+          <div class="card accent-top" style="--accent:var(--teal); flex:1.12;">
+            <div class="card-title">2. Huấn luyện Multi-Stride &amp; Hàm mất mát (float32)</div>
+            <ul class="clean sm" style="--bullet:var(--teal);">
+              <li><strong>Đa bước nhảy thời gian:</strong> Học đồng thời Stride 4, 8, 12, 16 (ứng với 60 / 30 / 20 / 15 FPS) với vùng cắt 384×384 + đảo chiều thời gian.</li>
+              <li><strong>Cấu hình thống nhất:</strong> AMP bfloat16, B<sub>eff</sub> = 8 (tích lũy gradient), AdamW Cosine 15 epoch (2.9–6.6 giờ/mô hình).</li>
+              <li><strong>Hàm mất mát tổng hợp:</strong> 1.0·Charbonnier + 0.5·Laplacian 4 mức + 0.12·VGG LPIPS (+ tùy chọn 40.0·VGG-16 Gram Style Loss).</li>
+            </ul>
+          </div>
+        </div>
+
+        <div style="flex:1.08; display:flex; flex-direction:column; gap:12px; min-height:0;">
+          <div class="fig-box" style="flex:1.5;">
+            <div style="font-size:14px; font-weight:800; color:var(--navy); margin-bottom:4px;">Hội tụ 15 Epoch trên tập kiểm định Adobe240 (PSNR &amp; LPIPS)</div>
+            <img src="../report/images/training_curves.png" alt="Training convergence curves">
+          </div>
+          <div class="card card-soft-teal" style="flex:0.55; padding:10px 16px; justify-content:center;">
+            <div style="font-size:13.5px; font-weight:800; color:var(--teal); margin-bottom:5px;">Hội tụ ổn định trên cùng phần cứng RTX 4080 Laptop (12 GB)</div>
+            <ul class="clean sm tight" style="--bullet:var(--teal);">
+              <li><strong>IFNet (K=4):</strong> 4.0 giờ → Val tốt nhất 36.42 dB / LPIPS 0.0627 (K=2: 2.9 giờ → 36.08 dB).</li>
+              <li><strong>EMA-VFI &amp; FLAVR:</strong> 4.7 giờ (35.51 dB) &amp; 6.6 giờ (35.98 dB) — bão hòa mượt ở 3 epoch cuối.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>5 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 6 ==================== -->
+    <section class="slide" data-title="Benchmark chính & Biên Pareto 720p HD" data-time="4:15 – 5:25" data-speaker="Lê Thành Trung"
+      data-notes="• Đánh giá cân bằng theo clip: đúng 10 cửa sổ trải đều trên mỗi clip trong 20 clip kiểm thử chưa từng thấy (200 khoảng = 600 khung hình/stride).&#10;• 3 kết quả nổi bật:&#10;1) IFNet (K=4) dẫn đầu nhóm tự huấn luyện (+2.24 dB trên FLAVR ở Stride 8) và vượt Google FILM ở PSNR (+0.85 dB), SSIM & Flicker, trong khi FILM giữ LPIPS thấp nhất (0.1142 vs 0.1163).&#10;2) Ít tham số không đồng nghĩa chạy nhanh: FLAVR (9.99M) ngốn tới 2,979 GMACs và 5.89 GB VRAM ở 720p, đồng thời LPIPS tăng gấp đôi lên 0.2340 ở Stride 12.&#10;3) Biên Pareto 720p: IFNet (K=4) đạt 13.0 FPS — nhanh gấp 2.4× FILM và 1.7× FLAVR chỉ với 2.69 GB VRAM.">
+      <div class="top-bar bg-teal"></div>
+      <div class="s-header">
+        <span class="tag tag-teal">05 · Kết quả Benchmark chính</span>
+        <h2 class="s-title">Benchmark 20 clip Adobe240 (Stride 4 / 8 / 12) &amp; Biên Pareto 720p HD</h2>
+        <p class="s-sub">Đánh giá cân bằng theo clip: 10 cửa sổ/clip × 20 clip chưa từng thấy = 200 khoảng (600 khung hình) mỗi stride</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col" style="gap:12px;">
+        <table class="data compact" style="flex-shrink:0;">
+          <thead>
+            <tr>
+              <th>Mô hình</th>
+              <th>Params</th>
+              <th>Stride 4 (60→240)<br>PSNR ↑ / LPIPS ↓</th>
+              <th>Stride 8 (30→120)<br>PSNR ↑ / LPIPS ↓</th>
+              <th>Stride 12 (20→80)<br>PSNR ↑ / LPIPS ↓</th>
+              <th>720p HD<br>Latency / 4× FPS</th>
+              <th>720p HD<br>VRAM / GMACs</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="hi"><td>IFNet (K=4) ★</td><td>11.35M</td><td>34.48 / 0.0810</td><td>30.04 / 0.1163</td><td>26.40 / 0.1590</td><td>307 ms / 13.0 FPS</td><td>2.69 GB / 1137</td></tr>
+            <tr><td>IFNet (K=2)</td><td>10.96M</td><td>33.99 / 0.0826</td><td>28.63 / 0.1253</td><td>25.36 / 0.1699</td><td>243 ms / 16.4 FPS</td><td>2.35 GB / 958</td></tr>
+            <tr><td>FLAVR (K=4)</td><td>9.99M</td><td>33.39 / 0.1009</td><td>27.80 / 0.1748</td><td>24.83 / 0.2340</td><td>535 ms / 7.5 FPS</td><td>5.89 GB / 2979</td></tr>
+            <tr><td>EMA-VFI (K=4)</td><td>10.96M</td><td>33.07 / 0.0933</td><td>27.72 / 0.1481</td><td>24.54 / 0.2008</td><td>640 ms / 6.2 FPS</td><td>2.96 GB / 1812</td></tr>
+            <tr><td>FILM (Pretrained)</td><td>34.44M</td><td>33.96 / 0.0791</td><td>29.19 / 0.1142</td><td>25.82 / 0.1528</td><td>728 ms / 5.5 FPS</td><td>1.51 GB / N/A</td></tr>
+          </tbody>
+        </table>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px; flex:1; min-height:0;">
+          <div class="fig-box">
+            <img src="../report/images/motion_stride_degradation.png" alt="Motion stride degradation">
+            <div class="fig-cap" style="color:var(--teal);">IFNet (K=4) dẫn đầu PSNR cả 3 stride (+2.24 dB vs FLAVR, +0.85 dB vs FILM)</div>
+          </div>
+          <div class="fig-box">
+            <img src="../report/images/quality_vs_latency_720p.png" alt="720p Pareto frontier">
+            <div class="fig-cap" style="color:var(--blue);">Biên Pareto 720p: IFNet (K=4) nhanh gấp 2.4× FILM &amp; 1.7× FLAVR, chỉ 2.69 GB VRAM</div>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>6 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 7 (WITH EMBEDDED VIDEOS) ==================== -->
+    <section class="slide" data-title="So sánh trực quan & Video Demo 2×2" data-time="5:25 – 6:25" data-speaker="Lê Thành Trung"
+      data-notes="• Bấm các nút tab phía trên khung bên trái để phát trực tiếp Video Demo 1A (Xe bán tải 2×2), Demo 1B (HSV Optical Flow) và Demo 2A (Người đi xe đạp 2×2) ngay trên slide (phím Space để Play/Pause).&#10;• Xe bán tải (chuyển động cứng): IFNet thắng áp đảo 22.88 dB vs FILM 16.35 dB.&#10;• Người đi xe đạp (chuyển động nhanh): FLAVR tan bóng ma; IFNet đúng vị trí nhưng tay lái & nếp áo hơi mềm hơn FILM — dẫn trực tiếp sang Ablation 1!">
+      <div class="top-bar bg-blue"></div>
+      <div class="s-header">
+        <span class="tag tag-blue">06 · Đánh giá trực quan &amp; Video Demo</span>
+        <h2 class="s-title">Soi cận cảnh 3 kịch bản chuyển động &amp; Lưới Video Demo 2×2</h2>
+        <p class="s-sub">Phóng đại vùng chuyển động mạnh ở Stride 8 kèm phát trực tiếp video đối chiếu 2×2 và HSV Optical Flow</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body">
+        <div class="media-stage" style="flex:1.45;">
+          <div class="media-tabs">
+            <button class="m-tab active" data-target="s7-img">Ảnh phóng đại 3 cảnh</button>
+            <button class="m-tab" data-target="s7-v1">▶ Xe bán tải 2×2 Grid</button>
+            <button class="m-tab" data-target="s7-v2">▶ IFNet + HSV Flow</button>
+            <button class="m-tab" data-target="s7-v3">▶ Người đi xe đạp 2×2</button>
+          </div>
+          <div class="media-viewport">
+            <div class="media-pane active" id="s7-img">
+              <img src="../report/images/qualitative_crops_adobe240.png" alt="Qualitative crops">
+            </div>
+            <div class="media-pane" id="s7-v1">
+              <video src="../../results/capstone_demo/demo1_truck_2x2_grid.mp4" loop muted playsinline controls preload="metadata"></video>
+            </div>
+            <div class="media-pane" id="s7-v2">
+              <video src="../../results/capstone_demo/demo1_truck_ifnet_and_flow.mp4" loop muted playsinline controls preload="metadata"></video>
+            </div>
+            <div class="media-pane" id="s7-v3">
+              <video src="../../results/capstone_demo/demo2_cyclist_2x2_grid.mp4" loop muted playsinline controls preload="metadata"></video>
+            </div>
+          </div>
+          <div class="video-bar">
+            <span>Phím <strong>Space</strong>: Phát / Tạm dừng video đang mở</span>
+            <div class="v-btns">
+              <button class="v-btn" onclick="activeVideoAction('toggle')">Phát / Dừng</button>
+              <button class="v-btn" onclick="activeVideoAction('restart')">Từ đầu</button>
+              <button class="v-btn" onclick="activeVideoAction('rate', 0.5)">0.5×</button>
+              <button class="v-btn on" onclick="activeVideoAction('rate', 1.0)">1.0×</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="flex:0.85; display:flex; flex-direction:column; gap:14px;">
+          <div class="card accent-top" style="--accent:var(--blue); flex:1;">
+            <div class="card-title">Quan sát trực tiếp từ ảnh &amp; video</div>
+            <ul class="clean sm" style="--bullet:var(--blue); gap:10px;">
+              <li><strong>Người đi xe đạp (Chuyển động lớn):</strong> FLAVR (15.76 dB) tan thành bóng ma; EMA-VFI (15.84 dB) mờ nặng; IFNet (17.72 dB) đặt đúng thân xe nhưng tay lái &amp; nếp áo hơi mềm hơn FILM (18.21 dB).</li>
+              <li><strong>Xe bán tải (Chuyển động cứng):</strong> IFNet thắng áp đảo <strong>22.88 dB</strong> vs FILM (16.35 dB) &amp; FLAVR (20.40 dB) — lưới tản nhiệt và đèn pha sắc nét sát Ground Truth.</li>
+              <li><strong>Khung cửa sổ mảnh:</strong> FLAVR tách đôi thanh cửa sổ thành hai bóng mờ; IFNet (24.42 dB) giữ cạnh thẳng gọn gàng.</li>
+            </ul>
+          </div>
+          <div class="card card-dark" style="padding:12px 16px;">
+            <div style="font-size:12.5px; font-weight:800; color:var(--teal-bright); margin-bottom:4px;">▸ MỞ ĐẦU CHO ABLATION 1</div>
+            <div style="font-size:12.8px; line-height:1.4; color:#e2e8f0;">
+              Vì sao IFNet có PSNR cao hơn FILM nhưng cảnh xe đạp vẫn mềm hơn? Thiếu dữ liệu hay do hàm mất mát Charbonnier/L1?
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>7 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 8 (WITH EMBEDDED VIDEO) ==================== -->
+    <section class="slide" data-title="Ablation 1: VGG-16 Gram Style Loss" data-time="6:25 – 7:20" data-speaker="Lê Thành Trung"
+      data-notes="• Kiểm chứng nguyên nhân độ mờ trên đúng 93 clip Adobe240 cũ: chỉ tinh chỉnh thêm đúng 3 epoch (44 phút) với VGG-16 Gram-Matrix Style Loss (λ_style = 40 để cân bằng độ lớn với Charbonnier) + LPIPS 0.25.&#10;• Có thể bấm tab ▶ Video Cyclist Style Ablation để cho Hội đồng thấy trực tiếp tay lái và áo người đi xe đạp sắc nét bật lên ngay lập tức.&#10;• Minh họa sách giáo khoa định lý đánh đổi Perception–Distortion (Blau & Michaeli, 2018): LPIPS cải thiện ở Stride 8 & 12, đổi lại PSNR giảm ~0.5 dB nhưng vẫn cao hơn FILM (29.52 vs 29.19 dB). Chuyển lời cho Nguyễn Tuấn Long.">
+      <div class="top-bar bg-amber"></div>
+      <div class="s-header">
+        <span class="tag tag-amber">07 · Ablation 1 — Hàm mất mát</span>
+        <h2 class="s-title">Tinh chỉnh VGG-16 Gram Style Loss: Đánh đổi Perception–Distortion</h2>
+        <p class="s-sub">Kiểm chứng giả thuyết: độ mờ ở vật thể nhanh đến từ thiếu dữ liệu hay từ hàm mất mát thiên về Charbonnier/L1?</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body">
+        <div class="media-stage" style="flex:1.42;">
+          <div class="media-tabs">
+            <button class="m-tab active" data-target="s8-img">Ảnh phóng đại Style FT</button>
+            <button class="m-tab" data-target="s8-v1">▶ Video Style Ablation (Base vs Style FT vs FILM)</button>
+          </div>
+          <div class="media-viewport">
+            <div class="media-pane active" id="s8-img">
+              <img src="../report/images/style_ft_ablation.png" alt="Style FT ablation">
+            </div>
+            <div class="media-pane" id="s8-v1">
+              <video src="../../results/capstone_demo/demo2_cyclist_style_ablation.mp4" loop muted playsinline controls preload="metadata"></video>
+            </div>
+          </div>
+          <div class="video-bar">
+            <span>So sánh trực tiếp: IFNet Base · IFNet + Style FT (3 ep) · Pretrained FILM</span>
+            <div class="v-btns">
+              <button class="v-btn" onclick="activeVideoAction('toggle')">Phát / Dừng</button>
+              <button class="v-btn" onclick="activeVideoAction('restart')">Từ đầu</button>
+              <button class="v-btn" onclick="activeVideoAction('rate', 0.5)">0.5×</button>
+              <button class="v-btn on" onclick="activeVideoAction('rate', 1.0)">1.0×</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="flex:0.88; display:flex; flex-direction:column; gap:12px;">
+          <div class="card accent-top" style="--accent:var(--amber);">
+            <div class="card-title">Thiết kế thí nghiệm kiểm chứng</div>
+            <ul class="clean sm tight" style="--bullet:var(--amber);">
+              <li><strong>Giữ nguyên 100% dữ liệu &amp; kiến trúc:</strong> Tinh chỉnh thêm chỉ 3 epoch (44 phút) trên cùng 93 clip Adobe240.</li>
+              <li><strong>Chỉ đổi 1 biến:</strong> Bật VGG-16 Gram Style Loss (λ<sub>style</sub> = 40, cân bằng với Charbonnier) + LPIPS 0.25.</li>
+            </ul>
+          </div>
+
+          <table class="data compact amber-head">
+            <thead>
+              <tr><th>Mô hình</th><th>Stride 8<br>PSNR ↑ / LPIPS ↓</th><th>Stride 12<br>PSNR ↑ / LPIPS ↓</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>IFNet Base</td><td>30.04 / 0.1163</td><td>26.40 / 0.1590</td></tr>
+              <tr class="hi"><td>IFNet + Style FT ★</td><td>29.52 / 0.1158</td><td>25.81 / 0.1575</td></tr>
+              <tr><td>Google FILM</td><td>29.19 / 0.1142</td><td>25.82 / 0.1528</td></tr>
+            </tbody>
+          </table>
+
+          <div class="card card-soft-amber" style="flex:1; padding:12px 16px;">
+            <div style="font-size:13.5px; font-weight:800; color:var(--amber); margin-bottom:6px;">Kết luận (Blau &amp; Michaeli, 2018)</div>
+            <ul class="clean sm tight" style="--bullet:var(--amber);">
+              <li><strong>Độ sắc nét bật rõ:</strong> Tay lái, phuộc xe và nếp áo sắc gần sát FILM; xe bán tải vẫn giữ 22.38 vs 16.35 dB.</li>
+              <li><strong>Đánh đổi kinh điển:</strong> LPIPS cải thiện ở Stride 8 &amp; 12, đổi lại PSNR giảm ~0.5 dB (vẫn cao hơn FILM 29.19 dB).</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>8 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 9 ==================== -->
+    <section class="slide" data-title="Ablation 2: Ngữ cảnh K=2 vs K=4" data-time="7:20 – 8:15" data-speaker="Nguyễn Tuấn Long"
+      data-notes="• Huấn luyện đối chứng IFNet (K=2, 10.96M) trên đúng cùng cấu hình 15 epoch Multi-Stride.&#10;• Chi phí tăng thêm rất nhỏ: chỉ +3.6% tham số (+0.39M), +339 MB VRAM, tốc độ 16.4 → 13.0 FPS.&#10;• Phần thưởng bùng nổ khi chuyển động khó: +1.41 dB ở Stride 8 (28.63 → 30.04 dB), trên các clip hành động khó nhất phía bên trái tăng +2.6 đến >3.0 dB nhờ suy ra gia tốc & quỹ đạo cong.&#10;• Điểm mấu chốt: IFNet (K=2) tự nó đã vượt FLAVR & EMA-VFI chạy K=4 (khẳng định ưu thế kiến trúc Flow), và chính bước mở lên K=4 giúp IFNet vượt Google FILM!">
+      <div class="top-bar bg-teal"></div>
+      <div class="s-header">
+        <span class="tag tag-teal">08 · Ablation 2 — Ngữ cảnh thời gian</span>
+        <h2 class="s-title">Vai trò của cửa sổ ngữ cảnh K = 2 vs K = 4 trên IFNet</h2>
+        <p class="s-sub">Chỉ tăng +3.6% tham số nhưng bứt phá +1.41 dB ở Stride 8 — bước ngoặt giúp IFNet vượt Google FILM</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col" style="gap:12px;">
+        <div class="hero-row">
+          <div class="hero-box" style="--hc:var(--blue); --hbg:var(--blue-bg);">
+            <div class="hero-big">+3.6% Tham số</div>
+            <div class="hero-sub">10.96M → 11.35M (+0.39M)<br>VRAM +339 MB · 16.4 → 13.0 FPS</div>
+          </div>
+          <div class="hero-box" style="--hc:var(--teal); --hbg:var(--teal-bg);">
+            <div class="hero-big">+1.41 dB ở Stride 8</div>
+            <div class="hero-sub">28.63 → 30.04 dB (+0.0337 SSIM)<br>Clip khó nhất tăng +2.6 đến +3.0 dB!</div>
+          </div>
+          <div class="hero-box" style="--hc:var(--crimson); --hbg:var(--crimson-bg);">
+            <div class="hero-big">Vượt mốc Google FILM</div>
+            <div class="hero-sub">IFNet (K=2) thua nhẹ FILM (28.63 vs 29.19)<br>Mở lên K=4 giúp vượt hẳn (+0.85 dB)!</div>
+          </div>
+        </div>
+
+        <div style="display:grid; grid-template-columns:0.92fr 1.08fr; gap:16px; flex:1; min-height:0;">
+          <div style="display:flex; flex-direction:column; gap:12px;">
+            <table class="data compact">
+              <thead>
+                <tr><th>Chỉ tiêu (20 clip)</th><th>IFNet (K=2)</th><th>IFNet (K=4)</th><th>Chênh lệch</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>720p Latency / FPS</td><td>243 ms / 16.4</td><td>307 ms / 13.0</td><td>+64 ms / −3.4</td></tr>
+                <tr><td>Stride 4 PSNR / LPIPS</td><td>33.99 / 0.0826</td><td>34.48 / 0.0810</td><td>+0.49 dB / −0.0016</td></tr>
+                <tr class="hi"><td>Stride 8 PSNR / LPIPS</td><td>28.63 / 0.1253</td><td>30.04 / 0.1163</td><td>+1.41 dB / −0.0090</td></tr>
+                <tr><td>Stride 12 PSNR / LPIPS</td><td>25.36 / 0.1699</td><td>26.40 / 0.1590</td><td>+1.04 dB / −0.0109</td></tr>
+              </tbody>
+            </table>
+            <div class="card" style="flex:1; padding:12px 16px;">
+              <ul class="clean sm" style="--bullet:var(--teal);">
+                <li><strong>Lợi thế kiến trúc tự thân:</strong> Ngay cả khi cắt xuống K=2, IFNet (28.63 dB) vẫn vượt FLAVR (27.80 dB) và EMA-VFI (27.72 dB) chạy ở K=4, trong khi nhanh hơn 2×.</li>
+                <li><strong>Lựa chọn triển khai:</strong> Chọn K=2 nếu cần tốc độ cực đại (16.4 FPS); chọn K=4 làm điểm cân bằng tối ưu cho chất lượng.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="fig-box">
+            <div style="font-size:13.5px; font-weight:800; color:var(--navy); margin-bottom:4px;">PSNR trên từng clip trong 20 clip Adobe240 (Stride 8, khó → dễ)</div>
+            <img src="../report/images/per_clip_psnr_20clips.png" alt="Per-clip PSNR across 20 clips">
+            <div class="fig-cap" style="color:var(--teal);">Khoảng cách giữa K=4 (xanh) và K=2 (cam) nới rộng mạnh nhất ở các clip hành động khó bên trái!</div>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>9 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 10 (WITH EMBEDDED VIDEOS) ==================== -->
+    <section class="slide" data-title="Kỹ thuật thực chiến & Kiểm thử 120 FPS OOD" data-time="8:15 – 9:25" data-speaker="Nguyễn Tuấn Long"
+      data-notes="• Đường ống suy luận thực tế 5 bước xử lý mượt video mọi độ phân giải trên 12 GB VRAM.&#10;• Kiểm thử ngoài miền có Ground Truth thật: tự quay giải Rubik 120 FPS gốc bằng iPhone 11 Pro → chủ động bỏ 75% khung hình xuống 30 FPS → nội suy ngược 405 khung hình chấm thẳng với camera 120 FPS thật!&#10;• Bấm tab ▶ Demo 5B (GT vs IFNet) hoặc ▶ Gate OFF vs ON để cho Hội đồng thấy bàn phím cơ đứng yên sắc nét tuyệt đối.&#10;• Static-Background Anti-Bleed Gate tăng thẳng +0.57 dB PSNR (32.52 → 33.09 dB) và đạt SSIM cao nhất cả 7 cấu hình (0.9083, vượt FILM 0.9065). Đồng thời ghi nhận minh bạch FILM nhỉnh +0.54 dB PSNR ngoài miền nhờ 51K cảnh Vimeo-90K.">
+      <div class="top-bar bg-crimson"></div>
+      <div class="s-header">
+        <span class="tag tag-crimson">09 · Thực chiến &amp; Kiểm chứng Ngoài miền</span>
+        <h2 class="s-title">Kỹ thuật xử lý Video thực tế &amp; Kiểm thử Ngoài miền 120 FPS (Giải Rubik)</h2>
+        <p class="s-sub">Tự quay giải Rubik 120 FPS gốc bằng iPhone 11 Pro → bỏ 75% khung hình xuống 30 FPS → nội suy ngược 405 khung hình so với GT thật</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col" style="gap:10px;">
+        <div class="pipe-row">
+          <div class="pipe-step"><div class="pt">1. Đọc luồng FFmpeg</div><div class="ps">RAM hằng số</div></div>
+          <div class="pipe-arr">→</div>
+          <div class="pipe-step hi"><div class="pt">2. Scene-Cut Guard</div><div class="ps">0.5 MAD + 0.5 EMD</div></div>
+          <div class="pipe-arr">→</div>
+          <div class="pipe-step"><div class="pt">3. Chia ô Cosine</div><div class="ps">768px · không đường nối</div></div>
+          <div class="pipe-arr">→</div>
+          <div class="pipe-step hi"><div class="pt">4. Anti-Bleed Gate</div><div class="ps">Khóa nền tĩnh, nhận bóng</div></div>
+          <div class="pipe-arr">→</div>
+          <div class="pipe-step"><div class="pt">5. Ghi H.264 + Audio</div><div class="ps">Âm thanh chậm 0.25×</div></div>
+        </div>
+
+        <div style="display:flex; gap:16px; flex:1; min-height:0;">
+          <div class="media-stage" style="flex:1.48;">
+            <div class="media-tabs">
+              <button class="m-tab active" data-target="s10-img">Ảnh OOD 120 FPS</button>
+              <button class="m-tab" data-target="s10-v1">▶ 120 FPS GT vs IFNet</button>
+              <button class="m-tab" data-target="s10-v2">▶ 120 FPS 2×2 Grid</button>
+              <button class="m-tab" data-target="s10-v3">▶ Gate OFF vs ON</button>
+              <button class="m-tab" data-target="s10-v4">▶ Scene-Cut Guard</button>
+            </div>
+            <div class="media-viewport">
+              <div class="media-pane active" id="s10-img">
+                <img src="../report/images/rubiks120_ood_comparison.png" alt="Rubik 120 FPS OOD comparison">
+              </div>
+              <div class="media-pane" id="s10-v1">
+                <video src="../../results/capstone_demo/demo5_rubiks120_ifnet_vs_gt.mp4" loop muted playsinline controls preload="metadata"></video>
+              </div>
+              <div class="media-pane" id="s10-v2">
+                <video src="../../results/capstone_demo/demo5_rubiks120_2x2_vs_gt.mp4" loop muted playsinline controls preload="metadata"></video>
+              </div>
+              <div class="media-pane" id="s10-v3">
+                <video src="../../results/capstone_demo/demo3_rubiks_gate_off_vs_on.mp4" loop muted playsinline controls preload="metadata"></video>
+              </div>
+              <div class="media-pane" id="s10-v4">
+                <video src="../../results/capstone_demo/demo4_scenecut_off_vs_on.mp4" loop muted playsinline controls preload="metadata"></video>
+              </div>
+            </div>
+            <div class="video-bar">
+              <span>Nhìn góc trên trái bàn phím: Gate OFF lem sáng sai số; Gate ON đen kịt (sai số ≈ 0)</span>
+              <div class="v-btns">
+                <button class="v-btn" onclick="activeVideoAction('toggle')">Phát / Dừng</button>
+                <button class="v-btn" onclick="activeVideoAction('restart')">Từ đầu</button>
+                <button class="v-btn" onclick="activeVideoAction('rate', 0.5)">0.5×</button>
+                <button class="v-btn on" onclick="activeVideoAction('rate', 1.0)">1.0×</button>
+              </div>
+            </div>
+          </div>
+
+          <div style="flex:0.85; display:flex; flex-direction:column; gap:10px;">
+            <table class="data compact crimson-head">
+              <thead>
+                <tr><th>Mô hình (405 khung)</th><th>PSNR ↑</th><th>SSIM ↑</th><th>LPIPS ↓</th></tr>
+              </thead>
+              <tbody>
+                <tr class="hi"><td>IFNet K=4 (Gate ON) ★</td><td>33.09</td><td>0.9083</td><td>0.2074</td></tr>
+                <tr><td>IFNet K=4 (Gate OFF)</td><td>32.52</td><td>0.8976</td><td>0.2158</td></tr>
+                <tr><td>IFNet + Style FT</td><td>32.72</td><td>0.9043</td><td>0.2070</td></tr>
+                <tr><td>FLAVR (K=4)</td><td>33.07</td><td>0.9074</td><td>0.2099</td></tr>
+                <tr><td>Google FILM (34.4M)</td><td>33.63</td><td>0.9065</td><td>0.2052</td></tr>
+              </tbody>
+            </table>
+
+            <div class="card card-soft-teal" style="flex:1; padding:10px 14px;">
+              <ul class="clean sm tight" style="--bullet:var(--teal); gap:6px;">
+                <li><strong>Anti-Bleed Gate (+0.57 dB):</strong> Tăng 32.52 → 33.09 dB, đạt SSIM cao nhất cả 7 cấu hình (0.9083, vượt FILM 0.9065).</li>
+                <li><strong>Scene-Cut Guard:</strong> Bắt trúng cắt cảnh đột ngột (S<sub>cut</sub> = 0.274 vs nền 0.02–0.05), 0 báo động giả.</li>
+                <li><strong>Minh bạch OOD:</strong> FILM nhỉnh +0.54 dB PSNR trên cảnh mới nhờ học trên 51K cảnh Vimeo-90K.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>10 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 11 (LIVE DEMO + BACKUP VIDEOS) ==================== -->
+    <section class="slide" data-title="Live Demo Trực tiếp (Gradio RTX 4080)" data-time="9:25 – 10:15" data-speaker="Nguyễn Tuấn Long"
+      data-notes="• Mở tab trình duyệt Gradio đã khởi chạy sẵn trước giờ bảo vệ (port 7860, trọng số IFNet K=4).&#10;• Khuyến nghị chạy live Clip 1 (Xe bán tải 720p): tắt HSV Flow chỉ mất ~20 giây (bật HSV Flow mất ~41 giây — vừa chạy vừa giải thích bảng thông số 4N-3 và VRAM 2.74 GB).&#10;• Nếu còn thời gian hoặc Hội đồng yêu cầu: chạy Clip 2 (Giải Rubik 540p, tắt HSV Flow chỉ mất ~28 giây, VRAM 1.58 GB).&#10;• Dự phòng tức thì: 2 video bên dưới trên slide có thể bấm phát ngay nếu máy chiếu/GPU gặp sự cố.">
+      <div class="top-bar bg-teal"></div>
+      <div class="s-header">
+        <span class="tag tag-teal">10 · Live Demo</span>
+        <h2 class="s-title">Trình diễn Trực tiếp: Giao diện Web Tương tác trên Laptop RTX 4080</h2>
+        <p class="s-sub">Chạy suy luận trực tiếp mô hình IFNet (K = 4, 11.35M) — kèm nút phát dự phòng tức thì ngay trên slide</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col" style="gap:12px;">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px; flex:1; min-height:0;">
+          <div class="card" style="border:1.8px solid var(--teal); padding:0; overflow:hidden;">
+            <div style="background:var(--teal); color:#fff; padding:9px 16px; font-size:14.5px; font-weight:800;">
+              CLIP DEMO 1 · Xe bán tải 720p HD (Chuyển động cứng)
+            </div>
+            <div style="flex:1; background:#020617; display:flex; align-items:center; justify-content:center; min-height:0; padding:6px;">
+              <video src="../../results/capstone_demo/demo1_truck_ifnet_and_flow.mp4" loop muted playsinline controls preload="metadata" style="max-width:100%; max-height:100%; border-radius:4px;"></video>
+            </div>
+            <div style="padding:10px 16px;">
+              <ul class="clean sm tight" style="--bullet:var(--teal);">
+                <li><strong>Đầu vào → Đầu ra:</strong> 1280×720 · 30 FPS · 45 khung (1.5s) → 177 khung 4× (5.9s).</li>
+                <li><strong>Đo thực tế RTX 4080:</strong> <strong>~20 giây</strong> (video 4×) · <strong>~41 giây</strong> (kèm HSV Flow) · 2.74 GB VRAM.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card" style="border:1.8px solid var(--blue); padding:0; overflow:hidden;">
+            <div style="background:var(--blue); color:#fff; padding:9px 16px; font-size:14.5px; font-weight:800;">
+              CLIP DEMO 2 · Giải Rubik tự quay 540p (Kiểm chứng OOD)
+            </div>
+            <div style="flex:1; background:#020617; display:flex; align-items:center; justify-content:center; min-height:0; padding:6px;">
+              <video src="../../results/capstone_demo/demo5_rubiks120_ifnet_vs_gt.mp4" loop muted playsinline controls preload="metadata" style="max-width:100%; max-height:100%; border-radius:4px;"></video>
+            </div>
+            <div style="padding:10px 16px;">
+              <ul class="clean sm tight" style="--bullet:var(--blue);">
+                <li><strong>Đầu vào → Đầu ra:</strong> 960×540 · 30 FPS · 136 khung (4.5s) → 541 khung 4× (18.0s).</li>
+                <li><strong>Đo thực tế RTX 4080:</strong> <strong>~28 giây</strong> (video 4×) · 1.58 GB VRAM · Khóa sắc nét bàn phím cơ!</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-dark" style="padding:10px 20px; flex-shrink:0;">
+          <div style="font-size:12px; font-weight:800; color:var(--teal-bright); letter-spacing:0.04em;">ĐIỂM NHẤN KHI XEM DEMO TRỰC TIẾP</div>
+          <div style="font-size:13.2px; color:#fff; margin-top:4px;">
+            1) Đếm chuẩn 4N − 3 khung hình &amp; 0 báo động giả &nbsp;&nbsp;·&nbsp;&nbsp; 2) Bản đồ HSV Optical Flow mịn &nbsp;&nbsp;·&nbsp;&nbsp; 3) Bộ lọc nền tĩnh giữ rõ từng phím chữ
+          </div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>11 / 12</strong>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 12 ==================== -->
+    <section class="slide" data-title="Kết luận, Hạn chế & Hướng phát triển" data-time="10:15 – 11:00" data-speaker="Nguyễn Tuấn Long"
+      data-notes="• Tổng kết 4 đóng góp chính: so sánh công bằng 3 trường phái kiến trúc ngang tầm tham số; khẳng định IFNet (K=4) dẫn đầu biên Pareto (30.04 dB, 13.0 FPS, 2.69 GB VRAM); 3 kiểm chứng Ablation rõ ràng (K=4, VGG Style Loss, kiểm thử 120 FPS OOD với Anti-Bleed Gate); và hệ thống suy luận video thực tế hoàn chỉnh.&#10;• Thẳng thắn nhìn nhận hạn chế về độ đa dạng 93 clip Adobe240 vs 51K Vimeo-90K, ca vật thể cực mảnh ở Stride 12, và đề xuất 3 hướng mở rộng cụ thể.&#10;• Cảm ơn Thầy Thân Quang Khoát và Hội đồng — sẵn sàng trả lời câu hỏi Q&A (bấm phím G để nhảy nhanh về bất kỳ slide nào khi trả lời)!">
+      <div class="top-bar bg-navy"></div>
+      <div class="s-header">
+        <span class="tag tag-navy">11 · Kết luận</span>
+        <h2 class="s-title">Đóng góp chính, Hạn chế trung thực và Hướng phát triển</h2>
+        <p class="s-sub">Tổng kết hành trình từ xây dựng mô hình, kiểm chứng khoa học đến sản phẩm chạy thực tế</p>
+      </div>
+      <div class="s-divider"></div>
+      <div class="s-body col" style="gap:12px;">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px; flex:1; min-height:0;">
+          <div class="card accent-top" style="--accent:var(--teal);">
+            <div class="card-title">Bốn đóng góp cốt lõi của dự án</div>
+            <ul class="clean" style="--bullet:var(--teal); gap:10px;">
+              <li><strong>So sánh công bằng 3 trường phái (~10–11.35M):</strong> Tự huấn luyện FLAVR, EMA-VFI, IFNet trên cùng chuẩn đánh giá cân bằng 20 clip &amp; 720p HD, đối chiếu với Google FILM (34.4M).</li>
+              <li><strong>IFNet (K=4) dẫn đầu biên Pareto:</strong> Đạt 30.04 dB (Stride 8), 13.0 FPS ở 720p (nhanh gấp 2.4× FILM &amp; 1.7× FLAVR) với chỉ 2.69 GB VRAM.</li>
+              <li><strong>Ba kiểm chứng Ablation rõ ràng:</strong> Mở rộng K=4 (+1.41 dB, vượt FILM), tinh chỉnh VGG Style Loss (đánh đổi Perception–Distortion) và kiểm thử 120 FPS OOD (+0.57 dB nhờ Anti-Bleed Gate).</li>
+              <li><strong>Sản phẩm thực chiến hoàn chỉnh:</strong> Đường ống FFmpeg RAM hằng số, chia ô Cosine, Scene-Cut Guard và giao diện Gradio tương tác.</li>
+            </ul>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:14px;">
+            <div class="card accent-top card-soft-crimson" style="--accent:var(--crimson); flex:1;">
+              <div class="card-title">Hạn chế nhìn nhận trung thực</div>
+              <ul class="clean sm" style="--bullet:var(--crimson);">
+                <li><strong>Độ đa dạng tập huấn luyện:</strong> Adobe240 chỉ 93 clip (so với 51K cảnh Vimeo-90K của FILM) → khoảng cách OOD &amp; LPIPS.</li>
+                <li><strong>Ngân sách &amp; ca cực khó:</strong> 15 epoch / 1 seed; vật thể cực mảnh quay nhanh ở Stride 12 và ngưỡng cắt cảnh cố định nhạy độ sáng.</li>
+              </ul>
+            </div>
+            <div class="card accent-top card-soft-blue" style="--accent:var(--blue); flex:1.08;">
+              <div class="card-title">Hướng phát triển tiếp theo</div>
+              <ul class="clean sm tight" style="--bullet:var(--blue);">
+                <li><strong>Tiền huấn luyện Vimeo-90K + Style Loss:</strong> Xóa bỏ khoảng cách LPIPS &amp; OOD với FILM trong khi giữ tốc độ IFNet.</li>
+                <li><strong>Kim tự tháp 5 mức (1/16) &amp; TensorRT FP16:</strong> Bắt chuyển động &gt;60 px ở 4K và đạt &gt;30 FPS thời gian thực.</li>
+                <li><strong>Bộ phân loại cắt cảnh nhẹ:</strong> Xử lý chính xác cả chuyển cảnh cùng độ sáng và hiệu ứng fade/dissolve.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-dark" style="padding:12px 24px; text-align:center; flex-shrink:0; border-color:var(--navy);">
+          <div style="font-size:19px; font-weight:800; color:#fff;">Cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe!</div>
+          <div style="font-size:13px; color:var(--sky); margin-top:4px; font-weight:600;">Nhóm rất mong nhận được câu hỏi và góp ý của Thầy &nbsp;·&nbsp; Q &amp; A</div>
+        </div>
+      </div>
+      <div class="s-footer">
+        <span>Deep Frame Generation (IT3190 — HUST SoICT) · Trần Tuấn Anh · Lê Thành Trung · Nguyễn Tuấn Long</span>
+        <strong>12 / 12</strong>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<!-- Presenter HUD -->
+<div id="hud">
+  <button onclick="prevSlide()" title="Slide trước (←)">←</button>
+  <span id="hud-idx" style="font-weight:800; min-width:42px; text-align:center;">1 / 12</span>
+  <button onclick="nextSlide()" title="Slide sau (→)">→</button>
+  <span class="timer" id="hud-timer" onclick="toggleTimer()" title="Bấm để bắt đầu / tạm dừng đồng hồ 12 phút" style="cursor:pointer;">00:00</span>
+  <button onclick="toggleNotes()" title="Ghi chú thuyết trình (N)">Notes (N)</button>
+  <button onclick="toggleGrid()" title="Tổng quan slide (G)">Grid (G)</button>
+  <button onclick="toggleFullscreen()" title="Toàn màn hình (F)">Full (F)</button>
+</div>
+
+<!-- Speaker Notes Drawer -->
+<div id="notes-drawer">
+  <div id="notes-meta"></div>
+  <div id="notes-text"></div>
+</div>
+
+<!-- Slide Grid Overview -->
+<div id="grid-overlay">
+  <div class="grid-head">
+    <h2 style="font-size:20px;">Tổng quan 12 Slide — Bấm để nhảy nhanh (phím Esc để đóng)</h2>
+    <button onclick="toggleGrid()" style="background:#b91c1c; color:#fff; border:none; border-radius:8px; padding:7px 14px; font-weight:700; cursor:pointer;">Đóng (Esc)</button>
+  </div>
+  <div class="grid-cards" id="grid-cards"></div>
+</div>
+
+<script>
+  const deck = document.getElementById('deck');
+  const slides = Array.from(document.querySelectorAll('.slide'));
+  const hudIdx = document.getElementById('hud-idx');
+  const notesDrawer = document.getElementById('notes-drawer');
+  const notesMeta = document.getElementById('notes-meta');
+  const notesText = document.getElementById('notes-text');
+  const gridOverlay = document.getElementById('grid-overlay');
+  const gridCards = document.getElementById('grid-cards');
+  const hudTimer = document.getElementById('hud-timer');
+
+  let current = 0;
+  let timerSec = 0;
+  let timerHandle = null;
+
+  function fitDeck() {
+    const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+    deck.style.transform = `scale(${scale})`;
+  }
+  window.addEventListener('resize', fitDeck);
+  fitDeck();
+
+  function pauseAllVideos(exceptSlide) {
+    slides.forEach((sl, idx) => {
+      if (idx !== exceptSlide) {
+        sl.querySelectorAll('video').forEach(v => v.pause());
+      }
+    });
+  }
+
+  function updateNotes() {
+    const sl = slides[current];
+    notesMeta.textContent = `Slide ${current + 1}/12  ·  ${sl.dataset.time}  ·  ${sl.dataset.speaker}  —  ${sl.dataset.title}`;
+    notesText.textContent = sl.dataset.notes || '';
+  }
+
+  function showSlide(index) {
+    current = Math.max(0, Math.min(slides.length - 1, index));
+    slides.forEach((s, i) => s.classList.toggle('active', i === current));
+    pauseAllVideos(current);
+    hudIdx.textContent = `${current + 1} / ${slides.length}`;
+    updateNotes();
+    history.replaceState(null, '', `#${current + 1}`);
+    renderGrid();
+  }
+
+  function nextSlide() { showSlide(current + 1); }
+  function prevSlide() { showSlide(current - 1); }
+
+  // Media tab switchers inside Slides 7, 8, 10
+  document.querySelectorAll('.media-stage').forEach(stage => {
+    const tabs = stage.querySelectorAll('.m-tab');
+    const panes = stage.querySelectorAll('.media-pane');
+    tabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        const targetId = tab.dataset.target;
+        tabs.forEach(t => t.classList.toggle('active', t === tab));
+        panes.forEach(p => {
+          const isAct = p.id === targetId;
+          p.classList.toggle('active', isAct);
+          const vid = p.querySelector('video');
+          if (vid) {
+            if (isAct) {
+              vid.currentTime = 0;
+              vid.play().catch(() => {});
+            } else {
+              vid.pause();
+            }
+          }
+        });
+      });
+    });
+  });
+
+  function getActiveVideo() {
+    const sl = slides[current];
+    const activePane = sl.querySelector('.media-pane.active video');
+    if (activePane) return activePane;
+    return sl.querySelector('video');
+  }
+
+  function activeVideoAction(cmd, val) {
+    const v = getActiveVideo();
+    if (!v) return;
+    if (cmd === 'toggle') {
+      if (v.paused) v.play().catch(() => {}); else v.pause();
+    } else if (cmd === 'restart') {
+      v.currentTime = 0;
+      v.play().catch(() => {});
+    } else if (cmd === 'rate') {
+      v.playbackRate = val;
+      const bar = slides[current].querySelector('.video-bar');
+      if (bar) {
+        bar.querySelectorAll('.v-btn').forEach(b => {
+          if (b.textContent.includes('×')) b.classList.toggle('on', b.textContent.startsWith(String(val)));
+        });
+      }
+    }
+  }
+
+  function toggleNotes() { notesDrawer.classList.toggle('open'); }
+  function toggleGrid() { gridOverlay.classList.toggle('open'); }
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  }
+
+  function toggleTimer() {
+    if (timerHandle) {
+      clearInterval(timerHandle);
+      timerHandle = null;
+    } else {
+      timerHandle = setInterval(() => {
+        timerSec++;
+        const m = String(Math.floor(timerSec / 60)).padStart(2, '0');
+        const s = String(timerSec % 60).padStart(2, '0');
+        hudTimer.textContent = `${m}:${s}`;
+        if (timerSec >= 660) hudTimer.style.color = '#f87171'; // warn at 11:00
+      }, 1000);
+    }
+  }
+
+  function renderGrid() {
+    gridCards.innerHTML = slides.map((s, i) => `
+      <div class="g-item ${i === current ? 'current' : ''}" onclick="showSlide(${i}); toggleGrid();">
+        <div class="g-num">SLIDE ${i + 1} · ${s.dataset.time}</div>
+        <div class="g-title">${s.dataset.title}</div>
+        <div class="g-time">${s.dataset.speaker}</div>
+      </div>
+    `).join('');
+  }
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); nextSlide(); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prevSlide(); }
+    else if (e.key === 'Home') { e.preventDefault(); showSlide(0); }
+    else if (e.key === 'End') { e.preventDefault(); showSlide(slides.length - 1); }
+    else if (e.key === 'f' || e.key === 'F') { toggleFullscreen(); }
+    else if (e.key === 'n' || e.key === 'N') { toggleNotes(); }
+    else if (e.key === 'g' || e.key === 'G') { toggleGrid(); }
+    else if (e.key === 'Escape') { gridOverlay.classList.remove('open'); notesDrawer.classList.remove('open'); }
+    else if (e.key === ' ') {
+      const v = getActiveVideo();
+      if (v && slides[current].querySelector('.media-pane.active video')) {
+        e.preventDefault();
+        activeVideoAction('toggle');
+      } else {
+        e.preventDefault();
+        nextSlide();
+      }
+    }
+  });
+
+  // Restore slide from URL hash if present
+  const hashNum = parseInt(location.hash.replace('#', ''), 10);
+  if (hashNum >= 1 && hashNum <= slides.length) current = hashNum - 1;
+  showSlide(current);
+</script>
+</body>
+</html>
