@@ -27,7 +27,7 @@ Một lỗi tinh vi khác mà các dự án VFI hay mắc phải là chia ngẫu
     }
 \end{table}
 
-\section{Huấn luyện Multi-Stride trên GPU RTX 4080 12\,GB}
+\section{Huấn luyện Multi-Stride trên GPU RTX 4080 12 GB}
 
 Nếu chỉ huấn luyện ở bước nhảy thời gian bằng 4 trên dữ liệu 240\,FPS, mô hình thực chất chỉ học cách nội suy từ video 60\,FPS lên 240\,FPS. Khi mang ra chạy trên video quay điện thoại 30\,FPS hoặc 20\,FPS ngoài đời, chuyển động lúc đó lớn gấp 2 đến 3 lần lúc học nên mô hình rất dễ vỡ hình. Vì vậy, nhóm áp dụng cách huấn luyện đa bước thời gian (Multi-Stride Training) với bốn bước nhảy đồng thời là 4, 8, 12 và 16, tương ứng với video đầu vào ở các tốc độ 60, 30, 20 và 15\,FPS. Với mỗi bước nhảy $s$, ba khung hình chuẩn luôn được lấy đúng tại các vị trí $i + s/4$, $i + s/2$ và $i + 3s/4$.
 

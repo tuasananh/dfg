@@ -46,7 +46,7 @@ Bảng~\ref{tab:main_quality} và Hình~\ref{fig:stride_degradation} trình bày
     \label{fig:stride_degradation}
 \end{figure}
 
-Nhìn vào bảng số liệu và đồ thị suy giảm theo chuyển động, có ba điểm nổi bật rất đáng chú ý:
+Nhìn vào bảng số liệu và đồ thị suy giảm theo chuyển động, có ba điểm nổi bật đáng chú ý:
 
 Thứ nhất, trong cùng tầm kích thước khoảng 10 đến 11 triệu tham số, mô hình dùng Optical Flow tường minh là IFNet tỏ ra vượt trội trên toàn bộ các chỉ số ở cả ba mức stride. Riêng ở chế độ thực tế Stride 8 (30 lên 120\,FPS), IFNet đạt 30.04\,dB PSNR, bỏ xa FLAVR (27.80\,dB) và EMA-VFI (27.72\,dB) hơn 2.2\,dB. Đáng ngạc nhiên hơn là IFNet thậm chí còn nhỉnh hơn cả mô hình pretrained Google FILM (lớn gấp 3 lần về tham số) ở PSNR (+0.51 đến +0.85\,dB), SSIM và chỉ số rung hình Temporal Flicker trên cả ba stride, nhờ lợi thế có 4 khung hình ngữ cảnh ($K=4$) và được học trực tiếp trên miền dữ liệu 240\,FPS. Tuy nhiên, cần lưu ý ngay rằng FILM vẫn giữ điểm LPIPS tốt nhất trên cả ba mức stride, phản ánh độ sắc nét chi tiết rất tốt mà nhóm sẽ phân tích kỹ hơn ở phần đánh giá trực quan.
 
@@ -151,7 +151,7 @@ Chính lúc xem lại đoạn video demo cảnh người đi xe đạp ở trên
     }
 \end{table}
 
-\begin{figure}[H]
+\begin{figure}[tbp]
     \centering
     \includegraphics[width=0.98\textwidth]{images/style_ft_ablation.png}
     \caption{So sánh trực tiếp IFNet Base, IFNet + VGG Style FT (3 epoch) và FILM trên cảnh người đi xe đạp và xe bán tải ở Stride 8}
@@ -210,7 +210,7 @@ Thứ hai, ngay cả khi bị cắt xuống chỉ còn 2 khung hình đầu vào
 
 Thứ ba, khi đặt cạnh Google FILM (cũng là mô hình $K=2$ nhưng lớn gấp ba lần), IFNet ($K=2$) vẫn thua nhẹ FILM ở Stride 8 (28.63 so với 29.19\,dB) và Stride 12 (25.36 so với 25.82\,dB). Chính việc bổ sung thêm hai khung hình biên ngoài ($K=4$) mới là bước ngoặt giúp IFNet vượt lên trên FILM ở cả PSNR, SSIM lẫn Temporal Flicker. Nói ngắn gọn, IFNet ($K=2$) phù hợp khi cần ưu tiên tối đa tốc độ xuất video (16.4\,FPS ở 720p), còn IFNet ($K=4$) là điểm cân bằng tối ưu cho chất lượng tổng thể.
 
-\subsection{Đánh giá ngoài miền dữ liệu trên video tự quay 120\,FPS thực tế}
+\subsection{Đánh giá ngoài miền dữ liệu trên video tự quay 120 FPS thực tế}
 \label{sec:ablation_ood_120fps}
 
 Một câu hỏi rất tự nhiên khi đánh giá trên Adobe240 là liệu các mô hình tự huấn luyện chỉ còn lợi thế khi chạy trong cùng miền dữ liệu, hay vẫn giữ được chất lượng khi gặp một video quay trong nhà bằng điện thoại hoàn toàn khác biệt. Để trả lời thẳng thắn câu hỏi này bằng số liệu có ảnh chuẩn thực sự (Ground Truth) thay vì chỉ nhìn bằng mắt, nhóm tự quay một đoạn video giải khối Rubik tốc độ cao ở chuẩn 120\,FPS gốc bằng điện thoại iPhone 11 Pro đặt cố định trên giá đỡ, với bàn phím cơ có nhiều ký tự mảnh ngay phía sau bàn tay.
