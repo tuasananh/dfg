@@ -591,6 +591,7 @@ def write_benchmark_reports(
 
 _MODEL_STYLE: dict[str, dict[str, Any]] = {
     "ifnet": {"label": "IFNet", "color": "#16a34a", "marker": "^", "linestyle": "-"},
+    "ifnet_k2": {"label": "IFNet", "color": "#d97706", "marker": "v", "linestyle": "-."},
     "flavr": {"label": "FLAVR", "color": "#2563eb", "marker": "s", "linestyle": "-"},
     "emavfi": {"label": "EMA-VFI", "color": "#dc2626", "marker": "o", "linestyle": "-"},
     "film": {"label": "FILM (Pretrained)", "color": "#7c3aed", "marker": "D", "linestyle": "--"},
@@ -598,7 +599,10 @@ _MODEL_STYLE: dict[str, dict[str, Any]] = {
 
 
 def _arch_style(arch: str) -> dict[str, Any]:
-    key = arch.lower().split("_")[0]
+    low = arch.lower()
+    if low in _MODEL_STYLE:
+        return _MODEL_STYLE[low]
+    key = low.split("_")[0]
     return _MODEL_STYLE.get(
         key, {"label": arch, "color": "#475569", "marker": "o", "linestyle": "-"}
     )
@@ -629,7 +633,7 @@ def render_pareto_chart(
         fps = float(row["output_fps_4x"])
         psnr = float(row["psnr"])
         lpips_val = float(row["lpips"])
-        style = _arch_style(arch)
+        style = _arch_style(f"{arch}_k{k_val}")
         color = style["color"]
         marker = "D" if arch.lower() == "film" else markers_by_k.get(k_val, "s")
         disp_name = style["label"]
@@ -786,7 +790,7 @@ def render_stride_degradation_chart(
         labels,
         loc="upper center",
         bbox_to_anchor=(0.5, 1.02),
-        ncol=min(4, len(labels)),
+        ncol=min(5, len(labels)),
         frameon=True,
         fontsize=9.5,
     )
@@ -833,6 +837,7 @@ def render_training_curves_chart(
                 psnrs,
                 color=style["color"],
                 marker=style["marker"],
+                linestyle=style["linestyle"],
                 linewidth=2.1,
                 markersize=5.5,
                 label=f"{label} (best {max(psnrs):.2f} dB)",
@@ -843,6 +848,7 @@ def render_training_curves_chart(
                 lpips_vals,
                 color=style["color"],
                 marker=style["marker"],
+                linestyle=style["linestyle"],
                 linewidth=2.1,
                 markersize=5.5,
                 label=f"{label} (best {min(lpips_vals):.4f})",
