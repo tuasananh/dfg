@@ -156,11 +156,12 @@ def _print_eval_table(title: str, results: list[Any]) -> None:
 
     for row in sorted(results, key=lambda m: float(m.psnr), reverse=True):
         lpips_str = f"{row.lpips:.4f}" if row.lpips == row.lpips else "nan"
+        gmacs_str = f"{row.gmacs:.2f}" if float(row.gmacs) > 0.0 else "N/A"
         table.add_row(
             str(row.arch),
             str(row.context_frames),
             f"{row.params_m:.3f}",
-            f"{row.gmacs:.2f}",
+            gmacs_str,
             f"{row.psnr:.3f}",
             f"{row.ssim:.4f}",
             lpips_str,
@@ -533,6 +534,10 @@ def evaluate(
     max_batches: Annotated[
         int | None, typer.Option(min=1, help="Cap number of evaluation batches.")
     ] = None,
+    samples_per_clip: Annotated[
+        int | None,
+        typer.Option(min=1, help="Evenly sample N windows per clip across all clips in the split."),
+    ] = None,
     patch_size: Annotated[
         int | None, typer.Option(min=64, help="Crop patch size (`None` = full frame).")
     ] = None,
@@ -561,6 +566,7 @@ def evaluate(
             temporal_stride=temporal_stride,
             batch_size=batch_size,
             max_batches=max_batches,
+            samples_per_clip=samples_per_clip,
             patch_size=patch_size,
             lpips_net=backbone,
             profile_hw=profile_hw,
@@ -706,6 +712,10 @@ def compare(
     max_batches: Annotated[
         int | None, typer.Option(min=1, help="Cap number of evaluation batches.")
     ] = None,
+    samples_per_clip: Annotated[
+        int | None,
+        typer.Option(min=1, help="Evenly sample N windows per clip across all clips in the split."),
+    ] = None,
     patch_size: Annotated[
         int | None, typer.Option(min=64, help="Optional spatial evaluation crop.")
     ] = None,
@@ -779,6 +789,7 @@ def compare(
                 temporal_stride=temporal_stride,
                 batch_size=batch_size,
                 max_batches=max_batches,
+                samples_per_clip=samples_per_clip,
                 patch_size=patch_size,
                 lpips_net=backbone,
                 profile_hw=profile_hw,

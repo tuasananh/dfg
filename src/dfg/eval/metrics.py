@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from dfg.config import is_strict_int
 from dfg.data.dataset import HighFPSSequenceDataset, shutdown_dataloader_workers
@@ -303,6 +303,30 @@ def profile_model(
     )
 
 
+def select_balanced_clip_indices(
+    dataset: HighFPSSequenceDataset,
+    samples_per_clip: int,
+) -> list[int]:
+    """Deterministically select up to `samples_per_clip` evenly spaced indices per clip."""
+    if not is_strict_int(samples_per_clip) or samples_per_clip <= 0:
+        raise ValueError(f"samples_per_clip must be a positive int, got {samples_per_clip!r}")
+
+    by_clip: dict[str, list[int]] = {}
+    for idx, sample in enumerate(dataset.samples):
+        by_clip.setdefault(sample.clip_id, []).append(idx)
+
+    selected: list[int] = []
+    for idxs in by_clip.values():
+        if len(idxs) <= samples_per_clip:
+            selected.extend(idxs)
+        elif samples_per_clip == 1:
+            selected.append(idxs[len(idxs) // 2])
+        else:
+            step = (len(idxs) - 1) / float(samples_per_clip - 1)
+            selected.extend(idxs[int(round(i * step))] for i in range(samples_per_clip))
+    return selected
+
+
 def evaluate_checkpoint(
     checkpoint_path: str | Path,
     *,
@@ -312,10 +336,13 @@ def evaluate_checkpoint(
     batch_size: int | None = None,
     num_workers: int | None = None,
     max_batches: int | None = None,
+    samples_per_clip: int | None = None,
     patch_size: int | None = None,
     lpips_net: Literal["vgg", "alex"] = "vgg",
     device: torch.device | str | None = None,
     profile_hw: tuple[int, int] = (256, 256),
+    per_clip_out: dict[str, dict[str, float]] | None = None,
+    profile_override: ModelProfile | None = None,
 ) -> EvalMetrics:
     """Evaluate a trained checkpoint on a manifest split and profile throughput/VRAM."""
     if temporal_stride is not None and (
@@ -324,6 +351,10 @@ def evaluate_checkpoint(
         raise ValueError(
             f"temporal_stride must be a positive multiple of 4, got {temporal_stride!r}"
         )
+    if samples_per_clip is not None and (
+        not is_strict_int(samples_per_clip) or samples_per_clip <= 0
+    ):
+        raise ValueError(f"samples_per_clip must be a positive int, got {samples_per_clip!r}")
     dev = resolve_device(device)
     model: BaseFrameGenerator | None = None
     loader: DataLoader[Any] | None = None
@@ -344,6 +375,11 @@ def evaluate_checkpoint(
             align_bounds_to_k4=True,
             allow_empty=False,
         )
+        eval_ds: Any = (
+            Subset(ds, select_balanced_clip_indices(ds, samples_per_clip))
+            if samples_per_clip is not None
+            else ds
+        )
         # Default to batch_size=1 on full-frame evaluation so variable-res sets and 1080p frames are safe.
         eval_batch_size = (
             batch_size
@@ -351,7 +387,7 @@ def evaluate_checkpoint(
             else (1 if patch_size is None else cfg.train.batch_size)
         )
         loader = DataLoader(
-            ds,
+            eval_ds,
             batch_size=eval_batch_size,
             shuffle=False,
             num_workers=num_workers if num_workers is not None else cfg.data.num_workers,
@@ -366,6 +402,7 @@ def evaluate_checkpoint(
         flicker_sum = 0.0
         frame_count = 0
         sample_count = 0
+        clip_accum: dict[str, dict[str, float]] = {}
 
         try:
             with torch.inference_mode():
@@ -374,6 +411,7 @@ def evaluate_checkpoint(
                         break
                     anchors = batch["anchors"].to(dev, non_blocking=True)
                     targets = batch["targets"].to(dev, non_blocking=True)
+                    clip_ids = batch["clip_id"]
                     bsz = int(anchors.shape[0])
 
                     padded, orig_hw = pad_to_multiple(anchors, multiple=64)
@@ -401,6 +439,49 @@ def evaluate_checkpoint(
                     pred_seq = torch.cat([i0.unsqueeze(1), pred, i1.unsqueeze(1)], dim=1)
                     gt_seq = torch.cat([i0.unsqueeze(1), targets_f, i1.unsqueeze(1)], dim=1)
                     b_flicker = compute_temporal_flicker_error(pred_seq, gt_seq)
+
+                    if per_clip_out is not None:
+                        for s_idx in range(bsz):
+                            cid = str(clip_ids[s_idx])
+                            acc = clip_accum.setdefault(
+                                cid,
+                                {
+                                    "psnr_sum": 0.0,
+                                    "ssim_sum": 0.0,
+                                    "lpips_sum": 0.0,
+                                    "flicker_sum": 0.0,
+                                    "frames": 0.0,
+                                    "samples": 0.0,
+                                },
+                            )
+                            if bsz == 1:
+                                s_psnr, s_cnt, s_ssim, s_lpips, s_flicker = (
+                                    b_psnr,
+                                    b_cnt,
+                                    b_ssim,
+                                    b_lpips,
+                                    b_flicker,
+                                )
+                            else:
+                                p_i = pred[s_idx : s_idx + 1]
+                                g_i = targets_f[s_idx : s_idx + 1]
+                                s_psnr, s_cnt = compute_batch_psnr(p_i, g_i)
+                                s_ssim, _ = _compute_batch_ssim(p_i, g_i)
+                                s_lpips = sum(
+                                    compute_lpips(p_i[:, t_idx], g_i[:, t_idx], lpips_fn=lpips_fn)
+                                    for t_idx in range(n_steps)
+                                ) / float(n_steps)
+                                s_flicker = compute_temporal_flicker_error(
+                                    pred_seq[s_idx : s_idx + 1],
+                                    gt_seq[s_idx : s_idx + 1],
+                                )
+                            acc["psnr_sum"] += s_psnr
+                            acc["ssim_sum"] += s_ssim
+                            acc["lpips_sum"] += s_lpips * s_cnt
+                            acc["flicker_sum"] += s_flicker
+                            acc["frames"] += float(s_cnt)
+                            acc["samples"] += 1.0
+
                     del i0, i1, pred, targets_f, pred_seq, gt_seq
 
                     psnr_sum += b_psnr
@@ -423,13 +504,31 @@ def evaluate_checkpoint(
         if sample_count <= 0 or frame_count <= 0:
             raise RuntimeError(f"Evaluation on split={split!r} processed 0 samples")
 
-        prof = profile_model(
-            model,
-            hw=profile_hw,
-            warmup=3,
-            iters=8,
-            device=dev,
-            amp_dtype=cfg.train.amp_dtype,
+        if per_clip_out is not None:
+            per_clip_out.clear()
+            for cid, acc in sorted(clip_accum.items()):
+                n_f = max(1.0, acc["frames"])
+                n_s = max(1.0, acc["samples"])
+                per_clip_out[cid] = {
+                    "num_samples": int(acc["samples"]),
+                    "num_frames": int(acc["frames"]),
+                    "psnr": acc["psnr_sum"] / n_f,
+                    "ssim": acc["ssim_sum"] / n_f,
+                    "lpips": acc["lpips_sum"] / n_f,
+                    "temporal_flicker": acc["flicker_sum"] / n_s,
+                }
+
+        prof = (
+            profile_override
+            if profile_override is not None
+            else profile_model(
+                model,
+                hw=profile_hw,
+                warmup=3,
+                iters=8,
+                device=dev,
+                amp_dtype=cfg.train.amp_dtype,
+            )
         )
 
         return EvalMetrics(

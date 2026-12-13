@@ -601,3 +601,128 @@ def test_film_torchscript_adapter_recursive_bisection_and_ui(tmp_path: Path) -> 
     assert (k_alias, inter_alias) == (2, False) and "FILM" in md_alias
     _, k_pt, inter_pt, md_pt = inspect_checkpoint_for_ui(pt_path)
     assert (k_pt, inter_pt) == (2, False) and "FILM" in md_pt
+
+
+def test_balanced_clip_sampling_and_report_chart_helpers(tmp_path: Path) -> None:
+    """Verify clip-balanced sampling, per-clip metrics, FILM N/A GMACs, and report figures."""
+    from dfg.data import HighFPSSequenceDataset
+    from dfg.eval import (
+        render_per_clip_comparison_chart,
+        render_qualitative_comparison_figure,
+        render_stride_degradation_chart,
+        render_training_curves_chart,
+        select_balanced_clip_indices,
+    )
+
+    manifest = generate_synthetic_dataset(
+        out_dir=tmp_path / "synth_bal",
+        num_train=2,
+        num_val=1,
+        num_test=3,
+        num_frames=21,
+        height=64,
+        width=64,
+        seed=7,
+    )
+    ds = HighFPSSequenceDataset(manifest, split="test", context_frames=4, temporal_stride=4)
+    chosen = select_balanced_clip_indices(ds, samples_per_clip=2)
+    assert len(chosen) == 6
+    assert len({ds.samples[i].clip_id for i in chosen}) == 3
+
+    # Mini checkpoint evaluation with samples_per_clip + per_clip_out
+    cfg = load_config(
+        "configs/smoke.yaml",
+        overrides={
+            "model.arch": "ifnet",
+            "model.context_frames": 4,
+            "data.manifest_path": str(manifest),
+            "data.patch_size": 64,
+            "data.num_workers": 0,
+            "loss.perceptual_weight": 0.0,
+            "train.epochs": 1,
+            "train.batch_size": 2,
+            "train.max_train_batches": 1,
+            "train.max_val_batches": 1,
+            "train.output_dir": str(tmp_path / "run_bal"),
+        },
+    )
+    train_res = Trainer(cfg, device="cpu", eval_lpips=False).run()
+
+    per_clip: dict[str, dict[str, float]] = {}
+    ev = evaluate_checkpoint(
+        train_res.last_checkpoint,
+        manifest_path=manifest,
+        split="test",
+        samples_per_clip=2,
+        patch_size=64,
+        lpips_net="alex",
+        device="cpu",
+        profile_hw=(64, 64),
+        per_clip_out=per_clip,
+    )
+    assert ev.num_samples == 6
+    assert len(per_clip) == 3
+    for clip_stats in per_clip.values():
+        assert clip_stats["num_samples"] == 2
+        assert clip_stats["num_frames"] == 6
+
+    # FILM row with gmacs=0 renders N/A in Markdown and renders Pareto cleanly.
+    rows = [
+        ev.to_dict(),
+        {
+            **ev.to_dict(),
+            "arch": "film",
+            "context_frames": 2,
+            "params_m": 33.1,
+            "gmacs": 0.0,
+            "output_fps_4x": 45.0,
+        },
+    ]
+    _, md_p, pareto_p = write_benchmark_reports(rows, tmp_path / "rep_film")
+    assert "| N/A |" in md_p.read_text(encoding="utf-8")
+    assert pareto_p.is_file() and pareto_p.stat().st_size > 10_000
+
+    # Render all 4 publication chart helpers.
+    p1 = render_stride_degradation_chart(
+        {
+            "ifnet_k4": {4: {"psnr": 34.2, "lpips": 0.08}, 8: {"psnr": 30.2, "lpips": 0.11}},
+            "film": {4: {"psnr": 33.6, "lpips": 0.078}, 8: {"psnr": 29.6, "lpips": 0.108}},
+        },
+        tmp_path / "stride_deg.png",
+        dpi=100,
+    )
+    p2 = render_training_curves_chart(
+        {
+            "ifnet_k4": [
+                {"epoch": 1, "val/psnr": 30.0, "val/lpips": 0.12},
+                {"epoch": 2, "val/psnr": 33.0, "val/lpips": 0.09},
+            ],
+        },
+        tmp_path / "train_curves.png",
+        dpi=100,
+    )
+    p3 = render_per_clip_comparison_chart(
+        {"ifnet_k4": per_clip, "film": per_clip},
+        tmp_path / "per_clip.png",
+        dpi=100,
+    )
+    dummy_img = np.full((64, 64, 3), 120, dtype=np.uint8)
+    p4 = render_qualitative_comparison_figure(
+        [
+            {
+                "title": "clip_0 (s=8)",
+                "full_gt": dummy_img,
+                "roi": (8, 40, 8, 40),
+                "gt_crop": dummy_img[8:40, 8:40],
+                "preds": {
+                    "FLAVR (K=4)": (dummy_img[8:40, 8:40], 31.2),
+                    "IFNet (K=4)": (dummy_img[8:40, 8:40], 33.5),
+                },
+                "flow_crop": dummy_img[8:40, 8:40],
+            }
+        ],
+        tmp_path / "qual.png",
+        dpi=100,
+    )
+    for chart in (p1, p2, p3, p4):
+        assert chart.is_file() and chart.stat().st_size > 5_000

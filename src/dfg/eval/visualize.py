@@ -564,13 +564,15 @@ def write_benchmark_reports(
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
+        gmacs_val = float(r["gmacs"])
+        gmacs_str = f"{gmacs_val:.2f}" if gmacs_val > 0.0 else "N/A"
         md_lines.append(
-            "| {arch} | {k} | {pm:.2f} | {gm:.2f} | {psnr:.3f} | {ssim:.4f} | {lpips:.4f} | "
+            "| {arch} | {k} | {pm:.2f} | {gm} | {psnr:.3f} | {ssim:.4f} | {lpips:.4f} | "
             "{flicker:.5f} | {fps:.1f} | {lat:.2f} | {vram:.1f} |".format(
                 arch=r["arch"],
                 k=r["context_frames"],
                 pm=float(r["params_m"]),
-                gm=float(r["gmacs"]),
+                gm=gmacs_str,
                 psnr=float(r["psnr"]),
                 ssim=float(r["ssim"]),
                 lpips=float(r["lpips"]),
@@ -583,47 +585,447 @@ def write_benchmark_reports(
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     chart_path = out_root / "quality_vs_latency.png"
-    _render_pareto_chart(rows, chart_path)
+    render_pareto_chart(rows, chart_path)
     return csv_path, md_path, chart_path
 
 
-def _render_pareto_chart(rows: list[dict[str, Any]], chart_path: Path) -> None:
-    fig = Figure(figsize=(11.5, 4.8), dpi=150)
+_MODEL_STYLE: dict[str, dict[str, Any]] = {
+    "ifnet": {"label": "IFNet", "color": "#16a34a", "marker": "^", "linestyle": "-"},
+    "flavr": {"label": "FLAVR", "color": "#2563eb", "marker": "s", "linestyle": "-"},
+    "emavfi": {"label": "EMA-VFI", "color": "#dc2626", "marker": "o", "linestyle": "-"},
+    "film": {"label": "FILM (Pretrained)", "color": "#7c3aed", "marker": "D", "linestyle": "--"},
+}
+
+
+def _arch_style(arch: str) -> dict[str, Any]:
+    key = arch.lower().split("_")[0]
+    return _MODEL_STYLE.get(
+        key, {"label": arch, "color": "#475569", "marker": "o", "linestyle": "-"}
+    )
+
+
+def render_pareto_chart(
+    rows: Sequence[EvalMetrics | dict[str, Any]],
+    chart_path: str | Path,
+    *,
+    title_suffix: str = "",
+    dpi: int = 300,
+) -> Path:
+    """Plot PSNR vs 4x FPS and LPIPS vs 4x FPS Pareto charts."""
+    norm_rows = [r.to_dict() if isinstance(r, EvalMetrics) else dict(r) for r in rows]
+    out = Path(chart_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig = Figure(figsize=(12.0, 5.0), dpi=dpi)
     FigureCanvasAgg(fig)
     ax_psnr, ax_lpips = fig.subplots(1, 2)
 
-    palette = {"flavr": "#2563eb", "ifnet": "#16a34a", "emavfi": "#dc2626"}
-    markers = {2: "o", 4: "^"}
+    markers_by_k = {2: "o", 4: "^"}
+    fps_vals = [float(r["output_fps_4x"]) for r in norm_rows]
+    max_fps = max(fps_vals) if fps_vals else 1.0
 
-    for row in rows:
+    for idx, row in enumerate(norm_rows):
         arch = str(row["arch"])
         k_val = int(row["context_frames"])
         fps = float(row["output_fps_4x"])
         psnr = float(row["psnr"])
         lpips_val = float(row["lpips"])
-        color = palette.get(arch, "#475569")
-        marker = markers.get(k_val, "s")
-        label = f"{arch} (K={k_val})"
+        style = _arch_style(arch)
+        color = style["color"]
+        marker = "D" if arch.lower() == "film" else markers_by_k.get(k_val, "s")
+        disp_name = style["label"]
+        label = (
+            f"{disp_name}\n({row.get('params_m', 0):.1f}M)"
+            if arch.lower() == "film"
+            else f"{disp_name} (K={k_val})"
+        )
 
-        ax_psnr.scatter(fps, psnr, color=color, marker=marker, s=95, edgecolors="black", zorder=3)
-        ax_psnr.annotate(label, (fps, psnr), xytext=(6, 4), textcoords="offset points", fontsize=8)
+        near_right = fps > max_fps * 0.78 and len(norm_rows) > 1
+        ha = "right" if near_right else "left"
+        dx = -8 if near_right else 8
+        dy_psnr = 7 if idx % 2 == 0 else -14
+        dy_lpips = -14 if idx % 2 == 0 else 7
+
+        ax_psnr.scatter(
+            fps,
+            psnr,
+            color=color,
+            marker=marker,
+            s=115,
+            edgecolors="black",
+            linewidths=0.8,
+            zorder=4,
+        )
+        ax_psnr.annotate(
+            label,
+            (fps, psnr),
+            xytext=(dx, dy_psnr),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            ha=ha,
+        )
 
         ax_lpips.scatter(
-            fps, lpips_val, color=color, marker=marker, s=95, edgecolors="black", zorder=3
+            fps,
+            lpips_val,
+            color=color,
+            marker=marker,
+            s=115,
+            edgecolors="black",
+            linewidths=0.8,
+            zorder=4,
         )
         ax_lpips.annotate(
-            label, (fps, lpips_val), xytext=(6, 4), textcoords="offset points", fontsize=8
+            label,
+            (fps, lpips_val),
+            xytext=(dx, dy_lpips),
+            textcoords="offset points",
+            fontsize=8.5,
+            fontweight="bold",
+            ha=ha,
         )
 
-    ax_psnr.set_title("Reconstruction Quality (PSNR) vs Speed")
-    ax_psnr.set_xlabel("4x Slow-Mo Output FPS (higher is faster)")
-    ax_psnr.set_ylabel("PSNR (dB, higher is better)")
+    ax_psnr.set_title("Reconstruction Quality (PSNR) vs. Speed", fontsize=11, fontweight="bold")
+    ax_psnr.set_xlabel("4x Slow-Mo Output FPS (higher is faster)", fontsize=9.5)
+    ax_psnr.set_ylabel("PSNR (dB, higher is better)", fontsize=9.5)
+    ax_psnr.margins(x=0.18, y=0.18)
     ax_psnr.grid(True, linestyle="--", alpha=0.35)
 
-    ax_lpips.set_title("Perceptual Distance (LPIPS) vs Speed")
-    ax_lpips.set_xlabel("4x Slow-Mo Output FPS (higher is faster)")
-    ax_lpips.set_ylabel("LPIPS (lower is better)")
+    ax_lpips.set_title("Perceptual Distance (LPIPS) vs. Speed", fontsize=11, fontweight="bold")
+    ax_lpips.set_xlabel("4x Slow-Mo Output FPS (higher is faster)", fontsize=9.5)
+    ax_lpips.set_ylabel("LPIPS (lower is better)", fontsize=9.5)
+    ax_lpips.margins(x=0.18, y=0.18)
     ax_lpips.grid(True, linestyle="--", alpha=0.35)
 
+    if title_suffix:
+        fig.suptitle(
+            f"Quality–Speed Pareto Frontier — {title_suffix}",
+            fontsize=12.5,
+            fontweight="bold",
+            y=1.03,
+        )
     fig.tight_layout()
-    fig.savefig(chart_path, dpi=150)
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    return out
+
+
+def render_stride_degradation_chart(
+    results_by_model: dict[str, dict[int, dict[str, float]]],
+    out_path: str | Path,
+    *,
+    title_suffix: str = "Adobe240 Test Set (20 Unseen Clips)",
+    dpi: int = 300,
+) -> Path:
+    """Plot PSNR and LPIPS degradation across increasing temporal strides (motion magnitude)."""
+    if not results_by_model:
+        raise ValueError("results_by_model must not be empty")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    all_strides = sorted({int(s) for m in results_by_model.values() for s in m})
+    stride_labels = {
+        4: "Stride 4\n(60→240 FPS)",
+        8: "Stride 8\n(30→120 FPS)",
+        12: "Stride 12\n(20→80 FPS)",
+        16: "Stride 16\n(15→60 FPS)",
+    }
+    x_pos = np.arange(len(all_strides), dtype=np.float64)
+
+    fig = Figure(figsize=(12.2, 5.1), dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax_psnr, ax_lpips = fig.subplots(1, 2)
+
+    for model_key, stride_map in results_by_model.items():
+        style = _arch_style(model_key)
+        xs = [i for i, s in enumerate(all_strides) if s in stride_map]
+        psnrs = [float(stride_map[all_strides[i]]["psnr"]) for i in xs]
+        lpips_vals = [float(stride_map[all_strides[i]]["lpips"]) for i in xs]
+
+        label = style["label"]
+        if "_k2" in model_key.lower():
+            label = f"{label} (K=2)"
+        elif "_k4" in model_key.lower():
+            label = f"{label} (K=4)"
+
+        ax_psnr.plot(
+            xs,
+            psnrs,
+            color=style["color"],
+            marker=style["marker"],
+            linestyle=style["linestyle"],
+            linewidth=2.3,
+            markersize=7.5,
+            label=label,
+        )
+        ax_lpips.plot(
+            xs,
+            lpips_vals,
+            color=style["color"],
+            marker=style["marker"],
+            linestyle=style["linestyle"],
+            linewidth=2.3,
+            markersize=7.5,
+            label=label,
+        )
+
+    for ax, ylabel, title in (
+        (ax_psnr, "PSNR (dB, higher is better)", "PSNR vs. Motion Magnitude"),
+        (ax_lpips, "LPIPS (VGG, lower is better)", "Perceptual Error (LPIPS) vs. Motion Magnitude"),
+    ):
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels([stride_labels.get(s, f"Stride {s}") for s in all_strides], fontsize=9.5)
+        ax.set_ylabel(ylabel, fontsize=10)
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.grid(True, linestyle="--", alpha=0.35)
+        ax.margins(x=0.12, y=0.12)
+
+    handles, labels = ax_psnr.get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.02),
+        ncol=min(4, len(labels)),
+        frameon=True,
+        fontsize=9.5,
+    )
+    if title_suffix:
+        fig.suptitle(title_suffix, y=1.08, fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    return out
+
+
+def render_training_curves_chart(
+    histories_by_model: dict[str, Sequence[dict[str, Any]]],
+    out_path: str | Path,
+    *,
+    dpi: int = 300,
+) -> Path:
+    """Plot validation PSNR and LPIPS convergence curves across training epochs."""
+    if not histories_by_model:
+        raise ValueError("histories_by_model must not be empty")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    fig = Figure(figsize=(12.0, 4.8), dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax_psnr, ax_lpips = fig.subplots(1, 2)
+
+    for model_key, history in histories_by_model.items():
+        if not history:
+            continue
+        style = _arch_style(model_key)
+        epochs = [int(round(float(row["epoch"]))) for row in history]
+        psnrs = [float(row["val/psnr"]) for row in history if "val/psnr" in row]
+        lpips_vals = [float(row["val/lpips"]) for row in history if "val/lpips" in row]
+        label = style["label"]
+        if "_k2" in model_key.lower():
+            label = f"{label} (K=2)"
+        elif "_k4" in model_key.lower():
+            label = f"{label} (K=4)"
+
+        if len(psnrs) == len(epochs):
+            ax_psnr.plot(
+                epochs,
+                psnrs,
+                color=style["color"],
+                marker=style["marker"],
+                linewidth=2.1,
+                markersize=5.5,
+                label=f"{label} (best {max(psnrs):.2f} dB)",
+            )
+        if len(lpips_vals) == len(epochs):
+            ax_lpips.plot(
+                epochs,
+                lpips_vals,
+                color=style["color"],
+                marker=style["marker"],
+                linewidth=2.1,
+                markersize=5.5,
+                label=f"{label} (best {min(lpips_vals):.4f})",
+            )
+
+    ax_psnr.set_title("Validation PSNR Convergence (Adobe240 Val)", fontsize=11, fontweight="bold")
+    ax_psnr.set_xlabel("Epoch", fontsize=10)
+    ax_psnr.set_ylabel("Validation PSNR (dB ↑)", fontsize=10)
+    ax_psnr.grid(True, linestyle="--", alpha=0.35)
+    ax_psnr.legend(loc="lower right", fontsize=8.5)
+
+    ax_lpips.set_title(
+        "Validation LPIPS Convergence (Adobe240 Val)", fontsize=11, fontweight="bold"
+    )
+    ax_lpips.set_xlabel("Epoch", fontsize=10)
+    ax_lpips.set_ylabel("Validation LPIPS (VGG ↓)", fontsize=10)
+    ax_lpips.grid(True, linestyle="--", alpha=0.35)
+    ax_lpips.legend(loc="upper right", fontsize=8.5)
+
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    return out
+
+
+def render_per_clip_comparison_chart(
+    per_clip_by_model: dict[str, dict[str, dict[str, float]]],
+    out_path: str | Path,
+    *,
+    metric: str = "psnr",
+    title: str = "Per-Clip PSNR Across 20 Unseen Adobe240 Test Clips (Stride 8, 30→120 FPS)",
+    dpi: int = 300,
+) -> Path:
+    """Plot per-clip metric distribution across all test clips sorted from hardest to easiest."""
+    if not per_clip_by_model:
+        raise ValueError("per_clip_by_model must not be empty")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    common_clips = sorted(
+        set.intersection(*(set(clip_map.keys()) for clip_map in per_clip_by_model.values()))
+    )
+    if not common_clips:
+        raise ValueError("No overlapping clip_ids found across models")
+
+    # Sort from hardest (lowest PSNR / highest LPIPS) to easiest.
+    reverse = metric.lower() == "lpips"
+    sorted_clips = sorted(
+        common_clips,
+        key=lambda cid: float(np.mean([float(m[cid][metric]) for m in per_clip_by_model.values()])),
+        reverse=reverse,
+    )
+    short_names = [cid.split("/")[-1] for cid in sorted_clips]
+    xs = np.arange(len(sorted_clips), dtype=np.float64)
+
+    fig = Figure(figsize=(13.5, 5.2), dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax = fig.subplots(1, 1)
+
+    for model_key, clip_map in per_clip_by_model.items():
+        style = _arch_style(model_key)
+        vals = [float(clip_map[cid][metric]) for cid in sorted_clips]
+        mean_val = float(np.mean(vals))
+        label = style["label"]
+        if "_k2" in model_key.lower():
+            label = f"{label} (K=2)"
+        elif "_k4" in model_key.lower():
+            label = f"{label} (K=4)"
+        ax.plot(
+            xs,
+            vals,
+            color=style["color"],
+            marker=style["marker"],
+            linestyle=style["linestyle"],
+            linewidth=2.0,
+            markersize=6.0,
+            label=f"{label} (mean {mean_val:.2f})"
+            if metric == "psnr"
+            else f"{label} (mean {mean_val:.4f})",
+        )
+
+    ax.set_xticks(xs)
+    ax.set_xticklabels(short_names, rotation=42, ha="right", fontsize=8.5)
+    ax.set_xlabel("Unseen Adobe240 Test Clips (Sorted Hardest → Easiest)", fontsize=10)
+    ylabel = "PSNR (dB, higher is better)" if metric == "psnr" else f"{metric.upper()}"
+    ax.set_ylabel(ylabel, fontsize=10)
+    ax.set_title(title, fontsize=11.5, fontweight="bold")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="upper left" if metric == "psnr" else "upper right", ncol=2, fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    return out
+
+
+def render_qualitative_comparison_figure(
+    cases: Sequence[dict[str, Any]],
+    out_path: str | Path,
+    *,
+    amplify_error: float = 5.0,
+    dpi: int = 220,
+) -> Path:
+    """Render multi-case zoomed crops, amplified error heatmaps, and optional IFNet HSV flow.
+
+    Each item in `cases` must contain:
+      - `title`: str
+      - `full_gt`: uint8/float RGB full frame (H, W, 3)
+      - `roi`: `(y0, y1, x0, x1)` crop box highlighted on `full_gt`
+      - `gt_crop`: uint8/float RGB crop (h, w, 3)
+      - `preds`: dict[str, tuple[np.ndarray, float]] mapping model label -> (pred_crop, psnr_db)
+      - `flow_crop`: optional uint8 RGB HSV flow crop (h, w, 3)
+    """
+    if not cases:
+        raise ValueError("cases must not be empty")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    model_labels = list(cases[0]["preds"].keys())
+    n_cols = 2 + len(model_labels)
+    n_rows = len(cases) * 2
+
+    fig = Figure(figsize=(2.65 * n_cols, 2.35 * n_rows), dpi=dpi)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(n_rows, n_cols, squeeze=False)
+
+    for c_idx, case in enumerate(cases):
+        row_rgb = c_idx * 2
+        row_err = c_idx * 2 + 1
+
+        full_u8 = np.rint(_to_hwc_float01(case["full_gt"]) * 255.0).clip(0, 255).astype(np.uint8)
+        y0, y1, x0, x1 = case["roi"]
+        full_boxed = full_u8.copy()
+        cv2.rectangle(
+            full_boxed, (x0, y0), (x1, y1), (239, 68, 68), thickness=max(3, full_u8.shape[1] // 220)
+        )
+
+        gt_crop_u8 = np.rint(_to_hwc_float01(case["gt_crop"]) * 255.0).clip(0, 255).astype(np.uint8)
+
+        # Row A: Full frame + ROI, GT crop, Model crops
+        axes[row_rgb, 0].imshow(full_boxed)
+        axes[row_rgb, 0].set_title(case["title"], fontsize=8.5, fontweight="bold")
+        axes[row_rgb, 1].imshow(gt_crop_u8)
+        axes[row_rgb, 1].set_title("Ground Truth Crop", fontsize=8.5, fontweight="bold")
+
+        # Row B col 0: IFNet HSV flow crop (or blank legend)
+        flow_crop = case.get("flow_crop")
+        if flow_crop is not None:
+            axes[row_err, 0].imshow(flow_crop)
+            axes[row_err, 0].set_title("IFNet Flow (t→0 HSV)", fontsize=8.5)
+        else:
+            axes[row_err, 0].axis("off")
+
+        axes[row_err, 1].imshow(np.zeros_like(gt_crop_u8))
+        axes[row_err, 1].text(
+            0.5,
+            0.5,
+            f"|Pred - GT| × {amplify_error:g}\n(Darker = Lower Error)",
+            color="white",
+            ha="center",
+            va="center",
+            fontsize=8,
+            transform=axes[row_err, 1].transAxes,
+        )
+        axes[row_err, 1].set_title("Residual Error Scale", fontsize=8.5)
+
+        for m_idx, m_label in enumerate(model_labels):
+            pred_crop, psnr_db = case["preds"][m_label]
+            pred_u8 = np.rint(_to_hwc_float01(pred_crop) * 255.0).clip(0, 255).astype(np.uint8)
+            err_u8 = render_error_heatmap(pred_u8, gt_crop_u8, amplify=amplify_error)
+
+            axes[row_rgb, 2 + m_idx].imshow(pred_u8)
+            axes[row_rgb, 2 + m_idx].set_title(
+                f"{m_label} ({psnr_db:.2f} dB)", fontsize=8.5, fontweight="bold"
+            )
+            axes[row_err, 2 + m_idx].imshow(err_u8)
+            axes[row_err, 2 + m_idx].set_title(f"{m_label} Error", fontsize=8.0)
+
+        for r in (row_rgb, row_err):
+            for col in range(n_cols):
+                axes[r, col].set_xticks([])
+                axes[r, col].set_yticks([])
+
+    fig.tight_layout(h_pad=0.6, w_pad=0.35)
+    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+    return out

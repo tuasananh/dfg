@@ -12,6 +12,7 @@ from dfg.eval.metrics import (
     compute_temporal_flicker_error,
     evaluate_checkpoint,
     profile_model,
+    select_balanced_clip_indices,
 )
 from dfg.eval.visualize import (
     draw_panel_banner,
@@ -20,6 +21,11 @@ from dfg.eval.visualize import (
     render_error_heatmap,
     render_error_heatmap_video,
     render_flow_video,
+    render_pareto_chart,
+    render_per_clip_comparison_chart,
+    render_qualitative_comparison_figure,
+    render_stride_degradation_chart,
+    render_training_curves_chart,
     write_benchmark_reports,
 )
 
@@ -39,5 +45,11 @@ __all__ = [
     "render_error_heatmap",
     "render_error_heatmap_video",
     "render_flow_video",
+    "render_pareto_chart",
+    "render_per_clip_comparison_chart",
+    "render_qualitative_comparison_figure",
+    "render_stride_degradation_chart",
+    "render_training_curves_chart",
+    "select_balanced_clip_indices",
     "write_benchmark_reports",
 ]
