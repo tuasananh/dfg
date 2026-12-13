@@ -2,41 +2,68 @@
 
 \section{Đặt vấn đề}
 
-Trong lĩnh vực Thị giác máy tính (Computer Vision) và xử lý video hiện đại, bài toán \textbf{Video Frame Interpolation (VFI)} -- nội suy các khung hình trung gian không tồn tại giữa các khung hình gốc -- đóng vai trò nền tảng cho nhiều ứng dụng thực tiễn như tạo hiệu ứng quay chậm (\textit{slow-motion}), nâng tần số quét video (\textit{frame-rate upscaling} từ 30\,FPS lên 120\,FPS hoặc 240\,FPS), phân tích chuyển động thể thao, và phục hồi video bị mất khung hình.
+Khi quay phim bằng điện thoại hay camera hành trình thông thường, video thường chỉ đạt 30 hoặc 60 khung hình mỗi giây (FPS). Nếu muốn làm hiệu ứng quay chậm 4 lần (4$\times$ slow-motion) cho mượt mà thì phải quay trực tiếp ở 120 hoặc 240\,FPS, nhưng chế độ này lại kén sáng, tốn bộ nhớ và nhiều thiết bị không hỗ trợ tốt ở độ phân giải cao. Vì vậy, thay vì phụ thuộc hoàn toàn vào phần cứng camera, bài toán Video Frame Interpolation (VFI) hướng tới việc dùng mạng học sâu để tự sinh thêm các khung hình ở giữa hai khung hình gốc liên tiếp.
 
-Với các thiết bị quay phim phổ thông như điện thoại thông minh hay camera hành trình, việc ghi hình trực tiếp ở tốc độ 240\,FPS thường bị giới hạn bởi phần cứng cảm biến, ánh sáng và dung lượng lưu trữ. Do đó, bài toán sinh tự động 3 khung hình trung gian tại các thời điểm $t \in \{0.25, 0.50, 0.75\}$ cho mỗi khoảng giữa hai khung hình liên tiếp nhằm tạo hiệu ứng \textbf{4$\times$ Slow-Motion} là một hướng tiếp cận giàu tính ứng dụng nhưng cũng chứa đựng nhiều thách thức kỹ thuật nghiêm trọng:
+Nghe qua thì bài toán nội suy khung hình có vẻ đơn giản, nhiều người thậm chí nghĩ chỉ cần lấy trung bình hai khung hình liền kề $(I_0 + I_1)/2$ là ra khung hình ở giữa. Nhưng thực tế phép cộng trung bình không tạo ra chuyển động mà chỉ tạo ra hai bóng mờ chồng lên nhau (Hình~\ref{fig:averaging_ghosts}). Để sinh đúng 3 khung hình mới tại các thời điểm $t = 0.25, 0.50, 0.75$ nằm giữa $I_0$ và $I_1$ cho hiệu ứng 4$\times$ slow-motion, mô hình phải thực sự hiểu vật thể đang nằm ở đâu và đi về hướng nào. Có bốn khó khăn chính mà nhóm gặp trực tiếp trong suốt quá trình làm bài:
+
+\begin{figure}[H]
+    \centering
+    \resizebox{0.92\textwidth}{!}{%
+    \begin{tikzpicture}[
+        panel/.style={rectangle, draw=black!40, fill=gray!10, rounded corners=3pt, minimum width=4.6cm, minimum height=1.85cm},
+        ball/.style={circle, fill=blue!65!black, minimum size=0.95cm, inner sep=0pt},
+        ghost/.style={circle, fill=blue!65!black, fill opacity=0.30, minimum size=0.95cm, inner sep=0pt},
+        lbl/.style={font=\footnotesize, anchor=north west}
+    ]
+        \node[panel] (p0) at (0, 0) {};
+        \node[ball] at (-1.55, 0) {};
+        \node[lbl] at (p0.south west) {$I_0$: quả bóng ở bên trái};
+
+        \node[panel] (p1) at (5.4, 0) {};
+        \node[ball] at (6.95, 0) {};
+        \node[lbl] at (p1.south west) {$I_1$: quả bóng ở bên phải};
+
+        \node[panel] (pavg) at (0, -2.75) {};
+        \node[ghost] at (-1.55, -2.75) {};
+        \node[ghost] at (1.55, -2.75) {};
+        \node[lbl, text=red!65!black] at (pavg.south west) {$(I_0 + I_1)/2$: hai bóng ma mờ};
+
+        \node[panel] (ptrue) at (5.4, -2.75) {};
+        \node[ball] at (5.4, -2.75) {};
+        \node[lbl, text=blue!65!black] at (ptrue.south west) {$t = 0.5$ thật: một quả bóng ở giữa};
+    \end{tikzpicture}%
+    }
+    \caption{Minh họa trực quan lý do lấy trung bình hai khung hình chỉ tạo ra bóng ma thay vì chuyển động thật}
+    \label{fig:averaging_ghosts}
+\end{figure}
 
 \begin{itemize}
-    \item \textbf{Chuyển động lớn và phi tuyến (Large \& Non-linear Motion):} Khi tốc độ khung hình đầu vào thấp (ví dụ 20--30\,FPS) hoặc vật thể di chuyển nhanh (xe cộ, người đi xe đạp, bàn tay xoay khối Rubik), độ dịch chuyển pixel giữa hai khung hình liên tiếp có thể lên tới 40--80\,pixel. Giả định chuyển động thẳng đều từ 2 khung hình biên $[I_0, I_1]$ thường bị phá vỡ khi vật thể có gia tốc hoặc quỹ đạo cong.
-    \item \textbf{Che khuất và lộ vùng mới (Occlusion \& Disocclusion):} Khi vật thể tiền cảnh di chuyển, một phần hậu cảnh phía trước bị che lấp trong khi một phần hậu cảnh phía sau mới xuất hiện. Nếu mô hình chỉ trộn tuyến tính hoặc biến dạng pixel thiếu cơ chế ước lượng mặt nạ che khuất (\textit{occlusion mask}), ảnh sinh ra sẽ xuất hiện hiện tượng bóng ma (\textit{ghosting}) và rách biên (\textit{tearing}).
-    \item \textbf{Đánh đổi giữa Độ chính xác điểm ảnh và Độ sắc nét tri giác (Perception--Distortion Trade-off):} Các mô hình tối ưu thuần theo sai số điểm ảnh ($L_1$, $L_2$, hoặc Charbonnier) thường có xu hướng lấy trung bình nhiều giả thuyết chuyển động khi gặp vùng bất định, dẫn tới điểm \texttt{PSNR} cao nhưng hình ảnh bị mờ nhòe (\textit{blurry}) dưới góc nhìn của mắt người.
-    \item \textbf{Ràng buộc tài nguyên phần cứng và triển khai thực tế:} Huấn luyện và suy luận trên video độ phân giải HD/Full-HD ($720\text{p}$--$1080\text{p}$) trên GPU tiêu dùng giới hạn 12\,GB VRAM (NVIDIA RTX 4080 Laptop) đòi hỏi kiểm soát chặt chẽ kích thước tensor kích hoạt, tránh cơ chế Global Self-Attention có độ phức tạp bậc hai $O((HW)^2)$, đồng thời phải xử lý tốt các tình huống thực tế như cắt cảnh đột ngột (\textit{hard scene cut}) và hiện tượng lem chuyển động lên nền tĩnh (\textit{static background flow-bleed}).
+    \item Chuyển động nhanh và không đều: Ở video 20 hay 30\,FPS, một người đi xe đạp hay một chiếc xe chạy ngang khung hình có thể dịch chuyển tới 40 đến 80 pixel chỉ trong một bước khung hình. Nếu chỉ nhìn 2 khung hình $I_0$ và $I_1$, mô hình buộc phải đoán vật thể đi thẳng đều, nhưng ngoài đời vật thể thường tăng tốc, giảm tốc hoặc rẽ cong.
+    \item Vùng bị che khuất và vùng mới lộ ra (occlusion và disocclusion): Khi vật thể di chuyển, phần nền phía trước nó bị che mất còn phần nền phía sau mới hiện ra. Nếu mô hình chỉ ghép ảnh thô sơ mà không biết pixel nào bị che ở khung hình nào, ảnh sinh ra sẽ bị bóng ma (ghosting) hoặc rách viền rất khó chịu.
+    \item Ảnh có chỉ số PSNR cao nhưng nhìn bằng mắt vẫn mờ: Khi mô hình không chắc chắn một chi tiết nhỏ nằm lệch trái hay lệch phải vài pixel, các hàm mất mát phổ biến như $L_1$ hay Charbonnier có xu hướng lấy trung bình cả hai khả năng. Cách làm này giúp giữ điểm PSNR đẹp nhưng lại làm mờ hẳn khuôn mặt, tay lái hay nếp gấp quần áo.
+    \item Giới hạn phần cứng 12\,GB VRAM và các lỗi khi chạy trên video thật: Toàn bộ quá trình huấn luyện và chạy thử của nhóm đều nằm trên một chiếc laptop gắn GPU NVIDIA RTX 4080 bản 12\,GB VRAM. Ở độ phân giải 720p hay 1080p, nhiều ý tưởng nghe rất hay trên giấy (như Global Self-Attention trên toàn ảnh) sẽ tràn bộ nhớ ngay lập tức. Chưa kể khi đem mô hình chạy thử trên video quay ngoài đời thật, nhiều vấn đề phát sinh như chuyển cảnh đột ngột (hard scene cut) hay nền tĩnh bị rung nhẹ theo vật thể chuyển động gần đó.
 \end{itemize}
 
-Dự án \textbf{Deep Frame Generation (\texttt{dfg})} được xây dựng nhằm nghiên cứu, triển khai và so sánh một cách có kiểm soát ba trường phái kiến trúc học sâu tiêu biểu cho bài toán 4$\times$ VFI dưới cùng một ngân sách tham số và tài nguyên phần cứng, đồng thời xây dựng hệ thống suy luận video đầu-cuối sẵn sàng cho trình diễn thực tế.
+Từ những vấn đề thực tế đó, nhóm xây dựng dự án Deep Frame Generation. Mục tiêu của nhóm không phải là tải sẵn một mô hình có sẵn trên mạng về chạy demo, mà là tự thiết kế, huấn luyện từ đầu và so sánh công bằng ba hướng tiếp cận khác nhau của VFI trên cùng một phần cứng, rồi hoàn thiện thành một quy trình xử lý video chạy được thực tế.
 
 \section{Phát biểu bài toán}
 
-\subsection{Hợp đồng dữ liệu đầu vào và đầu ra (Standardized Tensor Contract)}
+\subsection{Đầu vào và đầu ra thống nhất}
 
-Để đảm bảo mọi kiến trúc có thể được huấn luyện, đánh giá và so sánh công bằng trên cùng một khung thực nghiệm, toàn bộ hệ thống tuân thủ hợp đồng chuẩn hóa:
+Để có thể đặt nhiều kiến trúc khác nhau lên cùng một bàn cân mà không gặp sai lệch về cách đánh giá, toàn bộ các mô hình trong nghiên cứu đều tuân theo cùng một quy ước đầu vào và đầu ra:
 
 \begin{itemize}
-    \item \textbf{Đầu vào (\texttt{anchors}):} Tensor chuẩn hóa về đoạn $[0, 1]$ có kích thước $(B, K, 3, H, W)$, trong đó $B$ là kích thước batch, $H \times W$ là độ phân giải không gian và $K \in \{2, 4\}$ là số khung hình ngữ cảnh thời gian (\textit{temporal context window}):
-    \begin{itemize}
-        \item Với $K = 2$: tập khung hình neo $[I_0, I_1]$.
-        \item Với $K = 4$: tập khung hình neo $[I_{-1}, I_0, I_1, I_2]$, cung cấp thêm thông tin vận tốc và gia tốc từ quá khứ ($I_{-1}$) và tương lai ($I_2$).
-    \end{itemize}
-    \item \textbf{Đầu ra (\texttt{frames}):} Với mỗi khoảng $[I_0, I_1]$, mô hình dự đoán 3 khung hình trung gian tại các thời điểm $t \in \{0.25, 0.50, 0.75\}$:
+    \item Đầu vào: Là một tập gồm $K$ khung hình màu RGB liên tiếp có giá trị điểm ảnh chuẩn hóa về đoạn $[0, 1]$, với $K \in \{2, 4\}$ là kích thước cửa sổ ngữ cảnh theo thời gian. Với $K = 2$, mô hình chỉ nhận hai khung hình biên $[I_0, I_1]$. Với $K = 4$, mô hình nhận thêm khung hình quá khứ $I_{-1}$ và khung hình tương lai $I_2$, tạo thành cửa sổ $[I_{-1}, I_0, I_1, I_2]$ để nắm được xu hướng tăng giảm tốc của vật thể.
+    \item Đầu ra: Ứng với khoảng thời gian giữa $I_0$ và $I_1$, mô hình sinh ra 3 khung hình trung gian tại $t \in \{0.25, 0.50, 0.75\}$:
     \begin{equation}
-        \hat{\mathbf{Y}} = \left[\hat{I}_{0.25},\; \hat{I}_{0.50},\; \hat{I}_{0.75}\right] \in [0, 1]^{B \times 3 \times 3 \times H \times W}.
+        \hat{\mathbf{Y}} = \left[\hat{I}_{0.25},\; \hat{I}_{0.50},\; \hat{I}_{0.75}\right] \in [0, 1]^{3 \times 3 \times H \times W}.
     \end{equation}
-    Ngoài chế độ sinh cả khoảng (\texttt{predict\_interval}), các kiến trúc hỗ trợ nội suy tại thời điểm bất kỳ (\texttt{predict\_at\_t}) trả về tensor $(B, 1, 3, H, W)$ cho $t \in (0, 1)$.
-    \item \textbf{Bất biến số khung hình video 4$\times$:} Với một video đầu vào gồm $N \ge 2$ khung hình (tương ứng $N - 1$ khoảng liên tiếp), hệ thống chèn chính xác 3 khung hình trung gian vào mỗi khoảng, tạo ra video đầu ra có tổng số khung hình:
+    Ngoài việc sinh đủ cả 3 mốc, các kiến trúc hỗ trợ nội suy theo thời điểm liên tục còn có thể sinh khung hình đơn lẻ tại bất kỳ giá trị $t \in (0, 1)$ nào.
+    \item Quy tắc số khung hình của video 4$\times$ slow-motion: Một đoạn video đầu vào có $N \ge 2$ khung hình sẽ có đúng $N - 1$ khoảng trống ở giữa. Chèn 3 khung hình vào mỗi khoảng sẽ tạo ra tổng cộng:
     \begin{equation}
-        N_{\text{out}} = N + 3(N - 1) = 4N - 3.
+        N_{\text{out}} = N + 3(N - 1) = 4N - 3
     \end{equation}
-    Khi giữ nguyên tốc độ phát (\texttt{output\_fps} $=$ \texttt{input\_fps}), thời lượng video kéo dài xấp xỉ $4\times$, tạo hiệu ứng slow-motion mượt mà.
+    khung hình đầu ra. Nếu giữ nguyên tốc độ phát (FPS) của video gốc, đoạn video đầu ra sẽ dài ra xấp xỉ 4 lần.
 \end{itemize}
 
 \begin{figure}[H]
@@ -57,31 +84,27 @@ Dự án \textbf{Deep Frame Generation (\texttt{dfg})} được xây dựng nh�
         \draw[-{Stealth[length=2.5mm]}, thick, gray] ([yshift=-0.75cm]im1.west) -- ([yshift=-0.75cm]i2.east) node[right, font=\footnotesize] {Thời gian $t$};
 
         \draw[decorate, decoration={brace, amplitude=6pt, raise=4pt}, blue!70!black, thick]
-            (im1.north west) -- (i2.north east) node[midway, yshift=16pt, font=\footnotesize\bfseries] {Cửa sổ ngữ cảnh đầu vào ($K=4$ khung hình neo)};
+            (im1.north west) -- (i2.north east) node[midway, yshift=16pt, font=\footnotesize\bfseries] {Cửa sổ đầu vào ($K=4$ khung hình neo)};
 
         \draw[decorate, decoration={brace, amplitude=5pt, mirror, raise=4pt}, green!55!black, thick]
             (t25.south west) -- (t75.south east) node[midway, yshift=-18pt, font=\footnotesize\bfseries] {3 khung hình nội suy đầu ra};
     \end{tikzpicture}
-    \caption{Hợp đồng cửa sổ thời gian chuẩn hóa cho bài toán 4$\times$ VFI với $K=4$ khung hình ngữ cảnh}
+    \caption{Cách tổ chức cửa sổ thời gian đầu vào ($K=4$) và 3 khung hình đầu ra cho bài toán 4$\times$ VFI}
     \label{fig:temporal_contract}
 \end{figure}
 
-\subsection{Các yêu cầu kỹ thuật của hệ thống}
+\subsection{Phạm vi và yêu cầu chung của nghiên cứu}
 
-Hệ thống \texttt{dfg} được thiết kế đáp ứng đồng thời các yêu cầu về học thuật và kỹ thuật phần mềm:
-\begin{enumerate}
-    \item \textbf{Cân bằng dung lượng mô hình (Capacity Parity):} Cả ba kiến trúc tự huấn luyện (\texttt{FLAVRNet}, \texttt{IFNet}, \texttt{EMAVFINet}) đều nằm trong dải tham số tương đương ($9.99\text{M}$--$11.35\text{M}$ tham số), loại bỏ yếu tố chênh lệch kích thước mô hình khi so sánh hiệu năng giữa các trường phái kiến trúc.
-    \item \textbf{Chống rò rỉ dữ liệu tuyệt đối (Zero Split Leakage):} Toàn bộ các tập \texttt{train}/\texttt{val}/\texttt{test} phải được phân tách nghiêm ngặt ở cấp độ thư mục clip (\texttt{clip\_id}), không bao giờ lấy các cửa sổ chồng lấp từ cùng một video cho hai tập khác nhau.
-    \item \textbf{Độ phân giải bất kỳ và ổn định bộ nhớ:} Mọi khung hình đầu vào đều được căn chỉnh bội số 64 (\texttt{pad\_to\_multiple(64)}) trước khi đi qua mạng và cắt ngược lại (\texttt{unpad}), kết hợp cơ chế chia ô không gian có trọng số (\textit{raised-cosine tiling}) cho video vượt quá 1080p và đường ống \texttt{FFmpeg} streaming tiêu thụ RAM hằng số.
-    \item \textbf{Khả năng tái lập và kiểm thử tự động:} Toàn bộ cấu hình thí nghiệm được quản lý qua YAML kế thừa, hỗ trợ tự động khôi phục huấn luyện (\textit{auto-resume}) khi ngắt giữa chừng và được bảo chứng bởi hơn 117 bộ kiểm thử tự động (\texttt{pytest}).
-\end{enumerate}
+Để cuộc so sánh giữa các kiến trúc thực sự có ý nghĩa, nhóm đặt ra ba yêu cầu xuyên suốt: giữ kích thước các mô hình tự huấn luyện ngang nhau quanh mốc 10 triệu tham số trên cùng một GPU 12\,GB; phân tách dữ liệu rạch ròi theo từng đoạn video để tuyệt đối không lọt cảnh kiểm thử vào tập huấn luyện; và đảm bảo hệ thống xử lý được video thực tế ở mọi độ phân giải mà không tràn bộ nhớ. Các giải pháp kỹ thuật chi tiết cho từng yêu cầu này sẽ được trình bày cụ thể trong Chương 3 và Chương 4.
 
-\section{Mục tiêu và Đóng góp chính của nhóm}
+\section{Mục tiêu và những gì nhóm đã làm được}
 
-Đề tài tập trung giải quyết bốn mục tiêu trọng tâm sau:
-\begin{itemize}
-    \item \textbf{Nghiên cứu so sánh có kiểm soát 3 trường phái VFI:} Tự xây dựng và huấn luyện từ đầu (from scratch) trên tập dữ liệu thực 240\,FPS (\texttt{Adobe240}) ba mô hình đại diện cho ba hướng tiếp cận khác nhau: mạng tích chập 3D không dùng luồng quang học (\texttt{FLAVRNet}), mạng ước lượng \textit{Optical Flow} đa tỉ lệ tường minh kết hợp \textit{Backward Warping} (\texttt{IFNet}), và mạng lai CNN + Transformer chú ý cửa sổ dịch chuyển (\texttt{EMAVFINet}), đồng thời đối chiếu với mô hình SOTA tiền huấn luyện \texttt{Google FILM} ($34.44\text{M}$ tham số).
-    \item \textbf{Thiết kế quy trình huấn luyện \textit{Multi-Stride} và phân tích \textit{Style Loss}:} Áp dụng lấy mẫu đa bước thời gian $[4, 8, 12, 16]$ để mô hình thích nghi với nhiều mức tốc độ chuyển động khác nhau; thực hiện nghiên cứu \textit{ablation} với hàm mất mát \texttt{VGG-16 Gram-Matrix Style Loss} nhằm giải quyết hiện tượng mờ chi tiết do cơ chế lấy trung bình của hàm $L_1$/Charbonnier.
-    \item \textbf{Đánh giá toàn diện và công bằng:} Xây dựng bộ đánh giá cân bằng theo clip (\textit{clip-balanced evaluation}) trên toàn bộ 20 clip kiểm thử chưa từng thấy ở 3 chế độ tốc độ chuyển động (\texttt{Stride 4, 8, 12}) kèm đo đạc chi tiết chất lượng (\texttt{PSNR}, \texttt{SSIM}, \texttt{LPIPS}, \texttt{Temporal Flicker}) và hiệu năng phần cứng tại chuẩn HD 720p (\texttt{GMACs}, \texttt{Latency}, \texttt{4$\times$ FPS}, \texttt{Peak VRAM}).
-    \item \textbf{Hoàn thiện hệ thống suy luận thực tế và giao diện trình diễn:} Triển khai trọn gói công cụ dòng lệnh (\texttt{dfg CLI}), đường ống video \texttt{FFmpeg} hỗ trợ làm chậm âm thanh $0.25\times$, cơ chế chống cắt cảnh (\texttt{Scene-Cut Guard}), bộ lọc chống lem nền tĩnh (\texttt{Shadow-Aware Static-Background Anti-Bleed Gate}), trực quan hóa \textit{HSV Optical Flow}, và ứng dụng web tương tác \texttt{Gradio 6 Studio}.
-\end{itemize}
+Nhìn tổng thể, quá trình làm bài tập lớn của nhóm xoay quanh bốn nội dung chính:
+
+Thứ nhất, nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba trường phái khác nhau của VFI trên bộ dữ liệu thực 240\,FPS là Adobe240: một mô hình tích chập 3D không dùng luồng quang học (FLAVR), một mô hình ước lượng Optical Flow đa tỉ lệ kết hợp Backward Warping (IFNet), và một mô hình lai giữa CNN với Transformer chú ý theo cửa sổ (EMA-VFI). Ngoài ra, nhóm còn đưa thêm mô hình pretrained nổi tiếng của Google là FILM (34.44 triệu tham số) làm thước đo đối chiếu bên ngoài.
+
+Thứ hai, trong quá trình thử nghiệm, nhóm không dừng lại ở lần chạy đầu tiên mà liên tục tìm nguyên nhân lỗi và cải tiến. Từ việc phát hiện dữ liệu giải nén ban đầu bị đọc nhầm bản 30\,FPS, chuyển sang huấn luyện đa bước thời gian (Multi-Stride Training với các bước nhảy 4, 8, 12 và 16), sửa lại nhánh ước lượng chuyển động của IFNet và EMA-VFI, cho tới lúc xem trực tiếp video demo thấy người đi xe đạp bị mờ hơn FILM rồi quyết định chạy thêm thí nghiệm tinh chỉnh với VGG-16 Gram Style Loss để kiểm chứng nguyên nhân.
+
+Thứ ba, nhóm xây dựng quy trình đánh giá cân bằng trên đủ 20 clip kiểm thử chưa từng thấy ở cả 3 mức độ chuyển động khó dần (Stride 4, 8 và 12), đo đồng thời chất lượng ảnh (PSNR, SSIM, LPIPS, Temporal Flicker) lẫn tốc độ thực tế ở độ phân giải 720p HD (GMACs, độ trễ, tốc độ xuất 4$\times$ FPS và đỉnh VRAM).
+
+Cuối cùng, nhóm hoàn thiện đường ống xử lý video thực tế kèm giao diện web tương tác, hỗ trợ xuất video 4$\times$ kèm làm chậm âm thanh, xem trực tiếp bản đồ chuyển động HSV Optical Flow, tự động xử lý cắt cảnh đột ngột (Scene-Cut Guard) và chống rung nền tĩnh (Static-Background Anti-Bleed Gate).

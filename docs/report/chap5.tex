@@ -1,34 +1,39 @@
 \chapter{Thực nghiệm, Đánh giá và Phân tích chuyên sâu}
 
-\section{Giao thức đánh giá cân bằng và Thiết lập thực nghiệm}
+\section{Cách thiết kế bộ đánh giá cân bằng theo từng clip}
 
-Để đảm bảo kết quả đánh giá không bị thiên lệch về một vài đoạn video dài đầu tiên (vấn đề thường gặp khi cắt \texttt{max\_batches} tuần tự trên \texttt{DataLoader}), nhóm triển khai cơ chế \textbf{Clip-Balanced Evaluation} (\texttt{--samples-per-clip 10}):
+Một chi tiết nhỏ nhưng rất quan trọng mà nhóm phát hiện trong quá trình chạy kiểm thử là cách lấy mẫu đánh giá. Nếu chỉ lấy tuần tự 200 mẫu đầu tiên trên tập kiểm thử theo đúng thứ tự danh sách, vì mỗi clip Adobe240 dài từ 500 đến hơn 1,800 khung hình nên 200 mẫu đầu thực chất chỉ nằm gọn trong đúng một clip duy nhất. Đánh giá như vậy sẽ bị lệch hoàn toàn theo độ khó của clip đầu tiên.
+
+Để khắc phục, nhóm áp dụng giao thức đánh giá cân bằng theo clip: với mỗi đoạn video trong toàn bộ 20 clip kiểm thử chưa từng thấy của Adobe240, hệ thống chọn đúng 10 cửa sổ trải đều từ đầu đến cuối clip, tạo thành đúng 200 khoảng (600 khung hình nội suy) cho mỗi mức bước nhảy. Nhóm đo ở cả 3 mức độ chuyển động tăng dần:
+
 \begin{itemize}
-    \item Chọn đều chính xác $10$ cửa sổ cách đều theo thời gian trên mỗi clip thuộc toàn bộ \textbf{20 clip kiểm thử độc lập} của \texttt{Adobe240} $\Rightarrow$ $200$ khoảng thời gian ($600$ khung hình nội suy) cho mỗi mức bước nhảy.
-    \item Đánh giá ở 3 mức độ khó chuyển động tăng dần: \textbf{Stride 4} ($60 \to 240\text{ FPS}$, chuyển động nhỏ), \textbf{Stride 8} ($30 \to 120\text{ FPS}$, chuyển động trung bình--thực tế) và \textbf{Stride 12} ($20 \to 80\text{ FPS}$, chuyển động lớn).
-    \item Toàn bộ các mô hình $K=2$ và $K=4$ được căn biên cửa sổ giống hệt nhau (\texttt{align\_bounds\_to\_k4=True}) để đánh giá trên đúng cùng một tập khung hình đích.
-    \item Đo hiệu năng phần cứng (\texttt{GMACs}, \texttt{Latency}, \texttt{4$\times$ Output FPS}, \texttt{Peak VRAM}) tại chuẩn độ phân giải gốc của tập dữ liệu \textbf{720p HD ($720 \times 1280$)} trên GPU NVIDIA RTX 4080 Laptop 12\,GB (\texttt{bf16} cho các mô hình \texttt{dfg}, \texttt{fp16} gốc cho TorchScript \texttt{FILM}).
+    \item Stride 4 (tương ứng nâng từ 60\,FPS lên 240\,FPS): chuyển động nhỏ và mượt.
+    \item Stride 8 (tương ứng nâng từ 30\,FPS lên 120\,FPS): tốc độ chuẩn của đa số video quay thực tế hiện nay.
+    \item Stride 12 (tương ứng nâng từ 20\,FPS lên 80\,FPS): chuyển động rất lớn, dùng để thử sức chịu đựng của từng kiến trúc.
 \end{itemize}
 
-\section{So sánh định lượng tổng hợp trên 3 chế độ chuyển động}
+Cả các mô hình $K=2$ (IFNet $K=2$ và FILM) lẫn các mô hình $K=4$ đều được căn cùng ranh giới cửa sổ để chắc chắn mọi con số đều tính trên đúng một tập khung hình chuẩn. Phần đo tốc độ, GMACs và VRAM được thực hiện ở đúng độ phân giải gốc 720p HD ($720 \times 1280$) trên GPU NVIDIA RTX 4080 Laptop 12\,GB (bfloat16 cho các mô hình tự huấn luyện và fp16 gốc cho FILM).
 
-Bảng~\ref{tab:main_quality} tổng hợp kết quả đánh giá chính thức của 3 kiến trúc tự huấn luyện cân bằng dung lượng và mốc tham chiếu ngoại lai tiền huấn luyện \texttt{Google FILM}.
+\section{Kết quả so sánh chính trên 3 mức độ chuyển động}
+
+Bảng~\ref{tab:main_quality} và Hình~\ref{fig:stride_degradation} trình bày kết quả đánh giá đầy đủ của các mô hình tự huấn luyện (ba kiến trúc $K=4$ cùng biến thể đối chứng IFNet $K=2$) đặt cạnh mô hình pretrained Google FILM.
 
 \begin{table}[H]
     \centering
-    \caption{So sánh chất lượng trên 20 clip kiểm thử Adobe240 ở 3 mức tốc độ chuyển động (\texttt{PSNR} $\uparrow$ / \texttt{SSIM} $\uparrow$ / \texttt{LPIPS} $\downarrow$ / \texttt{Flicker} $\downarrow$)}
+    \caption{Kết quả đánh giá chất lượng trên 20 clip kiểm thử Adobe240 ở 3 mức bước nhảy (PSNR $\uparrow$ / SSIM $\uparrow$ / LPIPS $\downarrow$ / Flicker $\downarrow$)}
     \label{tab:main_quality}
     \resizebox{\textwidth}{!}{%
     \begin{tabular}{@{}lcccc@{}}
         \toprule
-        \textbf{Mô hình} & \textbf{Params} & \textbf{Stride 4 (60$\to$240\,FPS)} & \textbf{Stride 8 (30$\to$120\,FPS)} & \textbf{Stride 12 (20$\to$80\,FPS)} \\
-        & \textbf{(M)} & PSNR / SSIM / LPIPS / Flicker & PSNR / SSIM / LPIPS / Flicker & PSNR / SSIM / LPIPS / Flicker \\
+        Mô hình & Params & Stride 4 (60$\to$240\,FPS) & Stride 8 (30$\to$120\,FPS) & Stride 12 (20$\to$80\,FPS) \\
+        & (M) & PSNR / SSIM / LPIPS / Flicker & PSNR / SSIM / LPIPS / Flicker & PSNR / SSIM / LPIPS / Flicker \\
         \midrule
-        \textbf{IFNet ($K=4$)} & 11.35 & \textbf{34.48} / \textbf{0.9509} / 0.0810 / \textbf{0.0120} & \textbf{30.04} / \textbf{0.8921} / 0.1163 / \textbf{0.0196} & \textbf{26.40} / \textbf{0.8028} / 0.1590 / \textbf{0.0286} \\
-        \textbf{FLAVR ($K=4$)} & 9.99 & 33.39 / 0.9330 / 0.1009 / 0.0139 & 27.80 / 0.8254 / 0.1748 / 0.0252 & 24.83 / 0.7328 / 0.2340 / 0.0344 \\
-        \textbf{EMA-VFI ($K=4$)} & 10.96 & 33.07 / 0.9325 / 0.0933 / 0.0140 & 27.72 / 0.8345 / 0.1481 / 0.0243 & 24.54 / 0.7374 / 0.2008 / 0.0341 \\
+        IFNet ($K=4$) & 11.35 & 34.48 / 0.9509 / 0.0810 / 0.0120 & 30.04 / 0.8921 / 0.1163 / 0.0196 & 26.40 / 0.8028 / 0.1590 / 0.0286 \\
+        IFNet ($K=2$) & 10.96 & 33.99 / 0.9421 / 0.0826 / 0.0129 & 28.63 / 0.8584 / 0.1253 / 0.0221 & 25.36 / 0.7682 / 0.1699 / 0.0315 \\
+        FLAVR ($K=4$) & 9.99 & 33.39 / 0.9330 / 0.1009 / 0.0139 & 27.80 / 0.8254 / 0.1748 / 0.0252 & 24.83 / 0.7328 / 0.2340 / 0.0344 \\
+        EMA-VFI ($K=4$) & 10.96 & 33.07 / 0.9325 / 0.0933 / 0.0140 & 27.72 / 0.8345 / 0.1481 / 0.0243 & 24.54 / 0.7374 / 0.2008 / 0.0341 \\
         \midrule
-        \textit{FILM (Pretrained)} & \textit{34.44} & \textit{33.96 / 0.9479 / \textbf{0.0791} / 0.0127} & \textit{29.19 / 0.8729 / \textbf{0.1142} / 0.0212} & \textit{25.82 / 0.7841 / \textbf{0.1528} / 0.0306} \\
+        \textit{FILM (Pretrained)} & \textit{34.44} & \textit{33.96 / 0.9479 / 0.0791 / 0.0127} & \textit{29.19 / 0.8729 / 0.1142 / 0.0212} & \textit{25.82 / 0.7841 / 0.1528 / 0.0306} \\
         \bottomrule
     \end{tabular}%
     }
@@ -37,35 +42,37 @@ Bảng~\ref{tab:main_quality} tổng hợp kết quả đánh giá chính thức
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/motion_stride_degradation.png}
-    \caption{Mức suy giảm chất lượng \texttt{PSNR} (trái) và sai số tri giác \texttt{LPIPS} (phải) khi biên độ chuyển động tăng từ Stride 4 lên Stride 12 trên 20 clip kiểm thử Adobe240}
+    \caption{Mức giảm PSNR (trái) và tăng sai số thị giác LPIPS (phải) khi tốc độ chuyển động tăng từ Stride 4 lên Stride 12 trên 20 clip kiểm thử Adobe240}
     \label{fig:stride_degradation}
 \end{figure}
 
-Từ Bảng~\ref{tab:main_quality} và Hình~\ref{fig:stride_degradation}, ba phát hiện cốt lõi được rút ra:
-\begin{enumerate}
-    \item \textbf{Ưu thế vượt trội của Optical Flow tường minh (\texttt{IFNet}):} Ở cùng ngân sách $\sim 10$--$11\text{M}$ tham số, \texttt{IFNet} dẫn đầu tuyệt đối trên cả 4 chỉ số chất lượng ở mọi tốc độ chuyển động, vượt \texttt{FLAVR} và \texttt{EMA-VFI} tới \textbf{$+2.24$ đến $+2.32\text{ dB}$ PSNR} tại Stride 8. Đáng chú ý, \texttt{IFNet} còn \textbf{vượt mô hình tiền huấn luyện \texttt{Google FILM} (lớn gấp $3\times$)} về \texttt{PSNR} ($+0.51$ đến $+0.85\text{ dB}$), \texttt{SSIM} và độ ổn định thời gian (\texttt{Flicker}) trên cả 3 mức stride nhờ ngữ cảnh 4 khung hình ($K=4$) và huấn luyện đa bước trên miền dữ liệu 240\,FPS.
-    \item \textbf{Giới hạn cố hữu của 3D CNN không dùng flow (\texttt{FLAVR}):} Khi biên độ chuyển động tăng từ Stride 4 lên Stride 12, sai số tri giác \texttt{LPIPS} của \texttt{FLAVR} tăng vọt hơn gấp đôi ($0.1009 \to 0.2340$). Khi dịch chuyển vượt quá vùng tiếp nhận của tích chập 3D, mô hình rơi vào trạng thái pha trộn mờ gây nhòe nặng.
-    \item \textbf{Nghịch lý PSNR -- LPIPS giữa \texttt{EMA-VFI} và \texttt{FLAVR}:} Dù \texttt{EMA-VFI} có PSNR thấp hơn nhẹ so với \texttt{FLAVR} ($\sim 0.1$--$0.3\text{ dB}$), cơ chế \textit{Cross-Frame Attention} kết hợp warping giúp \texttt{EMA-VFI} bảo toàn cấu trúc và độ sắc nét tri giác tốt hơn rõ rệt ở Stride 8 và 12 (\texttt{LPIPS} $0.1481 / 0.2008$ so với $0.1748 / 0.2340$ của \texttt{FLAVR}, \texttt{SSIM} cao hơn và \texttt{Flicker} thấp hơn).
-\end{enumerate}
+Nhìn vào bảng số liệu và đồ thị suy giảm theo chuyển động, có ba điểm nổi bật rất đáng chú ý:
 
-\section{Phân tích hiệu năng tính toán và Đường biên Pareto (720p HD)}
+Thứ nhất, trong cùng tầm kích thước khoảng 10 đến 11 triệu tham số, mô hình dùng Optical Flow tường minh là IFNet tỏ ra vượt trội trên toàn bộ các chỉ số ở cả ba mức stride. Riêng ở chế độ thực tế Stride 8 (30 lên 120\,FPS), IFNet đạt 30.04\,dB PSNR, bỏ xa FLAVR (27.80\,dB) và EMA-VFI (27.72\,dB) hơn 2.2\,dB. Đáng ngạc nhiên hơn là IFNet thậm chí còn nhỉnh hơn cả mô hình pretrained Google FILM (lớn gấp 3 lần về tham số) ở PSNR (+0.51 đến +0.85\,dB), SSIM và chỉ số rung hình Temporal Flicker trên cả ba stride, nhờ lợi thế có 4 khung hình ngữ cảnh ($K=4$) và được học trực tiếp trên miền dữ liệu 240\,FPS. Tuy nhiên, cần lưu ý ngay rằng FILM vẫn giữ điểm LPIPS tốt nhất trên cả ba mức stride, phản ánh độ sắc nét chi tiết rất tốt mà nhóm sẽ phân tích kỹ hơn ở phần đánh giá trực quan.
+
+Thứ hai, điểm yếu của mạng 3D CNN không dùng flow (FLAVR) lộ ra rất rõ khi chuyển động lớn dần. Từ Stride 4 lên Stride 12, chỉ số LPIPS của FLAVR nhảy vọt hơn gấp đôi (từ 0.1009 lên tới 0.2340). Khi khoảng cách dịch chuyển vượt ra khỏi tầm nhìn của tích chập 3D, mô hình không kéo pixel đi được nữa mà chỉ còn cách trộn mờ hai khung hình biên lại với nhau.
+
+Thứ ba, nếu chỉ nhìn PSNR thì tưởng FLAVR hơn EMA-VFI một chút (chênh 0.08 đến 0.32\,dB), nhưng khi xem sang SSIM, LPIPS và Temporal Flicker ở Stride 8 và 12 thì EMA-VFI lại thắng khá rõ (LPIPS 0.1481 và 0.2008 so với 0.1748 và 0.2340 của FLAVR). Điều này khớp với lý thuyết: FLAVR làm mờ ảnh nên vớt vát được phần sai số bình phương ở các mảng trơn, còn EMA-VFI nhờ có Cross-Frame Attention kết hợp warping nên giữ được hình khối và cạnh vật thể gọn gàng hơn.
+
+\section{Tốc độ chạy, chi phí tính toán và bộ nhớ ở 720p HD}
 
 \begin{table}[H]
     \centering
-    \caption{Hồ sơ hiệu năng phần cứng tại độ phân giải 720p HD ($720 \times 1280$) trên RTX 4080 Laptop 12\,GB}
+    \caption{Đo hiệu năng phần cứng tại chuẩn 720p HD ($720 \times 1280$) trên GPU RTX 4080 Laptop 12\,GB}
     \label{tab:efficiency_720p}
     \resizebox{\textwidth}{!}{%
     \begin{tabular}{@{}lcccccc@{}}
         \toprule
-        \textbf{Mô hình} & \textbf{Context $K$} & \textbf{Params (M)} & \textbf{GMACs (720p)} & \textbf{Latency (ms) $\downarrow$} & \textbf{4$\times$ FPS $\uparrow$} & \textbf{Peak VRAM (MB) $\downarrow$} \\
+        Mô hình & Context $K$ & Params (M) & GMACs (720p) & Latency (ms) $\downarrow$ & 4$\times$ FPS $\uparrow$ & Peak VRAM (MB) $\downarrow$ \\
         \midrule
-        \textbf{IFNet ($K=4$)} & 4 & 11.35 & \textbf{1137.4} & \textbf{307.39} & \textbf{13.0} & 2693.0 \\
-        \textbf{FLAVR ($K=4$)} & 4 & 9.99 & 2978.6 & 534.85 & 7.5 & 5889.0 \\
-        \textbf{EMA-VFI ($K=4$)} & 4 & 10.96 & 1812.0 & 640.27 & 6.2 & 2963.6 \\
+        IFNet ($K=4$) & 4 & 11.35 & 1137.4 & 307.39 & 13.0 & 2693.0 \\
+        IFNet ($K=2$) & 2 & 10.96 & 958.1 & 243.40 & 16.4 & 2354.1 \\
+        FLAVR ($K=4$) & 4 & 9.99 & 2978.6 & 534.85 & 7.5 & 5889.0 \\
+        EMA-VFI ($K=4$) & 4 & 10.96 & 1812.0 & 640.27 & 6.2 & 2963.6 \\
         \midrule
-        \textit{FILM (Pretrained)} & \textit{2} & \textit{34.44} & \textit{N/A*} & \textit{728.05} & \textit{5.5} & \textit{\textbf{1506.3}} \\
+        \textit{FILM (Pretrained)} & \textit{2} & \textit{34.44} & \textit{N/A*} & \textit{728.05} & \textit{5.5} & \textit{1506.3} \\
         \bottomrule
-        \multicolumn{7}{l}{\footnotesize *TorchScript \texttt{FILMNet} không mở lộ các tầng \texttt{nn.Conv2d} Python cho bộ đếm \texttt{GMACs} hook.}
+        \multicolumn{7}{l}{\footnotesize *Mô hình FILM được đóng gói sẵn dạng đồ thị biên dịch nên không đo trực tiếp số phép nhân-cộng từng lớp.}
     \end{tabular}%
     }
 \end{table}
@@ -73,72 +80,70 @@ Từ Bảng~\ref{tab:main_quality} và Hình~\ref{fig:stride_degradation}, ba ph
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/quality_vs_latency_720p.png}
-    \caption{Đường biên Pareto Chất lượng -- Tốc độ tại chuẩn 720p HD ($720 \times 1280$, Stride 8: 30$\to$120\,FPS)}
+    \caption{Tương quan giữa chất lượng ảnh (PSNR, LPIPS) và tốc độ xuất 4$\times$ FPS tại chuẩn 720p HD (Stride 8: 30$\to$120\,FPS)}
     \label{fig:pareto_720p}
 \end{figure}
 
-Bảng~\ref{tab:efficiency_720p} và Hình~\ref{fig:pareto_720p} chỉ ra rằng số tham số không đồng nghĩa với tốc độ hay bộ nhớ tiêu thụ:
-\begin{itemize}
-    \item \textbf{\texttt{IFNet} thống trị đường biên Pareto:} Đạt tốc độ \textbf{13.0 FPS} (nhanh gấp \textbf{1.7$\times$ \texttt{FLAVR}}, \textbf{2.1$\times$ \texttt{EMA-VFI}}, và \textbf{2.4$\times$ \texttt{FILM}}) với chi phí tính toán thấp nhất (\texttt{1137.4 GMACs}) và chỉ chiếm $2.69\text{ GB}$ VRAM.
-    \item \textbf{Chi phí bộ nhớ 3D của \texttt{FLAVR}:} Dù nhẹ nhất về tham số ($9.99\text{M}$), các tensor đặc trưng 5D của \texttt{FLAVR} đẩy chi phí tính toán lên \texttt{2978.6 GMACs} và chiếm tới \textbf{5.89\,GB VRAM} (hơn gấp đôi \texttt{IFNet}).
-    \item \textbf{Chi phí chú ý của \texttt{EMA-VFI} và đệ quy của \texttt{FILM}:} Các phép chia cửa sổ và tính ma trận chú ý của \texttt{EMA-VFI} khiến độ trễ đạt $640.3\text{ ms}$, trong khi 3 lượt gọi đệ quy kim tự tháp 7 tầng của \texttt{FILM} tốn $728.1\text{ ms/khoảng}$ ($5.5\text{ FPS}$).
-\end{itemize}
+Số liệu ở Bảng~\ref{tab:efficiency_720p} và Hình~\ref{fig:pareto_720p} cho thấy rất rõ rằng ít tham số không có nghĩa là chạy nhanh hay nhẹ RAM. Dù FLAVR nhẹ nhất về số tham số (9.99 triệu), các tầng tích chập 3D trên khối 5 chiều đẩy khối lượng tính toán lên gần 3,000\,GMACs và ngốn tới 5.89\,GB VRAM ngay cả khi chỉ chạy ở 720p. Ngược lại, họ kiến trúc IFNet dẫn đầu rõ rệt về biên hiệu quả Pareto: bản IFNet ($K=2$) chạy nhanh nhất toàn bộ thử nghiệm ở 16.4 FPS (2.35\,GB VRAM), trong khi bản IFNet ($K=4$) đạt chất lượng cao nhất nhóm tự huấn luyện mà vẫn chạy 13.0 FPS ở 720p (nhanh gấp 1.7 lần FLAVR, 2.1 lần EMA-VFI và 2.4 lần FILM) với chỉ 2.69\,GB VRAM. Riêng FILM tuy dùng ít VRAM nhờ đóng gói ở độ chính xác fp16 nhưng lại chậm nhất (728\,ms mỗi khoảng, 5.5 FPS) do phải gọi đệ quy 3 lượt trên kim tự tháp 7 mức.
 
-\section{Hội tụ huấn luyện và Phân bố chất lượng trên 20 clip kiểm thử}
+\section{Quá trình hội tụ và độ ổn định trên từng clip kiểm thử}
 
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/training_curves.png}
-    \caption{Đường cong hội tụ \texttt{Validation PSNR} và \texttt{Validation LPIPS} qua 15 epoch huấn luyện Multi-Stride}
+    \caption{Biến thiên PSNR và LPIPS trên tập kiểm định trong 15 epoch huấn luyện Multi-Stride của bốn mô hình tự huấn luyện}
     \label{fig:training_curves}
 \end{figure}
 
-Cả ba mô hình $K=4$ đều hội tụ ổn định và đạt điểm bão hòa mượt ở các epoch 13--15 dưới lịch học Cosine Annealing xuống $10^{-6}$ (thời gian huấn luyện trên RTX 4080 Laptop: \texttt{IFNet} 4.0 giờ đạt $36.42\text{ dB}$, \texttt{EMA-VFI} 4.7 giờ đạt $35.51\text{ dB}$, \texttt{FLAVR} 6.6 giờ đạt $35.98\text{ dB}$).
+Trên Hình~\ref{fig:training_curves}, cả bốn lượt huấn luyện đều hội tụ êm và chạm vùng bão hòa ở ba epoch cuối khi tốc độ học hạ dần về $10^{-6}$. Tổng thời gian huấn luyện thực tế cho 15 epoch trên RTX 4080 Laptop lần lượt là 2.9 giờ cho IFNet ($K=2$, tốt nhất đạt 36.08\,dB và LPIPS 0.0634), 4.0 giờ cho IFNet ($K=4$, tốt nhất đạt 36.42\,dB và LPIPS 0.0627), 4.7 giờ cho EMA-VFI (35.51\,dB, LPIPS 0.0696) và 6.6 giờ cho FLAVR (35.98\,dB, LPIPS 0.0692).
 
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/per_clip_psnr_20clips.png}
-    \caption{Phân bố \texttt{PSNR} trên từng clip trong toàn bộ 20 clip kiểm thử Adobe240 (Stride 8, sắp xếp từ khó nhất đến dễ nhất)}
+    \caption{Điểm PSNR trên từng clip trong 20 clip kiểm thử Adobe240 ở Stride 8, sắp xếp từ clip khó nhất đến dễ nhất}
     \label{fig:per_clip}
 \end{figure}
 
-Hình~\ref{fig:per_clip} xác nhận tính ổn định cao của \texttt{IFNet}: mô hình dẫn đầu trên phần lớn các clip từ dễ đến khó (như \texttt{031\_GOPR9655b}, \texttt{026\_GOPR9652}, \texttt{007\_GOPR9634}, \texttt{021\_GOPR9647}, \texttt{030\_GOPR9655a}), ngoại trừ một vài trường hợp dịch chuyển cực đoan như \texttt{123\_IMG\_0178} nơi kim tự tháp 7 mức của \texttt{FILM} phát huy ưu thế.
+Khi tách riêng kết quả từng clip trong tổng số 20 clip kiểm thử (Hình~\ref{fig:per_clip}), có thể thấy IFNet giữ phong độ rất đều chứ không phải ăn may nhờ vài clip dễ: nó dẫn đầu gần như suốt dải từ những clip hành động khó đến các clip chuyển động nhẹ. Chỉ có vài ngoại lệ nơi biên độ dịch chuyển cực lớn giúp kim tự tháp 7 tầng của FILM vượt lên rõ rệt.
 
-\section{Đánh giá định tính, Optical Flow và Bản đồ sai số}
+\section{Nhìn trực tiếp vào khung hình phóng đại và bản đồ Optical Flow}
 
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/qualitative_crops_adobe240.png}
-    \caption{So sánh trực quan vùng phóng đại có chuyển động lớn nhất tại Stride 8 cùng bản đồ sai số phóng đại $5\times$ và bản đồ \texttt{IFNet HSV Optical Flow} trên 3 clip tiêu biểu (Khó, Trung bình, Chi tiết mịn)}
+    \caption{Phóng đại vùng có chuyển động mạnh nhất ở Stride 8 kèm bản đồ sai số nhân 5 lần và bản đồ IFNet HSV Optical Flow trên 3 clip đại diện}
     \label{fig:qualitative_crops}
 \end{figure}
 
-Quan sát trực quan trên Hình~\ref{fig:qualitative_crops} minh họa rõ sự khác biệt giữa các trường phái:
+Chỉ nhìn bảng điểm là chưa đủ, nên nhóm cắt phóng đại đúng vùng có biên độ chuyển động lớn nhất trên 3 cảnh đại diện ở Hình~\ref{fig:qualitative_crops}:
+
 \begin{itemize}
-    \item \textbf{Clip chuyển động lớn (\texttt{026\_GOPR9652} -- Người đi xe đạp):} \texttt{FLAVR} ($15.76\text{ dB}$) bị bóng ma nghiêm trọng làm biến dạng toàn bộ tay lái và áo; \texttt{EMA-VFI} ($15.84\text{ dB}$) giữ hình dáng tốt hơn nhưng vẫn nhòe; \texttt{IFNet} ($17.72\text{ dB}$) căn chỉnh đúng tư thế nhưng các chi tiết tần số cao hơi mềm so với \texttt{FILM} ($18.21\text{ dB}$) -- hiện tượng này trực tiếp thôi thúc thí nghiệm \textit{VGG Style Loss} ở Mục~\ref{sec:ablation_style}.
-    \item \textbf{Clip chuyển động cứng (\texttt{021\_GOPR9647} -- Xe bán tải):} \texttt{IFNet} đạt \textbf{22.88\,dB}, vượt xa \texttt{FILM} ($16.35\text{ dB}$), \texttt{FLAVR} ($20.40\text{ dB}$) và \texttt{EMA-VFI} ($18.63\text{ dB}$); lưới tản nhiệt và cụm đèn pha sắc nét, bản đồ sai số tối màu hơn rõ rệt.
-    \item \textbf{Clip chi tiết mảnh (\texttt{107\_IMG\_0162} -- Khung cửa sổ và tán lá):} \texttt{FLAVR} tạo hiệu ứng nhân đôi viền thanh nhôm cửa sổ, trong khi \texttt{IFNet} ($24.42\text{ dB}$) và \texttt{FILM} ($27.65\text{ dB}$) khóa chính xác biên thẳng.
+    \item Cảnh người đi xe đạp chạy ngang gầm cầu (hàng đầu, chuyển động lớn): Đây là bài thử nặng nhất. FLAVR (15.76\,dB) gần như làm tan nát phần tay lái và áo người đi xe đạp thành mảng bóng ma. EMA-VFI (15.84\,dB) giữ được dáng người tốt hơn nhưng vẫn rất mờ. IFNet (17.72\,dB) đặt đúng vị trí thân người và xe đạp, bản đồ sai số gọn hơn hẳn, nhưng khi đặt cạnh FILM (18.21\,dB) thì thấy ngay khuôn mặt, tay lái và nếp gấp áo của IFNet vẫn hơi mềm hơn.
+    \item Cảnh xe bán tải băng qua giao lộ (hàng giữa, chuyển động cứng): Ở cảnh này IFNet thể hiện cực tốt với 22.88\,dB, bỏ xa FILM (16.35\,dB), FLAVR (20.40\,dB) và EMA-VFI (18.63\,dB). Phần lưới tản nhiệt, logo và đèn pha sắc nét sát với ảnh thật.
+    \item Cảnh khung cửa sổ nhôm và tán cây (hàng cuối, nhiều chi tiết mảnh): FLAVR làm thanh cửa sổ thẳng bị tách đôi thành hai bóng mờ, trong khi IFNet (24.42\,dB) và FILM (27.65\,dB) đều giữ được cạnh thẳng gọn gàng.
 \end{itemize}
 
-\section{Các nghiên cứu Ablation Study}
+\section{Các thí nghiệm kiểm chứng thành phần (Ablation Study)}
 
-\subsection{Ảnh hưởng của VGG-16 Gram-Matrix Style Loss (Perception--Distortion Trade-off)}
+\subsection{Thử nghiệm tinh chỉnh với VGG-16 Gram-Matrix Style Loss}
 \label{sec:ablation_style}
 
-Từ quan sát định tính ở Hình~\ref{fig:qualitative_crops} (nơi \texttt{IFNet Base} có PSNR trung bình cao nhưng chi tiết vật thể chuyển động nhanh mềm hơn \texttt{FILM}), nhóm tiến hành tinh chỉnh (\textit{fine-tuning}) mô hình \texttt{IFNet ($K=4$)} thêm 3 epoch ($\sim 44$ phút) với hàm mất mát \texttt{VGG-16 Gram-Matrix Style Loss} ($\lambda_{\text{style}} = 40.0$, $\lambda_{\text{perc}} = 0.25$) trên đúng cùng 93 clip Adobe240.
+Chính lúc xem lại đoạn video demo cảnh người đi xe đạp ở trên, nhóm đặt ra một câu hỏi rất thực tế: tại sao IFNet có PSNR trung bình cao hơn FILM, nhưng khi nhìn bằng mắt vào đúng vật thể chuyển động nhanh thì FILM vẫn nét hơn hẳn? Có phải hoàn toàn do bộ Adobe240 quá nhỏ (chỉ 93 clip so với 51,312 cảnh của Vimeo-90K), hay một phần lớn còn đến từ việc hàm mất mát Charbonnier/L1 của nhóm đang ép mạng làm mềm ảnh?
+
+Để kiểm chứng ngay giả thuyết này, nhóm lấy đúng trọng số IFNet ($K=4$) vừa huấn luyện xong và tinh chỉnh thêm đúng 3 epoch (tốn 44 phút trên laptop) trên đúng 93 clip Adobe240 cũ, chỉ thay đổi đúng một thứ là bật VGG-16 Gram-Matrix Style Loss ($\lambda_{\text{style}} = 40.0$, $\lambda_{\text{perc}} = 0.25$). Kết quả định lượng nằm ở Bảng~\ref{tab:style_ablation} và ảnh phóng đại đặt cạnh nhau nằm ở Hình~\ref{fig:style_ablation}.
 
 \begin{table}[H]
     \centering
-    \caption{So sánh Ablation hàm mất mát: \texttt{IFNet Base} và \texttt{IFNet + VGG Style FT (3 epoch)} trên 20 clip kiểm thử Adobe240}
+    \caption{So sánh trước và sau khi tinh chỉnh 3 epoch với VGG-16 Gram Style Loss trên 20 clip kiểm thử Adobe240}
     \label{tab:style_ablation}
     \resizebox{\textwidth}{!}{%
     \begin{tabular}{@{}lccc@{}}
         \toprule
-        \textbf{Cấu hình mô hình} & \textbf{Stride 4 (60$\to$240\,FPS)} & \textbf{Stride 8 (30$\to$120\,FPS)} & \textbf{Stride 12 (20$\to$80\,FPS)} \\
+        Phiên bản mô hình & Stride 4 (60$\to$240\,FPS) & Stride 8 (30$\to$120\,FPS) & Stride 12 (20$\to$80\,FPS) \\
         & PSNR $\uparrow$ / SSIM $\uparrow$ / LPIPS $\downarrow$ & PSNR $\uparrow$ / SSIM $\uparrow$ / LPIPS $\downarrow$ & PSNR $\uparrow$ / SSIM $\uparrow$ / LPIPS $\downarrow$ \\
         \midrule
-        \textbf{IFNet Base} ($\lambda_{\text{perc}}=0.12, \lambda_{\text{style}}=0$) & \textbf{34.48} / \textbf{0.9509} / 0.0810 & \textbf{30.04} / \textbf{0.8921} / 0.1163 & \textbf{26.40} / \textbf{0.8028} / 0.1590 \\
-        \textbf{IFNet + VGG Style FT} ($\lambda_{\text{perc}}=0.25, \lambda_{\text{style}}=40$) & 34.06 / 0.9478 / 0.0817 & 29.52 / 0.8863 / \textbf{0.1158} & 25.81 / 0.7913 / \textbf{0.1575} \\
+        IFNet Base ($\lambda_{\text{perc}}=0.12, \lambda_{\text{style}}=0$) & 34.48 / 0.9509 / 0.0810 & 30.04 / 0.8921 / 0.1163 & 26.40 / 0.8028 / 0.1590 \\
+        IFNet + VGG Style FT ($\lambda_{\text{perc}}=0.25, \lambda_{\text{style}}=40$) & 34.06 / 0.9478 / 0.0817 & 29.52 / 0.8863 / 0.1158 & 25.81 / 0.7913 / 0.1575 \\
         \midrule
         \textit{Google FILM (Pretrained, 34.4M)} & \textit{33.96 / 0.9479 / 0.0791} & \textit{29.19 / 0.8729 / 0.1142} & \textit{25.82 / 0.7841 / 0.1528} \\
         \bottomrule
@@ -149,56 +154,69 @@ Từ quan sát định tính ở Hình~\ref{fig:qualitative_crops} (nơi \texttt
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/style_ft_ablation.png}
-    \caption{So sánh trực quan \texttt{IFNet Base} so với \texttt{IFNet + VGG Style FT} và \texttt{FILM} trên cảnh người đi xe đạp (chuyển động lớn) và xe bán tải (chuyển động cứng)}
+    \caption{So sánh trực tiếp IFNet Base, IFNet + VGG Style FT (3 epoch) và FILM trên cảnh người đi xe đạp và xe bán tải ở Stride 8}
     \label{fig:style_ablation}
 \end{figure}
 
-Kết quả trong Bảng~\ref{tab:style_ablation} và Hình~\ref{fig:style_ablation} chứng minh thực nghiệm thuyết phục cho định lý \textit{Perception--Distortion Trade-off} [8]:
-\begin{itemize}
-    \item \textbf{Cải thiện ngoạn mục độ sắc nét tri giác:} Chỉ sau 3 epoch tinh chỉnh Style Loss trên đúng 93 clip gốc, các chi tiết tần số cao trên người đi xe đạp (bàn tay nắm ghi-đông, nếp gấp áo xanh, phuộc bánh trước) chuyển từ trạng thái nhòe sang sắc nét gần tương đương \texttt{FILM}, chứng minh nguyên nhân chính gây mờ không chỉ do dữ liệu mà còn do hiện tượng lấy trung bình của hàm $L_1$/Charbonnier.
-    \item \textbf{Cải thiện \texttt{LPIPS} ở chuyển động trung bình và lớn:} \texttt{LPIPS} giảm ở cả Stride 8 ($0.1163 \to 0.1158$) và Stride 12 ($0.1590 \to 0.1575$), trong khi \texttt{IFNet + Style FT} vẫn duy trì PSNR và SSIM vượt \texttt{FILM} tại Stride 4 và Stride 8 ($34.06 / 29.52\text{ dB}$ so với $33.96 / 29.19\text{ dB}$) với tốc độ nhanh hơn $2.4\times$.
-\end{itemize}
+Kết quả nhận được rất bất ngờ và thú vị. Chỉ sau 3 epoch tinh chỉnh trên đúng tập dữ liệu cũ, nhìn vào Hình~\ref{fig:style_ablation} có thể thấy rõ đôi tay nắm ghi-đông, nếp gấp chiếc áo xanh và phần phuộc bánh trước của người đi xe đạp đã sắc lên rất nhiều, gần như bắt kịp độ nét của FILM. Ở hàng dưới, chiếc xe bán tải vẫn giữ nguyên độ nét vượt trội (22.38\,dB so với 16.35\,dB của FILM).
 
-\subsection{Hiệu quả của Static-Background Anti-Bleed Gate và Scene-Cut Guard}
+Về mặt con số, thí nghiệm này minh họa đúng sách giáo khoa hiện tượng đánh đổi Perception-Distortion [8]: điểm LPIPS giảm tốt hơn ở cả Stride 8 (từ 0.1163 xuống 0.1158) lẫn Stride 12 (từ 0.1590 xuống 0.1575), đổi lại điểm PSNR giảm nhẹ khoảng 0.42 đến 0.60\,dB (từ 30.04 xuống 29.52\,dB ở Stride 8, nhưng vẫn cao hơn 29.19\,dB của FILM). Điều này khẳng định độ mờ trước đó không chỉ do thiếu dữ liệu mà phần lớn là hệ quả của việc tối ưu quá thiên về Charbonnier/L1.
+
+\subsection{Hiệu quả của bộ lọc chống lem nền tĩnh và bảo vệ chuyển cảnh}
 
 \begin{figure}[H]
     \centering
     \includegraphics[width=0.98\textwidth]{images/static_gate_ablation.png}
-    \caption{Kiểm nghiệm bộ lọc chống lem nền tĩnh \texttt{Static-Background Anti-Bleed Gate} trên video thực tế 1080p (\texttt{test\_video.mp4})}
+    \caption{So sánh tắt và bật bộ lọc Static-Background Anti-Bleed Gate trên đoạn video quay thực tế 1080p}
     \label{fig:static_gate}
 \end{figure}
 
-\begin{itemize}
-    \item \textbf{Chống lem nền tĩnh (Hình~\ref{fig:static_gate}):} Trên video quay thực tế bằng điện thoại 1080p (bàn tay xoay khối Rubik ngay phía trên bàn phím cơ tĩnh), khi tắt bộ lọc (\textit{Gate OFF}), luồng quang học từ bàn tay rò rỉ làm mờ và rung các ký tự phím (\texttt{Q W E R T Y U I O P}). Khi bật bộ lọc (\textit{Gate ON}), toàn bộ ký tự bàn phím được khóa sắc nét tuyệt đối trong khi bản đồ hiệu \texttt{|OFF - ON| $\times$ 10} hoàn toàn đen tuyền trên vùng bàn tay và khối Rubik -- khẳng định không gây tác dụng phụ lên vật thể chuyển động.
-    \item \textbf{Bảo vệ chuyển cảnh đột ngột (\texttt{Scene-Cut Guard}):} Khi ghép nối hai clip hoàn toàn khác nhau (\texttt{007\_GOPR9634} $\to$ \texttt{051\_IMG\_0014}), điểm chuyển cảnh nội cảnh chỉ dao động khoảng $0.02$--$0.05$ trong khi tại đúng khung hình cắt cảnh đạt $S_{\text{cut}} = 0.274$. Với ngưỡng $\theta_{\text{cut}} = 0.22$, hệ thống phát hiện chính xác $1/1$ vị trí chuyển cảnh ($0$ báo động giả), loại bỏ hoàn toàn hiện tượng chồng ảnh bóng ma qua ranh giới cảnh.
-\end{itemize}
+Hình~\ref{fig:static_gate} ghi lại kết quả trực tiếp trên video quay bằng điện thoại 1080p của nhóm. Khi tắt bộ lọc (Gate OFF), các ký tự trên bàn phím cơ (Q, W, E, R, T, Y, U, I, O, P) bị nhòe và rung nhẹ do flow từ ngón tay xoay Rubik lan sang. Khi bật bộ lọc (Gate ON), từng chữ cái trên phím trở lại sắc nét hoàn toàn. Nhìn sang bản đồ sai khác phóng đại 10 lần bên phải, toàn bộ vùng bàn tay và khối Rubik đều đen kịt (sai khác bằng 0), chứng tỏ bộ lọc chỉ khóa đúng phần nền tĩnh mà không hề làm giật vật thể chuyển động.
 
-\subsection{Ablation Cửa sổ ngữ cảnh thời gian (\texorpdfstring{$K=2$}{K=2} so với \texorpdfstring{$K=4$}{K=4} trên IFNet)}
+Với cơ chế chống chuyển cảnh (Scene-Cut Guard), nhóm tự ghép hai cảnh kiểm thử hoàn toàn khác nhau nối tiếp nhau đột ngột. Trong cùng một cảnh, điểm khác biệt $S_{\text{cut}}$ chỉ loanh quanh 0.02 đến 0.05, nhưng ngay tại khung hình cắt cảnh nó nhảy vọt lên 0.274. Khi đặt ngưỡng $\theta_{\text{cut}} = 0.22$, hệ thống bắt trúng đúng 1 vết cắt duy nhất (không có báo động giả), bỏ qua bước nội suy tại đó nên hoàn toàn không xuất hiện ảnh chồng bóng ma.
 
-Để định lượng trực tiếp đóng góp của hai khung hình biên ngoài $[I_{-1}, I_2]$ trong mô hình tốt nhất (\texttt{IFNet}), nhóm thực hiện thí nghiệm so sánh \texttt{IFNet ($K=2$)} và \texttt{IFNet ($K=4$)} huấn luyện cùng cấu hình Multi-Stride 15 epoch (\texttt{configs/\allowbreak experiments/\allowbreak ifnet\_k2\_multistride.yaml}).
+\subsection{So sánh ngữ cảnh 2 khung hình (\texorpdfstring{$K=2$}{K=2}) và 4 khung hình (\texorpdfstring{$K=4$}{K=4}) trên IFNet}
+
+Để đo chính xác xem hai khung hình biên ngoài $[I_{-1}, I_2]$ mang lại bao nhiêu lợi ích trên kiến trúc tốt nhất là IFNet, nhóm huấn luyện thêm phiên bản IFNet chỉ nhận 2 khung hình đầu vào ($K=2$) với đúng cùng cấu hình Multi-Stride 15 epoch và đánh giá trên cùng 20 clip kiểm thử. Bảng~\ref{tab:k2_vs_k4} đặt trực tiếp hai phiên bản này cạnh nhau cùng mức chênh lệch về cả chất lượng lẫn chi phí phần cứng ở 720p HD.
 
 \begin{table}[H]
     \centering
-    \caption{So sánh Ablation cửa sổ thời gian $K=2$ và $K=4$ trên kiến trúc \texttt{IFNet} (20 clip kiểm thử Adobe240)}
+    \caption{So sánh trực tiếp ngữ cảnh $K=2$ và $K=4$ trên kiến trúc IFNet (chất lượng trên 20 clip kiểm thử Adobe240 và hiệu năng tại 720p HD)}
     \label{tab:k2_vs_k4}
     \resizebox{\textwidth}{!}{%
     \begin{tabular}{@{}lcccc@{}}
         \toprule
-        \textbf{Mô hình} & \textbf{Params (M)} & \textbf{Stride 4} & \textbf{Stride 8} & \textbf{Stride 12} \\
-        & & PSNR / SSIM / LPIPS & PSNR / SSIM / LPIPS & PSNR / SSIM / LPIPS \\
+        Chỉ tiêu đánh giá & IFNet ($K=2$) & IFNet ($K=4$) & Chênh lệch ($K=4$ so với $K=2$) & \textit{FILM ($K=2$)} \\
         \midrule
-        \textbf{IFNet ($K=4$)} & 11.35 & 34.48 / 0.9509 / 0.0810 & 30.04 / 0.8921 / 0.1163 & 26.40 / 0.8028 / 0.1590 \\
-        \textbf{IFNet ($K=2$)} & \textit{[TBD]} & \textit{[Đang cập nhật]} & \textit{[Đang cập nhật]} & \textit{[Đang cập nhật]} \\
+        Số tham số (M) & 10.96 & 11.35 & +0.39 (+3.6\%) & \textit{34.44} \\
+        GMACs / khoảng (720p) & 958.1 & 1137.4 & +179.3 (+18.7\%) & \textit{N/A} \\
+        Độ trễ / Tốc độ 4$\times$ (720p) & 243.4\,ms / 16.4\,FPS & 307.4\,ms / 13.0\,FPS & +64.0\,ms / $-$3.4\,FPS & \textit{728.1\,ms / 5.5\,FPS} \\
+        Peak VRAM (720p) & 2354.1\,MB & 2693.0\,MB & +338.9\,MB & \textit{1506.3\,MB} \\
+        Thời gian huấn luyện (15 ep) & 2.9 giờ & 4.0 giờ & +1.1 giờ & \textit{Pretrained} \\
+        \midrule
+        Stride 4 (PSNR / SSIM / LPIPS) & 33.99 / 0.9421 / 0.0826 & 34.48 / 0.9509 / 0.0810 & +0.49\,dB / +0.0088 / $-$0.0016 & \textit{33.96 / 0.9479 / 0.0791} \\
+        Stride 8 (PSNR / SSIM / LPIPS) & 28.63 / 0.8584 / 0.1253 & 30.04 / 0.8921 / 0.1163 & +1.41\,dB / +0.0337 / $-$0.0090 & \textit{29.19 / 0.8729 / 0.1142} \\
+        Stride 12 (PSNR / SSIM / LPIPS) & 25.36 / 0.7682 / 0.1699 & 26.40 / 0.8028 / 0.1590 & +1.04\,dB / +0.0346 / $-$0.0109 & \textit{25.82 / 0.7841 / 0.1528} \\
         \bottomrule
     \end{tabular}%
     }
 \end{table}
 
-\section{Phân tích lỗi (Failure Cases) và Giới hạn hiện tại}
+Kết quả ở Bảng~\ref{tab:k2_vs_k4} và Hình~\ref{fig:stride_degradation} rút ra ba nhận xét rất rõ ràng về vai trò của cửa sổ ngữ cảnh thời gian:
 
-Bên cạnh những kết quả tích cực, quá trình phân tích thực nghiệm cho thấy ba giới hạn quan trọng cần nhìn nhận thẳng thắn:
+Thứ nhất, cái giá phải trả để mở rộng từ $K=2$ lên $K=4$ trên IFNet là rất nhỏ: số tham số chỉ nhích thêm 3.6\% (từ 10.96 lên 11.35 triệu), bộ nhớ đỉnh tăng khoảng 339\,MB và tốc độ 720p đi từ 16.4 xuống 13.0 FPS. Thế nhưng đổi lại, chất lượng ảnh tăng rất mạnh đúng lúc chuyển động trở nên khó: ở Stride 4 mức tăng là +0.49\,dB, sang Stride 8 vọt lên tới +1.41\,dB PSNR (từ 28.63 lên 30.04\,dB), +0.0337 SSIM và giảm 0.0090 LPIPS, và ở Stride 12 vẫn giữ vững khoảng cách +1.04\,dB cùng mức giảm LPIPS 0.0109. Quan sát Hình~\ref{fig:per_clip} cũng thấy trên các clip hành động khó nhất phía bên trái, hai khung hình biên ngoài giúp nhảy vọt từ 2.6 đến hơn 3.0\,dB nhờ suy ra được quỹ đạo cong và gia tốc chuyển động thay vì buộc phải giả định chuyển động thẳng đều giữa hai mốc $[I_0, I_1]$.
+
+Thứ hai, ngay cả khi bị cắt xuống chỉ còn 2 khung hình đầu vào, IFNet ($K=2$) vẫn vượt cả FLAVR ($K=4$) lẫn EMA-VFI ($K=4$) trên toàn bộ ba mức bước nhảy (28.63\,dB so với 27.80 và 27.72\,dB ở Stride 8) trong khi chạy nhanh gấp hơn hai lần. Điều đó xác nhận rằng việc ước lượng Optical Flow tường minh đa tỷ lệ tự nó đã là lợi thế kiến trúc rất lớn, không chỉ nhờ số khung hình đầu vào.
+
+Thứ ba, khi đặt cạnh Google FILM (cũng là mô hình $K=2$ nhưng lớn gấp ba lần), IFNet ($K=2$) vẫn thua nhẹ FILM ở Stride 8 (28.63 so với 29.19\,dB) và Stride 12 (25.36 so với 25.82\,dB). Chính việc bổ sung thêm hai khung hình biên ngoài ($K=4$) mới là bước ngoặt giúp IFNet vượt lên trên FILM ở cả PSNR, SSIM lẫn Temporal Flicker. Nói ngắn gọn, IFNet ($K=2$) phù hợp khi cần ưu tiên tối đa tốc độ xuất video (16.4\,FPS ở 720p), còn IFNet ($K=4$) là điểm cân bằng tối ưu cho chất lượng tổng thể.
+
+\section{Những điểm còn hạn chế và các ca lỗi thường gặp}
+
+Nhìn thẳng vào kết quả thực tế, hệ thống hiện tại vẫn còn bốn điểm chưa thật sự hoàn hảo:
+
 \begin{enumerate}
-    \item \textbf{Khoảng cách \texttt{LPIPS} nhỏ so với \texttt{FILM} trên chuyển động phi tuyến cực lớn:} Dù \texttt{IFNet + Style FT} đã thu hẹp đáng kể độ sắc nét trực quan, \texttt{FILM} vẫn đạt \texttt{LPIPS} nhỉnh hơn ($0.1142$ so với $0.1158$ ở Stride 8) nhờ được huấn luyện trên \texttt{Vimeo-90K} ($51{,}312$ cảnh độc lập -- đa dạng gấp $\sim 550\times$ so với $93$ cảnh của Adobe240) và sử dụng kim tự tháp 7 mức sâu xuống $H/64$.
-    \item \textbf{Che khuất mỏng và vật thể biến dạng nhanh (nước, nan hoa xe đạp):} Ở Stride 12 ($20 \to 80\text{ FPS}$), các cấu trúc rất mảnh có chuyển động quay nhanh (như nan hoa xe đạp) dễ vượt quá độ phân giải của trường flow $1/8$, gây hiện tượng đứt nét cục bộ.
-    \item \textbf{Độ nhạy ngưỡng cắt cảnh cố định:} Ngưỡng mặc định $\theta_{\text{cut}} = 0.35$ tỏ ra hơi cao với các cú cắt cảnh giữa hai khung cảnh ban ngày có phân bố độ sáng tương đồng ($S_{\text{cut}} \approx 0.274$), đòi hỏi tinh chỉnh ngưỡng hoặc học bộ phân loại chuyển cảnh thích nghi.
+    \item Độ đa dạng cảnh học và lợi thế miền dữ liệu: Dù IFNet + Style FT đã sắc nét lên rõ rệt, FILM vẫn giữ điểm LPIPS tốt hơn một chút (0.1142 so với 0.1158 ở Stride 8) nhờ được huấn luyện trên hơn 51 nghìn cảnh độc lập của Vimeo-90K (đa dạng gấp khoảng 550 lần so với 93 clip của Adobe240) kết hợp kim tự tháp 7 mức sâu tới $H/64$. Ở chiều ngược lại, cần nhìn nhận khách quan rằng ba mô hình của nhóm được huấn luyện ngay trên Adobe240 còn FILM bị đem chấm chéo ngoài miền dữ liệu (out-of-domain), nên lợi thế PSNR của IFNet một phần cũng đến từ sự khớp miền dữ liệu này.
+    \item Giới hạn về ngân sách thử nghiệm và số lần lặp: Mỗi mô hình chỉ chạy 15 epoch (tốn 4 đến 7 giờ GPU) trên một nguồn dữ liệu và một lần khởi tạo ngẫu nhiên duy nhất nên chưa có dải sai số thống kê. Ngoài ra, như đã nêu ở Bảng~\ref{tab:train_mechanics}, FLAVR thấy ít cửa sổ hơn một nửa so với IFNet nhưng lại được chấm trên gấp 3 số khung hình mỗi cửa sổ; việc huấn luyện lâu hơn có thể làm thay đổi nhẹ khoảng cách giữa các mô hình.
+    \item Chi tiết rất mảnh quay nhanh ở Stride 12: Với những vật thể cực mảnh có chuyển động quay phức tạp như nan hoa bánh xe đạp hoặc tia nước ở chế độ 20 lên 80\,FPS, tầng flow thô $1/8$ đôi lúc vẫn chưa bắt kịp hoàn toàn, dẫn tới gãy nét cục bộ.
+    \item Ngưỡng cắt cảnh cố định còn phụ thuộc ánh sáng: Ngưỡng mặc định 0.35 hoạt động tốt khi chuyển từ cảnh sáng sang cảnh tối, nhưng với hai cảnh cùng quay ngoài trời ban ngày ($S_{\text{cut}} \approx 0.274$), người dùng vẫn cần hạ ngưỡng xuống khoảng 0.22 để phát hiện chính xác.
 \end{enumerate}
