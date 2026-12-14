@@ -4,9 +4,9 @@
 
 Nghiên cứu sử dụng bộ dữ liệu Adobe240-fps [5] làm nền tảng huấn luyện và kiểm thử. Bộ dữ liệu gồm 133 đoạn video thực tế quay ở tốc độ 240\,FPS bằng camera GoPro và điện thoại cầm tay (đa số ở độ phân giải $1280 \times 720$), bao gồm các cảnh đường phố, phương tiện di chuyển, người đi bộ, người đi xe đạp và thảm thực vật.
 
-Trong quá trình tiền xử lý, nhóm phát hiện một sai lệch quan trọng ở dữ liệu nguồn ban đầu: ở các lượt huấn luyện thử nghiệm đầu tiên (40 epoch), cả ba mô hình chỉ đạt PSNR trên tập kiểm định trong khoảng 22.8 đến 23.9\,dB kèm hiện tượng mờ nặng. Kiểm tra trực tiếp các khung hình giải nén cho thấy dữ liệu ban đầu đã đọc nhầm nhánh video 30\,FPS dùng cho bài toán khử mờ thay vì các đoạn video gốc 240\,FPS, làm biên độ dịch chuyển giữa hai khung hình kề nhau lớn gấp 8 lần. Sau khi chuyển sang trích xuất trực tiếp từ luồng 240\,FPS gốc kèm chuẩn hóa mốc thời gian đơn điệu, PSNR trên tập kiểm định tăng lên vùng 35.5 đến 36.4\,dB.
+Trong quá trình tiền xử lý, nhóm phát hiện một sai lệch quan trọng ở dữ liệu nguồn ban đầu: ở các lượt huấn luyện thử nghiệm đầu tiên (40 epoch), cả ba mô hình chỉ đạt PSNR trên tập validation trong khoảng 22.8 đến 23.9\,dB kèm hiện tượng mờ nặng. Kiểm tra trực tiếp các khung hình giải nén cho thấy dữ liệu ban đầu đã đọc nhầm nhánh video 30\,FPS dùng cho bài toán deblurring thay vì các đoạn video gốc 240\,FPS, làm biên độ dịch chuyển giữa hai khung hình kề nhau lớn gấp 8 lần. Sau khi chuyển sang trích xuất trực tiếp từ luồng 240\,FPS gốc kèm chuẩn hóa timestamp đơn điệu, PSNR trên tập validation tăng lên vùng 35.5 đến 36.4\,dB.
 
-Bên cạnh đó, nếu chia ngẫu nhiên các mẫu huấn luyện theo từng cửa sổ khung hình, các khung hình liên tiếp trong cùng một clip (ví dụ khung thứ 100 và 101) có thể rơi vào cả tập huấn luyện lẫn tập kiểm thử, dẫn tới rò rỉ dữ liệu và điểm đánh giá cao ảo. Để loại trừ nguy cơ này, toàn bộ 133 clip được phân tách độc lập theo từng thư mục video gốc thành ba tập huấn luyện, kiểm định và kiểm thử không giao nhau (Bảng~\ref{tab:adobe240_splits}).
+Bên cạnh đó, nếu chia ngẫu nhiên các mẫu huấn luyện theo từng cửa sổ khung hình, các khung hình liên tiếp trong cùng một clip (ví dụ khung thứ 100 và 101) có thể rơi vào cả tập train lẫn tập test, dẫn tới data leakage và điểm đánh giá cao ảo. Để loại trừ nguy cơ này, toàn bộ 133 clip được phân tách độc lập theo từng thư mục video gốc thành ba tập train, validation và test không giao nhau (Bảng~\ref{tab:adobe240_splits}).
 
 \begin{table}[H]
     \centering
@@ -17,9 +17,9 @@ Bên cạnh đó, nếu chia ngẫu nhiên các mẫu huấn luyện theo từng
         \toprule
         Tập dữ liệu & Số clip độc lập & Tổng số khung hình (240\,FPS) & Vai trò \\
         \midrule
-        Huấn luyện (train) & 93 & 86,657 & Huấn luyện đa bước thời gian \\
-        Kiểm định (val) & 20 & 20,087 & Theo dõi hội tụ và chọn mô hình tốt nhất \\
-        Kiểm thử (test) & 20 & 17,395 & Đánh giá độc lập cuối cùng (chưa từng thấy) \\
+        Train & 93 & 86,657 & Multi-Stride Training \\
+        Validation & 20 & 20,087 & Theo dõi hội tụ và chọn checkpoint tốt nhất \\
+        Test & 20 & 17,395 & Đánh giá độc lập cuối cùng (unseen clips) \\
         \midrule
         Tổng cộng & 133 & 124,139 & Tách biệt hoàn toàn theo từng clip \\
         \bottomrule
@@ -29,21 +29,21 @@ Bên cạnh đó, nếu chia ngẫu nhiên các mẫu huấn luyện theo từng
 
 \section{Huấn luyện Multi-Stride trên GPU RTX 4080 12 GB}
 
-Nếu chỉ huấn luyện ở bước nhảy thời gian bằng 4 trên dữ liệu 240\,FPS, mô hình thực chất chỉ học cách nội suy từ video 60\,FPS lên 240\,FPS. Khi mang ra chạy trên video quay điện thoại 30\,FPS hoặc 20\,FPS ngoài đời, chuyển động lúc đó lớn gấp 2 đến 3 lần lúc học nên mô hình rất dễ vỡ hình. Vì vậy, nhóm áp dụng cách huấn luyện đa bước thời gian (Multi-Stride Training) với bốn bước nhảy đồng thời là 4, 8, 12 và 16, tương ứng với video đầu vào ở các tốc độ 60, 30, 20 và 15\,FPS. Với mỗi bước nhảy $s$, ba khung hình chuẩn luôn được lấy đúng tại các vị trí $i + s/4$, $i + s/2$ và $i + 3s/4$.
+Nếu chỉ huấn luyện ở stride 4 trên dữ liệu 240\,FPS, mô hình thực chất chỉ học cách nội suy từ video 60\,FPS lên 240\,FPS. Khi chạy trên video quay điện thoại 30\,FPS hoặc 20\,FPS ngoài đời, chuyển động lớn gấp 2 đến 3 lần lúc học nên mô hình rất dễ vỡ hình. Vì vậy, nhóm áp dụng Multi-Stride Training với bốn stride đồng thời là 4, 8, 12 và 16, tương ứng với video đầu vào ở các tốc độ 60, 30, 20 và 15\,FPS. Với mỗi stride $s$, ba khung hình Ground Truth luôn được lấy đúng tại các vị trí $i + s/4$, $i + s/2$ và $i + 3s/4$.
 
-Để chứa trọn các quỹ đạo chuyển động dài mà không bị cắt mất vật thể khỏi khung hình, nhóm tăng kích thước vùng cắt huấn luyện từ $256 \times 256$ lên $384 \times 384$, kết hợp các phép tăng cường dữ liệu quen thuộc như lật ngang, lật dọc, xoay $90^\circ$ và đảo chiều thời gian (temporal reversal với xác suất 0.5).
+Để chứa trọn các quỹ đạo chuyển động dài mà không cắt mất vật thể khỏi khung hình, kích thước crop huấn luyện được tăng từ $256 \times 256$ lên $384 \times 384$, kết hợp data augmentation gồm lật ngang, lật dọc, xoay $90^\circ$ và temporal reversal (xác suất 0.5).
 
-Toàn bộ ba mô hình chính ở $K=4$ được huấn luyện theo đúng một bộ siêu tham số thống nhất trên GPU RTX 4080 Laptop 12\,GB:
+Toàn bộ ba mô hình chính ở $K=4$ được huấn luyện theo cùng một bộ hyperparameter trên GPU RTX 4080 Laptop 12\,GB:
 
 \begin{itemize}
-    \item Độ chính xác hỗn hợp: Sử dụng tính toán hỗn hợp bfloat16 trên GPU để cắt giảm gần một nửa lượng VRAM và tránh lỗi tràn số hay gặp ở fp16. Riêng hai hàm mất mát dựa trên mạng VGG là LPIPS và VGG Gram Style Loss luôn giữ ở độ chính xác float32.
-    \item Giữ kích thước batch hiệu dụng ngang nhau ($B_{\text{eff}} = 8$): IFNet và EMA-VFI chạy kích thước batch bằng 4 kết hợp 2 bước tích lũy gradient, còn FLAVR nặng bộ nhớ 3D hơn nên chạy batch bằng 2 kết hợp 4 bước tích lũy gradient.
-    \item Lịch học và hàm mất mát nền: Dùng bộ tối ưu AdamW (suy giảm trọng số $10^{-4}$), lịch học Cosine Annealing giảm dần từ $2 \times 10^{-4}$ xuống $10^{-6}$ với 2 epoch khởi động, cắt chuẩn gradient ở mức 1.0. Mỗi mô hình chạy 15 epoch, mỗi epoch gồm 2,000 mini-batch (tổng cộng 30,000 mini-batch, tương ứng 15,000 bước cập nhật trọng số đối với IFNet và EMA-VFI, và 7,500 bước đối với FLAVR) với trọng số mất mát $\lambda_{\text{charb}} = 1.0$, $\lambda_{\text{lap}} = 0.5$ và $\lambda_{\text{perc}} = 0.12$.
-    \item Tinh chỉnh VGG Gram Style cho IFNet: Nhằm kiểm chứng nguyên nhân hiện tượng làm mềm các vật thể chuyển động nhanh, bộ trọng số IFNet đã hội tụ được dùng làm điểm khởi đầu (khởi tạo mới bộ tối ưu và lịch học) để tinh chỉnh thêm 3 epoch (1,500 mini-batch mỗi epoch, tốc độ học giảm từ $5 \times 10^{-5}$ xuống $10^{-6}$) với $\lambda_{\text{perc}} = 0.25$ và $\lambda_{\text{style}} = 40.0$. Hệ số 40.0 được hiệu chỉnh dựa trên độ lớn thực đo trên tập kiểm định: giá trị thô của $\mathcal{L}_{\text{Style}}$ vào khoảng $4.4 \times 10^{-4}$, nhỏ hơn $\mathcal{L}_{\text{Charb}}$ ($\approx 1.8 \times 10^{-2}$) xấp xỉ 40 lần, nên nhân trọng số 40 giúp hai thành phần đóng góp cân bằng về mặt gradient.
-    \item Lưu điểm dừng an toàn: Do mỗi lượt huấn luyện kéo dài nhiều giờ trên laptop cá nhân, quy trình huấn luyện luôn ghi điểm dừng theo cơ chế tệp tạm đổi tên an toàn và cho phép chạy tiếp chính xác từ epoch gần nhất nếu bị gián đoạn giữa chừng.
+    \item Mixed precision: Sử dụng mixed precision bfloat16 trên GPU để cắt giảm gần một nửa VRAM và tránh lỗi tràn số hay gặp ở fp16. Riêng hai hàm loss dựa trên mạng VGG là LPIPS và VGG Gram Style Loss luôn giữ ở float32.
+    \item Giữ effective batch size ngang nhau ($B_{\text{eff}} = 8$): IFNet và EMA-VFI chạy batch size bằng 4 kết hợp 2 bước gradient accumulation, còn FLAVR nặng bộ nhớ 3D hơn nên chạy batch size bằng 2 kết hợp 4 bước gradient accumulation.
+    \item Optimizer, learning rate schedule và hàm loss nền: Dùng AdamW (weight decay $10^{-4}$), Cosine Annealing schedule giảm dần từ $2 \times 10^{-4}$ xuống $10^{-6}$ với 2 warmup epoch và gradient clipping ở mức 1.0. Mỗi mô hình chạy 15 epoch, mỗi epoch gồm 2,000 mini-batch (tổng cộng 30,000 mini-batch, tương ứng 15,000 bước cập nhật trọng số đối với IFNet và EMA-VFI, và 7,500 bước đối với FLAVR) với trọng số loss $\lambda_{\text{charb}} = 1.0$, $\lambda_{\text{lap}} = 0.5$ và $\lambda_{\text{perc}} = 0.12$.
+    \item Fine-tuning VGG Gram Style cho IFNet: Nhằm kiểm chứng nguyên nhân hiện tượng làm mềm các vật thể chuyển động nhanh, checkpoint IFNet đã hội tụ được dùng làm điểm khởi đầu (khởi tạo mới optimizer và scheduler) để fine-tune thêm 3 epoch (1,500 mini-batch mỗi epoch, learning rate giảm từ $5 \times 10^{-5}$ xuống $10^{-6}$) với $\lambda_{\text{perc}} = 0.25$ và $\lambda_{\text{style}} = 40.0$. Hệ số 40.0 được hiệu chỉnh dựa trên độ lớn thực đo trên tập validation: giá trị thô của $\mathcal{L}_{\text{Style}}$ vào khoảng $4.4 \times 10^{-4}$, nhỏ hơn $\mathcal{L}_{\text{Charb}}$ ($\approx 1.8 \times 10^{-2}$) xấp xỉ 40 lần, nên nhân trọng số 40 giúp hai thành phần đóng góp cân bằng về mặt gradient.
+    \item Lưu checkpoint an toàn: Do mỗi lượt huấn luyện kéo dài nhiều giờ trên laptop cá nhân, pipeline huấn luyện ghi checkpoint theo cơ chế atomic write (ghi tệp tạm rồi đổi tên) và hỗ trợ auto-resume chính xác từ epoch gần nhất nếu bị gián đoạn.
 \end{itemize}
 
-Cần nói thêm một điểm khác biệt nhỏ giữa ba mô hình trong lúc huấn luyện dù cùng dùng chung công thức mất mát, lịch học và số batch mỗi epoch (Bảng~\ref{tab:train_mechanics}): FLAVR sinh một lượt cả 3 khung hình nên chạy batch 2 (nhìn thấy 60 nghìn cửa sổ nhưng được chấm lỗi trên 180 nghìn khung hình sau 15 epoch), trong khi IFNet và EMA-VFI chọn ngẫu nhiên 1 thời điểm $t$ mỗi mẫu với batch 4 (nhìn thấy 120 nghìn cửa sổ và chấm trên 120 nghìn khung hình).
+Cần lưu ý một điểm khác biệt nhỏ giữa ba mô hình trong quá trình huấn luyện dù dùng chung công thức loss, learning rate schedule và số mini-batch mỗi epoch (Bảng~\ref{tab:train_mechanics}): FLAVR sinh một lượt cả 3 khung hình nên chạy batch 2 (nhìn thấy 60 nghìn cửa sổ nhưng tính loss trên 180 nghìn khung hình sau 15 epoch), trong khi IFNet và EMA-VFI lấy ngẫu nhiên 1 thời điểm $t$ mỗi mẫu với batch 4 (nhìn thấy 120 nghìn cửa sổ và tính loss trên 120 nghìn khung hình).
 
 \begin{table}[H]
     \centering
@@ -55,19 +55,19 @@ Cần nói thêm một điểm khác biệt nhỏ giữa ba mô hình trong lúc
         Đặc điểm huấn luyện & FLAVR & IFNet & EMA-VFI \\
         \midrule
         Số khung hình sinh mỗi mẫu & Cả 3 cùng lúc & 1 mốc $t$ ngẫu nhiên & 1 mốc $t$ ngẫu nhiên \\
-        Batch $\times$ bước tích lũy gradient & $2 \times 4$ & $4 \times 2$ & $4 \times 2$ \\
+        Batch size $\times$ gradient accumulation & $2 \times 4$ & $4 \times 2$ & $4 \times 2$ \\
         Tổng số cửa sổ đã học (15 epoch) & 60,000 & 120,000 & 120,000 \\
-        Tổng số khung hình được chấm lỗi & 180,000 & 120,000 & 120,000 \\
-        Nền ảnh để cộng phần dư $\Delta$ & Cross-fade tuyến tính & Ảnh warp trộn mặt nạ $M$ & Ảnh warp trộn mặt nạ $M$ \\
-        Số lượt chạy khi xuất 3 khung hình & 1 lượt duy nhất & Mã hóa 1 lần + 3 lần $t$ & Mã hóa 1 lần + 3 lần $t$ \\
+        Tổng số khung hình tính loss & 180,000 & 120,000 & 120,000 \\
+        Nền ảnh để cộng residual $\Delta$ & Cross-fade tuyến tính & Ảnh warp trộn mask $M$ & Ảnh warp trộn mask $M$ \\
+        Số lượt forward khi xuất 3 khung hình & 1 lượt duy nhất & Encode 1 lần + 3 lần $t$ & Encode 1 lần + 3 lần $t$ \\
         \bottomrule
     \end{tabular}%
     }
 \end{table}
 
-\section{Đường ống suy luận video thực tế và giao diện demo}
+\section{Pipeline inference video thực tế và giao diện demo}
 
-Một mô hình có điểm đánh giá tốt trên ảnh cắt vẫn chưa thể đem đi trình diễn nếu không xử lý được video thật dài nhiều phút ở độ phân giải 1080p hay 4K. Nhóm xây dựng trọn vẹn đường ống xử lý video theo luồng như minh họa ở Hình~\ref{fig:inference_pipeline}.
+Một mô hình có điểm đánh giá tốt trên ảnh crop vẫn chưa thể triển khai nếu không xử lý được video thật dài nhiều phút ở độ phân giải 1080p hay 4K. Nhóm xây dựng hoàn chỉnh pipeline xử lý video dạng streaming như minh họa ở Hình~\ref{fig:inference_pipeline}.
 
 \begin{figure}[H]
     \centering
@@ -77,11 +77,11 @@ Một mô hình có điểm đánh giá tốt trên ảnh cắt vẫn chưa th�
         stage/.style={rectangle, draw=black!75, rounded corners=3pt, thick, align=center, minimum height=0.95cm, minimum width=2.4cm, font=\scriptsize\bfseries},
         arr/.style={-{Stealth[length=2.2mm]}, thick, black!75}
     ]
-        \node[stage, fill=blue!12] (read) {Đọc luồng FFmpeg \\ (RAM hằng số)};
+        \node[stage, fill=blue!12] (read) {FFmpeg Stream Reader \\ (RAM hằng số)};
         \node[stage, fill=yellow!18, right=of read] (cut) {Scene-Cut Guard \\ 0.5 MAD + 0.5 EMD};
-        \node[stage, fill=green!14, right=of cut] (tile) {Chia ô Cosine \\ + đệm bội 64 + Mô hình};
+        \node[stage, fill=green!14, right=of cut] (tile) {Cosine Spatial Tiling \\ + padding 64 + Model};
         \node[stage, fill=orange!15, right=of tile] (gate) {Static-Background \\ Anti-Bleed Gate};
-        \node[stage, fill=purple!12, right=of gate] (write) {Ghi luồng FFmpeg \\ H.264 + Âm thanh $0.25\times$};
+        \node[stage, fill=purple!12, right=of gate] (write) {FFmpeg Stream Writer \\ H.264 + Audio $0.25\times$};
 
         \draw[arr] (read) -- (cut);
         \draw[arr] (cut) -- (tile);
@@ -89,20 +89,20 @@ Một mô hình có điểm đánh giá tốt trên ảnh cắt vẫn chưa th�
         \draw[arr] (gate) -- (write);
     \end{tikzpicture}%
     }
-    \caption{Các bước xử lý video 4$\times$ slow-motion từ tệp đầu vào tới tệp đầu ra}
+    \caption{Pipeline xử lý video 4$\times$ slow-motion từ tệp đầu vào tới tệp đầu ra}
     \label{fig:inference_pipeline}
 \end{figure}
 
-Năm thành phần kỹ thuật trong đường ống này giải quyết từng vấn đề cụ thể khi chạy video thực tế:
+Năm thành phần kỹ thuật trong pipeline này giải quyết từng vấn đề cụ thể khi chạy video thực tế:
 
 \begin{enumerate}
-    \item Đọc ghi dạng luồng với FFmpeg [13] và kéo giãn âm thanh: Thay vì nạp toàn bộ khung hình vào RAM, hệ thống đọc tuần tự vào hàng đợi trượt chỉ giữ đúng $K$ khung hình, sau khi nội suy thì ghi trực tiếp sang bộ mã hóa H.264 chuẩn màu yuv420p để đảm bảo tương thích trên nhiều trình phát. Khi bật tùy chọn giữ tiếng, luồng âm thanh được làm chậm $0.25\times$ đồng bộ với hình ảnh.
-    \item Chia ô không gian Raised-Cosine Spatial Tiling: Khi độ phân giải vượt quá 1080p, khung hình được cắt tự động thành các ô $768 \times 768$ gối chồng 64 pixel. Các ô sau nội suy được ghép bằng hàm trọng số cosine nâng cao đã chuẩn hóa sao cho tổng trọng số tại mọi điểm ảnh (kể cả viền và bốn góc) bằng đúng 1, tránh hiện tượng lộ đường nối.
-    \item Phát hiện chuyển cảnh đột ngột (Scene-Cut Guard): Nếu nội suy xuyên qua một vết cắt cảnh đột ngột giữa hai phân cảnh khác nhau, 3 khung hình trung gian sẽ bị chồng bóng ma. Hệ thống tính chỉ số khác biệt giữa hai khung hình kề nhau bằng trung bình của sai lệch điểm ảnh tuyệt đối (MAD) và khoảng cách phân phối màu tích lũy 1D (EMD trên 16 mức):
+    \item Streaming I/O với FFmpeg [13] và kéo giãn âm thanh: Thay vì nạp toàn bộ khung hình vào RAM, hệ thống đọc tuần tự vào sliding buffer chỉ giữ đúng $K$ khung hình, sau khi nội suy thì ghi trực tiếp sang encoder H.264 chuẩn màu yuv420p để đảm bảo tương thích trên nhiều trình phát. Khi bật tùy chọn giữ tiếng, luồng audio được làm chậm $0.25\times$ đồng bộ với hình ảnh.
+    \item Raised-Cosine Spatial Tiling: Khi độ phân giải vượt quá 1080p, khung hình được cắt tự động thành các tile $768 \times 768$ gối chồng 64 pixel. Các tile sau nội suy được ghép bằng hàm trọng số raised-cosine đã chuẩn hóa sao cho tổng trọng số tại mọi pixel (kể cả viền và bốn góc) bằng đúng 1, tránh lộ đường nối giữa các tile.
+    \item Scene-Cut Guard: Nếu nội suy xuyên qua một vết cắt cảnh đột ngột giữa hai phân cảnh khác nhau, 3 khung hình trung gian sẽ bị chồng bóng ma. Hệ thống tính chỉ số khác biệt giữa hai khung hình kề nhau bằng trung bình của Mean Absolute Difference (MAD) và khoảng cách phân phối màu tích lũy 1D (Earth Mover's Distance trên 16 mức):
     \begin{equation}
         S_{\text{cut}}(I_0, I_1) = 0.5 \cdot \text{MAD}(I_0, I_1) + 0.5 \cdot \text{EMD}_{\text{CDF}}(I_0, I_1).
     \end{equation}
-    Khi $S_{\text{cut}}$ vượt ngưỡng $\theta_{\text{cut}}$, hệ thống bỏ qua nội suy và lặp lại khung hình gốc để giữ vết cắt cảnh rõ ràng.
-    \item Bộ lọc chống lem nền tĩnh (Shadow-Aware Static-Background Anti-Bleed Gate): Khi thử nghiệm trên video 1080p quay bằng điện thoại (cảnh hai tay xoay khối Rubik phía trên bàn phím cơ đứng yên), các ký tự trên phím sát bàn tay xuất hiện hiện tượng rung và nhòe nhẹ do trường flow ở tầng thô ($1/8$ và $1/4$) lan từ vùng bàn tay sang phần nền tĩnh lân cận khoảng 1 đến 3 pixel. Bước hậu xử lý phát hiện vùng cấu trúc tĩnh có tính đến bóng đổ mềm của bàn tay kết hợp phép đóng hình thái học trên mặt nạ chuyển động, giúp khóa phần nền tĩnh về ảnh tham chiếu mà không ảnh hưởng tới chuyển động của bàn tay và khối Rubik.
-    \item Giao diện web trình diễn trực quan: Ứng dụng web xây dựng bằng Gradio cho phép tải video đầu vào để xuất 4$\times$ slow-motion kèm bản đồ chuyển động HSV Optical Flow hoặc chạy đối sánh song song nhiều kiến trúc trực tiếp trên trình duyệt.
+    Khi $S_{\text{cut}}$ vượt ngưỡng $\theta_{\text{cut}}$, hệ thống bỏ qua bước nội suy và lặp lại khung hình gốc để giữ vết cắt cảnh rõ ràng.
+    \item Shadow-Aware Static-Background Anti-Bleed Gate: Khi thử nghiệm trên video 1080p quay bằng điện thoại (cảnh hai tay xoay khối Rubik phía trên bàn phím cơ đứng yên), các ký tự trên phím sát bàn tay xuất hiện hiện tượng rung và nhòe nhẹ do trường flow ở tầng thô ($1/8$ và $1/4$) lan từ vùng bàn tay sang phần nền tĩnh lân cận khoảng 1 đến 3 pixel. Bước hậu xử lý phát hiện vùng cấu trúc tĩnh có tính đến bóng đổ mềm của bàn tay kết hợp morphological closing trên motion mask, giúp khóa phần nền tĩnh về ảnh tham chiếu mà không ảnh hưởng tới chuyển động của bàn tay và khối Rubik.
+    \item Giao diện web demo tương tác: Ứng dụng web xây dựng bằng Gradio cho phép tải video đầu vào để xuất 4$\times$ slow-motion kèm bản đồ chuyển động HSV Optical Flow hoặc chạy đối sánh song song nhiều kiến trúc trực tiếp trên trình duyệt.
 \end{enumerate}

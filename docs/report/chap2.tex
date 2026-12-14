@@ -4,19 +4,19 @@
 
 Các nghiên cứu học sâu gần đây cho bài toán nội suy khung hình có thể chia thành bốn hướng tiếp cận chính dựa trên cách mô hình hóa chuyển động giữa hai khung hình:
 
-Hướng không sử dụng Optical Flow (tiêu biểu là SepConv [11] và FLAVR [1]) xếp chồng các khung hình liên tiếp thành một khối không gian và thời gian 3 chiều rồi áp dụng tích chập 3D hoặc tích chập tách biệt $(2+1)\text{D}$ để dự đoán trực tiếp các khung hình trung gian. Ưu điểm của hướng này là kiến trúc đơn giản và có thể sinh đồng thời cả 3 khung hình trong một lượt suy luận. Tuy nhiên, khả năng theo dõi dịch chuyển bị giới hạn bởi vùng tiếp nhận (receptive field) của bộ lọc tích chập; khi vật thể di chuyển vượt quá phạm vi này, ảnh sinh ra dễ xuất hiện bóng ma.
+Hướng không sử dụng Optical Flow (tiêu biểu là SepConv [11] và FLAVR [1]) xếp chồng các khung hình liên tiếp thành một khối 3D không gian-thời gian rồi áp dụng 3D convolution hoặc convolution tách biệt $(2+1)\text{D}$ để dự đoán trực tiếp các khung hình trung gian. Ưu điểm của hướng này là kiến trúc đơn giản và có thể sinh đồng thời cả 3 khung hình trong một lượt inference. Tuy nhiên, khả năng theo dõi dịch chuyển bị giới hạn bởi receptive field của bộ lọc convolution; khi vật thể di chuyển vượt quá phạm vi này, ảnh sinh ra dễ xuất hiện bóng ma (ghosting).
 
-Hướng ước lượng Optical Flow tường minh kết hợp biến dạng ảnh (tiêu biểu là RIFE / IFNet [2]) dự đoán trực tiếp hai trường vector dịch chuyển $F_{t \to 0}$ và $F_{t \to 1}$ cho mỗi điểm ảnh ở thời điểm $t$, kéo điểm ảnh từ hai khung hình gốc về vị trí mới bằng phép Backward Warping, trộn theo mặt nạ che khuất (occlusion mask) $M_t$ và đi qua một mạng U-Net tinh chỉnh để sửa lỗi vùng biên. Do tái sử dụng trực tiếp điểm ảnh từ khung hình gốc, phương pháp này thường cho độ sắc nét và hiệu quả tính toán cao.
+Hướng ước lượng Optical Flow tường minh kết hợp warping (tiêu biểu là RIFE / IFNet [2]) dự đoán trực tiếp hai trường vector dịch chuyển $F_{t \to 0}$ và $F_{t \to 1}$ cho mỗi pixel ở thời điểm $t$, kéo pixel từ hai khung hình gốc về vị trí mới bằng Backward Warping, hòa trộn theo occlusion mask $M_t$ và đưa qua một mạng Refinement U-Net để sửa lỗi vùng biên. Do tái sử dụng trực tiếp pixel từ khung hình gốc, phương pháp này thường cho độ sắc nét và hiệu quả tính toán cao.
 
-Hướng lai giữa CNN và Vision Transformer (tiêu biểu là EMA-VFI [3]) sử dụng cơ chế Cross-Frame Attention nhằm trích xuất đồng thời thông tin chuyển động và đặc trưng bề mặt giữa các khung hình. Vì tính toán Attention giữa mọi cặp pixel trên ảnh HD có độ phức tạp bậc hai $O((HW)^2)$ và vượt quá bộ nhớ GPU cá nhân, EMA-VFI giới hạn Attention trong các cửa sổ cục bộ kích thước $8 \times 8$ kết hợp dịch chuyển cửa sổ (shifted windows) tại các tầng đặc trưng giảm mẫu $H/4$ và $H/8$.
+Hướng lai giữa CNN và Vision Transformer (tiêu biểu là EMA-VFI [3]) sử dụng cơ chế Cross-Frame Attention nhằm trích xuất đồng thời thông tin chuyển động và đặc trưng bề mặt giữa các khung hình. Vì tính toán Attention giữa mọi cặp pixel trên ảnh HD có độ phức tạp bậc hai $O((HW)^2)$ và vượt quá bộ nhớ GPU cá nhân, EMA-VFI giới hạn Attention trong các cửa sổ cục bộ kích thước $8 \times 8$ kết hợp shifted windows tại các tầng đặc trưng downsampling $H/4$ và $H/8$.
 
-Hướng chuyên xử lý chuyển động lớn (tiêu biểu là Google FILM [4]) áp dụng bộ trích xuất đặc trưng dùng chung trọng số trên kim tự tháp 7 mức giảm độ phân giải tới $H/64$. Ở tỷ lệ này, dịch chuyển 64 pixel trên ảnh gốc thu gọn còn 1 pixel, giúp mạng dễ dàng tìm điểm tương ứng. Khi tạo video 4$\times$ slow-motion, FILM nội suy đệ quy tại điểm giữa $t=0.5$ thay vì dự đoán trực tiếp $t=0.25$ hoặc $0.75$. Phiên bản công bố của FILM được huấn luyện với VGG Gram Style Loss trên bộ dữ liệu Vimeo-90K [6], do đó đạt độ sắc nét thị giác cao.
+Hướng chuyên xử lý chuyển động lớn (tiêu biểu là Google FILM [4]) áp dụng bộ trích xuất đặc trưng dùng chung trọng số trên feature pyramid 7 mức giảm độ phân giải tới $H/64$. Ở tỷ lệ này, dịch chuyển 64 pixel trên ảnh gốc thu gọn còn 1 pixel, giúp mạng dễ dàng tìm điểm tương ứng. Khi tạo video 4$\times$ slow-motion, FILM nội suy đệ quy tại điểm giữa $t=0.5$ thay vì dự đoán trực tiếp $t=0.25$ hoặc $0.75$. Phiên bản công bố của FILM được huấn luyện với VGG Gram Style Loss trên bộ dữ liệu Vimeo-90K [6], do đó đạt độ sắc nét thị giác cao.
 
-\section{Phép biến dạng ảnh ngược (Backward Warping)}
+\section{Backward Warping và Occlusion Mask}
 
-Trong IFNet và EMA-VFI, bước kết nối giữa ước lượng chuyển động và tổng hợp ảnh là phép Backward Warping. So với biến dạng xuôi (forward splatting), biến dạng ngược luôn điền đầy mọi điểm ảnh trên ảnh đích mà không tạo lỗ trống, đồng thời khả vi theo tọa độ để lan truyền ngược trong quá trình huấn luyện.
+Trong IFNet và EMA-VFI, bước kết nối giữa ước lượng chuyển động và tổng hợp khung hình là Backward Warping. So với Forward Splatting, Backward Warping luôn điền đầy mọi pixel trên ảnh đích mà không tạo lỗ trống, đồng thời khả vi theo tọa độ để backpropagation trong quá trình huấn luyện.
 
-Giả sử tại tọa độ $(x, y)$ trên khung hình cần sinh ở thời điểm $t$, trường dòng quang học $F_{t \to s}(x, y) = (\Delta x, \Delta y) \in \mathbb{R}^{2 \times H \times W}$ cho biết phải dịch đi một đoạn $(\Delta x, \Delta y)$ pixel để tìm điểm tương ứng trên ảnh nguồn $I_s$:
+Giả sử tại tọa độ $(x, y)$ trên khung hình cần sinh ở thời điểm $t$, trường Optical Flow $F_{t \to s}(x, y) = (\Delta x, \Delta y) \in \mathbb{R}^{2 \times H \times W}$ cho biết phải dịch đi một đoạn $(\Delta x, \Delta y)$ pixel để tìm điểm tương ứng trên ảnh nguồn $I_s$:
 \begin{equation}
     x' = x + \Delta x, \qquad y' = y + \Delta y.
 \end{equation}
@@ -24,15 +24,15 @@ Giả sử tại tọa độ $(x, y)$ trên khung hình cần sinh ở thời đ
 \begin{equation}
     u(x') = \frac{2x'}{W - 1} - 1, \qquad v(y') = \frac{2y'}{H - 1} - 1.
 \end{equation}
-Từ đó, giá trị màu tại $(x, y)$ được lấy mẫu bằng nội suy song tuyến tính (bilinear interpolation) từ ảnh nguồn $I_s$, còn những tọa độ rơi ra ngoài mép khung hình sẽ lấy lặp giá trị tại biên gần nhất (border clamping):
+Từ đó, giá trị màu tại $(x, y)$ được lấy mẫu bằng bilinear interpolation từ ảnh nguồn $I_s$, còn những tọa độ rơi ra ngoài mép khung hình sẽ áp dụng border clamping:
 \begin{equation}
     \tilde{I}_{s \to t}(x, y) = \mathcal{W}(I_s, F_{t \to s})(x, y) = \text{BilinearSample}\!\left(I_s,\; u(x + \Delta x),\; v(y + \Delta y)\right).
 \end{equation}
-Sau khi có hai phiên bản ảnh đã kéo về thời điểm $t$ là $\tilde{I}_{0 \to t}$ và $\tilde{I}_{1 \to t}$, mô hình dùng mặt nạ che khuất $M_t \in [0, 1]^{1 \times H \times W}$ để ghép chúng lại thành khung hình trung gian thô:
+Sau khi có hai phiên bản ảnh đã warp về thời điểm $t$ là $\tilde{I}_{0 \to t}$ và $\tilde{I}_{1 \to t}$, mô hình dùng occlusion mask $M_t \in [0, 1]^{1 \times H \times W}$ để hòa trộn thành khung hình trung gian thô:
 \begin{equation}
     \hat{I}_t^{\text{merged}} = M_t \odot \tilde{I}_{0 \to t} + (1 - M_t) \odot \tilde{I}_{1 \to t}.
 \end{equation}
-Từ công thức trên có thể thấy ý nghĩa vật lý của mặt nạ $M_t$: với vùng xuất hiện ở $I_0$ nhưng bị che khuất ở $I_1$, mạng học cách đẩy $M_t \approx 1$ để lấy điểm ảnh từ $\tilde{I}_{0 \to t}$, và ngược lại với vùng mới lộ ra ở $I_1$. Hình~\ref{fig:backward_warp_intuition} minh họa phép kéo ngược trên một hàng 5 pixel với dịch chuyển $dx = +1$: mỗi ô trên ảnh đích tra ngược về ảnh nguồn để lấy giá trị màu, còn ô ngoài cùng bên phải áp dụng kẹp biên.
+Từ công thức trên có thể thấy ý nghĩa vật lý của occlusion mask $M_t$: với vùng xuất hiện ở $I_0$ nhưng bị che khuất ở $I_1$, mạng học cách đẩy $M_t \approx 1$ để lấy pixel từ $\tilde{I}_{0 \to t}$, và ngược lại với vùng mới lộ ra ở $I_1$. Hình~\ref{fig:backward_warp_intuition} minh họa Backward Warping trên một hàng 5 pixel với dịch chuyển $dx = +1$: mỗi ô trên ảnh đích tra ngược về ảnh nguồn để lấy giá trị màu, còn ô ngoài cùng bên phải áp dụng border clamping.
 
 \begin{figure}[H]
     \centering
@@ -51,7 +51,7 @@ Từ công thức trên có thể thấy ý nghĩa vật lý của mặt nạ $M
         \foreach \val [count=\i from 0] in {20, 30, 40, 50, 50} {
             \node[dst] (d\i) at (\i*0.95, 0.0) {\val};
         }
-        \node[font=\footnotesize, align=left, anchor=north west] at (-0.45, -0.45) {Kết quả sau warp \\ \scriptsize ($dx = +1$, kẹp biên phải)};
+        \node[font=\footnotesize, align=left, anchor=north west] at (-0.45, -0.45) {Kết quả sau warp \\ \scriptsize ($dx = +1$, border clamping)};
 
         \draw[arr] (d0.north) .. controls +(0,0.45) and +(0,-0.45) .. (s1.south);
         \draw[arr] (d1.north) .. controls +(0,0.45) and +(0,-0.45) .. (s2.south);
@@ -63,7 +63,7 @@ Từ công thức trên có thể thấy ý nghĩa vật lý của mặt nạ $M
         \node[blk, fill=black!85, text=white, minimum width=1.6cm] (i1) at (9.0, 2.05) {$I_1$};
         \node[blk, fill=blue!12, draw=blue!70!black, minimum width=1.75cm] (w0) at (6.7, 1.00) {warp theo \\ $F_{t \to 0}$};
         \node[blk, fill=blue!12, draw=blue!70!black, minimum width=1.75cm] (w1) at (9.0, 1.00) {warp theo \\ $F_{t \to 1}$};
-        \node[blk, fill=orange!15, draw=orange!75!black, minimum width=4.05cm] (bl) at (7.85, -0.35) {Hòa trộn theo mặt nạ $M_t$: \\ $M_t \odot W_0 + (1 - M_t) \odot W_1$};
+        \node[blk, fill=orange!15, draw=orange!75!black, minimum width=4.05cm] (bl) at (7.85, -0.35) {Hòa trộn theo occlusion mask $M_t$: \\ $M_t \odot W_0 + (1 - M_t) \odot W_1$};
 
         \draw[-{Stealth[length=2mm]}, thick] (i0) -- (w0);
         \draw[-{Stealth[length=2mm]}, thick] (i1) -- (w1);
@@ -71,11 +71,11 @@ Từ công thức trên có thể thấy ý nghĩa vật lý của mặt nạ $M
         \draw[-{Stealth[length=2mm]}, thick] (w1.south) -- (w1.south |- bl.north);
     \end{tikzpicture}%
     }
-    \caption{Minh họa phép Backward Warping trên 5 pixel với $dx = +1$ (trái) và sơ đồ warp kết hợp mặt nạ che khuất $M_t$ cho hai khung hình (phải)}
+    \caption{Minh họa Backward Warping trên 5 pixel với $dx = +1$ (trái) và sơ đồ warp kết hợp occlusion mask $M_t$ cho hai khung hình (phải)}
     \label{fig:backward_warp_intuition}
 \end{figure}
 
-Một vấn đề quan trọng khác là ước lượng trường flow khi vật thể dịch chuyển lớn (ví dụ 64 pixel). Ở độ phân giải gốc, bộ lọc tích chập $3 \times 3$ có vùng tiếp nhận quá hẹp để bao quát khoảng cách này. Giải pháp chuẩn là ước lượng từ thô đến tinh (coarse-to-fine, Hình~\ref{fig:coarse_to_fine}): ảnh được thu nhỏ xuống tỷ lệ $1/8$, khi đó dịch chuyển 64 pixel chỉ còn 8 pixel nên mạng ước lượng được hướng chuyển động tổng thể. Qua từng tầng tiếp theo, trường flow được phóng to gấp đôi kích thước kèm nhân đôi độ lớn vector, dùng để biến dạng lại ảnh và mạng chỉ cần dự đoán phần hiệu chỉnh dư (residual).
+Một vấn đề quan trọng khác là ước lượng trường Optical Flow khi vật thể dịch chuyển lớn (ví dụ 64 pixel). Ở độ phân giải gốc, bộ lọc Conv2D $3 \times 3$ có receptive field quá hẹp để bao quát khoảng cách này. Giải pháp chuẩn là ước lượng coarse-to-fine (Hình~\ref{fig:coarse_to_fine}): ảnh được thu nhỏ xuống tỷ lệ $1/8$, khi đó dịch chuyển 64 pixel chỉ còn 8 pixel nên mạng ước lượng được hướng chuyển động tổng thể. Qua từng tầng tiếp theo, trường flow được upsampling gấp đôi kích thước kèm nhân đôi độ lớn vector, dùng để warp lại ảnh và mạng chỉ cần dự đoán phần residual còn dư.
 
 \begin{figure}[H]
     \centering
@@ -110,13 +110,13 @@ Một vấn đề quan trọng khác là ước lượng trường flow khi vậ
             (một pha dịch chuyển 64 pixel ở ảnh gốc chỉ còn 8 pixel ở tỷ lệ $1/8$)};
     \end{tikzpicture}%
     }
-    \caption{Cơ chế ước lượng Optical Flow theo kim tự tháp từ thô đến tinh (coarse-to-fine) giúp bắt chuyển động lớn dễ dàng hơn}
+    \caption{Cơ chế ước lượng Optical Flow theo coarse-to-fine pyramid giúp bắt chuyển động lớn dễ dàng hơn}
     \label{fig:coarse_to_fine}
 \end{figure}
 
-\section{Các hàm mất mát sử dụng trong huấn luyện}
+\section{Các hàm loss sử dụng trong huấn luyện}
 
-Trong VFI, hàm mất mát ảnh hưởng rất rõ tới cảm nhận hình ảnh cuối cùng. Nhóm sử dụng một hàm mất mát tổng hợp tính ở độ chính xác dấu phẩy động 32-bit (float32) gồm bốn thành phần có trọng số linh hoạt:
+Trong VFI, hàm loss ảnh hưởng trực tiếp tới chất lượng hình ảnh đầu ra. Nhóm sử dụng một hàm loss tổng hợp tính ở float32 gồm bốn thành phần có trọng số linh hoạt:
 \begin{equation}
     \mathcal{L}_{\text{total}}(\hat{I}, I) = \lambda_{\text{charb}}\mathcal{L}_{\text{Charb}} + \lambda_{\text{lap}}\mathcal{L}_{\text{Lap}} + \lambda_{\text{perc}}\mathcal{L}_{\text{LPIPS}} + \lambda_{\text{style}}\mathcal{L}_{\text{Style}}.
     \label{eq:composite_loss}
@@ -129,26 +129,26 @@ Thay vì dùng MSE ($L_2$) rất dễ làm nhòe ảnh hoặc $L_1$ bị gãy đ
 \end{equation}
 
 \subsection{Multi-Scale Laplacian Pyramid Loss}
-Nếu chỉ đo sai lệch từng điểm ảnh đơn lẻ, các đường viền mảnh hay chi tiết nhỏ đóng góp rất ít vào tổng loss nên dễ bị mạng bỏ qua. Để giữ độ sắc nét ở nhiều cỡ chi tiết khác nhau, ảnh dự đoán và ảnh chuẩn được tách thành kim tự tháp Laplacian 4 mức bằng bộ lọc Gaussian $5 \times 5$ tách biệt ($[1, 4, 6, 4, 1]/16$):
+Nếu chỉ đo sai lệch từng pixel đơn lẻ, các đường viền mảnh hay chi tiết nhỏ đóng góp rất ít vào tổng loss nên dễ bị mạng bỏ qua. Để giữ độ sắc nét ở nhiều cỡ chi tiết khác nhau, ảnh dự đoán và ảnh chuẩn được tách thành Laplacian pyramid 4 mức bằng bộ lọc Gaussian $5 \times 5$ tách biệt ($[1, 4, 6, 4, 1]/16$):
 \begin{equation}
     \mathcal{L}_{\text{Lap}}(\hat{I}, I) = \frac{1}{L + 1}\sum_{\ell=0}^{L} \left\| \text{Lap}_\ell(\hat{I}) - \text{Lap}_\ell(I) \right\|_1,
 \end{equation}
-trong đó mỗi tầng $\text{Lap}_\ell(I) = G_\ell(I) - \text{Up}(G_{\ell+1}(I))$ lưu phần chi tiết bị mất đi sau một bước làm mờ và thu nhỏ, còn tầng cuối $\text{Lap}_L(I) = G_L(I)$ giữ phần nền tổng thể.
+trong đó mỗi tầng $\text{Lap}_\ell(I) = G_\ell(I) - \text{Up}(G_{\ell+1}(I))$ lưu phần chi tiết bị mất đi sau một bước làm mờ và downsampling, còn tầng cuối $\text{Lap}_L(I) = G_L(I)$ giữ phần nền tổng thể.
 
 \subsection{Perceptual Loss (LPIPS)}
-Để mô hình học cách làm ra khung hình hợp mắt người hơn, nhóm đưa thêm khoảng cách LPIPS [7] tính trên các bản đồ đặc trưng của mạng VGG-16 tiền huấn luyện đã đóng băng trọng số. Toàn bộ bước tính LPIPS luôn giữ ở độ chính xác float32 để tránh nhiễu lượng tử khi huấn luyện với bfloat16:
+Để mô hình học cách sinh khung hình tự nhiên hơn với mắt người, nhóm bổ sung khoảng cách LPIPS [7] tính trên các feature map của mạng VGG-16 pretrained với frozen weights. Toàn bộ bước tính LPIPS luôn giữ ở float32 để tránh quantization noise khi huấn luyện bằng bfloat16:
 \begin{equation}
     \mathcal{L}_{\text{LPIPS}}(\hat{I}, I) = \sum_{\ell} \frac{1}{H_\ell W_\ell} \sum_{h, w} \left\| w_\ell \odot \left(\hat{\phi}^\ell_{h,w}(\hat{I}) - \hat{\phi}^\ell_{h,w}(I)\right) \right\|_2^2.
 \end{equation}
 
 \subsection{VGG-16 Gram-Matrix Style Loss và sự đánh đổi Perception-Distortion}
-Theo kết quả lý thuyết của Blau và Michaeli [8] về sự đánh đổi Perception-Distortion (Perception-Distortion Trade-off), một bộ ước lượng không thể đồng thời đạt cực tiểu sai số điểm ảnh (PSNR) và cực đại độ chân thực thị giác. Khi chuyển động lớn tạo ra độ bất định về vị trí vật thể, các hàm mất mát thiên về $L_1$ hoặc $L_2$ có xu hướng xuất ra ảnh trung bình của nhiều khả năng, dẫn tới hiện tượng làm mờ chi tiết.
+Theo kết quả lý thuyết của Blau và Michaeli [8] về Perception-Distortion Trade-off, một bộ ước lượng không thể đồng thời đạt cực tiểu sai số pixel (PSNR) và cực đại độ chân thực thị giác. Khi chuyển động lớn tạo ra độ bất định về vị trí vật thể, các hàm loss thiên về $L_1$ hoặc $L_2$ có xu hướng xuất ra ảnh trung bình của nhiều khả năng, dẫn tới hiện tượng làm mờ chi tiết.
 
-Dựa trên đề xuất của Gatys [9] và Google FILM [4], nhóm bổ sung hàm VGG-16 Gram-Matrix Style Loss tính trên 3 tầng đặc trưng từ nông đến trung của mạng VGG-16. Với mỗi bản đồ đặc trưng $F_\ell \in \mathbb{R}^{C_\ell \times H_\ell W_\ell}$, ma trận Gram chuẩn hóa biểu diễn tương quan thống kê giữa các kênh đặc trưng:
+Dựa trên đề xuất của Gatys [9] và Google FILM [4], nhóm bổ sung VGG-16 Gram-Matrix Style Loss tính trên 3 tầng đặc trưng từ nông đến trung của mạng VGG-16. Với mỗi feature map $F_\ell \in \mathbb{R}^{C_\ell \times H_\ell W_\ell}$, ma trận Gram chuẩn hóa biểu diễn tương quan thống kê giữa các kênh đặc trưng:
 \begin{equation}
     \mathcal{G}_\ell(F_\ell) = \frac{1}{C_\ell H_\ell W_\ell} F_\ell F_\ell^\top \in \mathbb{R}^{C_\ell \times C_\ell},
 \end{equation}
-và thành phần mất mát phong cách là sai khác $L_1$ trung bình giữa hai ma trận Gram:
+và Style Loss là sai khác $L_1$ trung bình giữa hai ma trận Gram:
 \begin{equation}
     \mathcal{L}_{\text{Style}}(\hat{I}, I) = \frac{1}{3} \sum_{\ell \in \{1, 2, 3\}} \left\| \mathcal{G}_\ell(\phi_\ell(\hat{I})) - \mathcal{G}_\ell(\phi_\ell(I)) \right\|_1.
 \end{equation}

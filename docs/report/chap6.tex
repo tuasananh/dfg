@@ -7,10 +7,10 @@ Trong quá trình triển khai thực nghiệm, bốn sự cố kỹ thuật ch�
 \begin{enumerate}
     \setlength{\itemsep}{1pt}
     \setlength{\parskip}{0pt}
-    \item Lỗi nguồn dữ liệu 30\,FPS: Các lượt huấn luyện thử nghiệm đầu tiên trên cả ba kiến trúc đều dừng PSNR quanh 23\,dB. Kiểm tra từng khung hình giải nén cho thấy dữ liệu đầu vào đã sử dụng nhầm nhánh 30\,FPS dùng cho bài toán khử mờ thay vì luồng 240\,FPS gốc. Sau khi trích xuất trực tiếp từ video 240\,FPS và chuẩn hóa mốc thời gian, PSNR tăng thêm hơn 12\,dB.
-    \item Nhiễu trường Optical Flow khi ghép trực tiếp đặc trưng CNN chưa chuẩn hóa: Ở phiên bản thử nghiệm đầu của IFNet và EMA-VFI, việc nối thẳng đặc trưng CNN thô vào đầu vào khối ước lượng flow làm trường vector chuyển động bị loang và hội tụ kém. Sau khi khôi phục giảm mẫu nội bộ $4\times$ kèm tích chập chuyển vị 2D, tách riêng bộ mã hóa ngữ cảnh khỏi nhánh flow và mở rộng IFNet lên 4 tỷ lệ ($1/8$, $1/4$, $1/2$ và kích thước gốc) cộng dồn ở float32, chất lượng ước lượng chuyển động ổn định rõ rệt.
-    \item Giới hạn 12\,GB VRAM khi tăng kích thước vùng cắt lên $384 \times 384$: Với mạng 3D (FLAVR) và mạng Attention (EMA-VFI), việc tính thêm nhánh VGG cho LPIPS và Style Loss dễ gây tràn bộ nhớ GPU. Nhóm khắc phục bằng tính toán hỗn hợp bfloat16, giảm kích thước batch kèm tích lũy gradient, giới hạn Attention trong cửa sổ $8 \times 8$ ở $H/4$ và $H/8$, đồng thời áp dụng chia ô cosine khi suy luận video trên 1080p.
-    \item Hiện tượng mờ tiền cảnh chuyển động nhanh và rung nền tĩnh trên video thực tế: Hai lỗi trực quan phổ biến là vật thể chạy nhanh bị làm mềm do hàm mất mát thiên về $L_1$ và ký tự trên nền tĩnh bị rung nhẹ theo chuyển động lân cận. Hai vấn đề này được cải thiện tương ứng bằng tinh chỉnh 3 epoch với VGG-16 Gram Style Loss và bộ lọc chống lem nền tĩnh nhận biết bóng đổ.
+    \item Lỗi nguồn dữ liệu 30\,FPS: Các lượt huấn luyện thử nghiệm đầu tiên trên cả ba kiến trúc đều dừng PSNR quanh 23\,dB. Kiểm tra từng khung hình giải nén cho thấy dữ liệu đầu vào đã sử dụng nhầm nhánh 30\,FPS dùng cho bài toán deblurring thay vì luồng 240\,FPS gốc. Sau khi trích xuất trực tiếp từ video 240\,FPS và chuẩn hóa timestamp, PSNR tăng thêm hơn 12\,dB.
+    \item Nhiễu trường Optical Flow khi ghép trực tiếp đặc trưng CNN chưa chuẩn hóa: Ở phiên bản thử nghiệm đầu của IFNet và EMA-VFI, việc nối thẳng đặc trưng CNN thô vào đầu vào khối ước lượng flow làm trường vector chuyển động bị loang và hội tụ kém. Sau khi khôi phục downsampling nội bộ $4\times$ kèm transposed Conv2D, tách riêng Context Encoder khỏi nhánh flow và mở rộng IFNet lên 4 tỷ lệ ($1/8$, $1/4$, $1/2$ và $1/1$) cộng dồn ở float32, chất lượng ước lượng chuyển động ổn định rõ rệt.
+    \item Giới hạn 12\,GB VRAM khi tăng kích thước crop lên $384 \times 384$: Với mạng 3D (FLAVR) và mạng Attention (EMA-VFI), việc tính thêm nhánh VGG cho LPIPS và Style Loss dễ gây tràn bộ nhớ GPU. Nhóm khắc phục bằng mixed precision bfloat16, giảm batch size kèm gradient accumulation, giới hạn Attention trong cửa sổ $8 \times 8$ ở $H/4$ và $H/8$, đồng thời áp dụng Raised-Cosine Spatial Tiling khi inference video trên 1080p.
+    \item Hiện tượng mờ tiền cảnh chuyển động nhanh và rung nền tĩnh trên video thực tế: Hai lỗi trực quan phổ biến là vật thể chạy nhanh bị làm mềm do hàm loss thiên về $L_1$ và ký tự trên nền tĩnh bị rung nhẹ theo chuyển động lân cận. Hai vấn đề này được cải thiện tương ứng bằng fine-tuning 3 epoch với VGG-16 Gram Style Loss và Shadow-Aware Static-Background Anti-Bleed Gate.
 \end{enumerate}
 
 \section{Công cụ và công nghệ đã sử dụng}
@@ -18,23 +18,23 @@ Trong quá trình triển khai thực nghiệm, bốn sự cố kỹ thuật ch�
 \begin{itemize}
     \setlength{\itemsep}{1pt}
     \setlength{\parskip}{0pt}
-    \item Nền tảng học sâu và phần cứng: PyTorch [12] trên Python 3.12, tăng tốc CUDA với độ chính xác hỗn hợp bfloat16 trên GPU NVIDIA GeForce RTX 4080 Laptop (12\,GB VRAM).
-    \item Xử lý video và trực quan hóa: FFmpeg [13] đọc ghi luồng video và làm chậm âm thanh, OpenCV xử lý ảnh và Matplotlib tạo biểu đồ đánh giá độ phân giải cao.
-    \item Giao diện và kiểm thử: Ứng dụng web tương tác bằng Gradio, theo dõi đường cong huấn luyện qua TensorBoard, và bộ kiểm thử tự động kiểm tra hình dạng tensor, công thức số khung hình $4N - 3$ cùng đường ống suy luận video.
+    \item Nền tảng học sâu và phần cứng: PyTorch [12] trên Python 3.12, tăng tốc CUDA với mixed precision bfloat16 trên GPU NVIDIA GeForce RTX 4080 Laptop (12\,GB VRAM).
+    \item Xử lý video và trực quan hóa: FFmpeg [13] đọc ghi video dạng streaming và làm chậm audio, OpenCV xử lý ảnh và Matplotlib tạo biểu đồ đánh giá độ phân giải cao.
+    \item Giao diện và kiểm thử: Ứng dụng web tương tác bằng Gradio, theo dõi đường cong huấn luyện qua TensorBoard, và test suite tự động kiểm tra hình dạng tensor, công thức số khung hình $4N - 3$ cùng pipeline inference video.
 \end{itemize}
 
 \section{Kết luận}
 
-Đề tài Deep Frame Generation đã hoàn thành các mục tiêu đặt ra từ thiết kế mô hình, huấn luyện đánh giá đến xây dựng hệ thống suy luận video hoàn chỉnh:
+Đề tài Deep Frame Generation đã hoàn thành các mục tiêu đặt ra từ thiết kế mô hình, huấn luyện đánh giá đến xây dựng pipeline inference video hoàn chỉnh:
 
 \begin{itemize}
     \setlength{\itemsep}{1pt}
     \setlength{\parskip}{0pt}
-    \item Cài đặt và huấn luyện từ đầu ba trường phái kiến trúc nội suy khung hình 4$\times$ có số tham số tương đương (9.99 đến 11.35 triệu tham số gồm FLAVR, EMA-VFI và IFNet) trên bộ dữ liệu 240\,FPS phân tách theo clip, đặt cạnh mốc đối chiếu tiền huấn luyện Google FILM (34.44 triệu tham số).
-    \item Đánh giá cân bằng trên 20 clip kiểm thử độc lập cho thấy IFNet ($K=4$) đạt cân bằng tốt nhất giữa chất lượng và tốc độ tại 720p HD: PSNR đạt 34.48, 30.04 và 26.40\,dB lần lượt ở Stride 4, 8 và 12 (vượt FILM ở PSNR, SSIM và Temporal Flicker), tốc độ 13.0\,FPS (nhanh gấp 2.4 lần FILM và 1.7 lần FLAVR) với 2.69\,GB VRAM. Thí nghiệm so sánh $K=2$ và $K=4$ trên IFNet chỉ ra hai khung hình biên ngoài chỉ tăng 3.6\% tham số nhưng cải thiện +1.41\,dB ở Stride 8, giúp IFNet vượt lên trên FILM.
-    \item Thí nghiệm tinh chỉnh 3 epoch với VGG-16 Gram-Matrix Style Loss cải thiện rõ độ sắc nét ở vật thể chuyển động nhanh và giảm LPIPS ở Stride 8, 12 trong khi vẫn duy trì PSNR cao hơn FILM ở Stride 4 và 8.
-    \item Phép kiểm thử ngoài miền trên video tự quay giải Rubik 120\,FPS gốc (hạ 75\% khung hình xuống 30\,FPS rồi nội suy ngược 405 khung hình) ghi nhận bộ lọc chống lem nền tĩnh giúp IFNet ($K=4$) tăng +0.57\,dB PSNR (32.52 lên 33.09\,dB), giảm 0.0084 LPIPS và đạt SSIM cao nhất trong cả 7 cấu hình (0.9083).
-    \item Xây dựng đường ống xử lý video theo luồng, bộ lọc chống lem nền tĩnh, cơ chế phát hiện chuyển cảnh và giao diện web tương tác phục vụ trình diễn trực tiếp.
+    \item Cài đặt và huấn luyện từ đầu ba trường phái kiến trúc nội suy khung hình 4$\times$ có số tham số tương đương (9.99 đến 11.35 triệu tham số gồm FLAVR, EMA-VFI và IFNet) trên bộ dữ liệu 240\,FPS phân tách theo clip, đặt cạnh mốc đối chiếu pretrained Google FILM (34.44 triệu tham số).
+    \item Đánh giá cân bằng trên 20 clip test độc lập cho thấy IFNet ($K=4$) đạt cân bằng tốt nhất giữa chất lượng và tốc độ tại 720p HD: PSNR đạt 34.48, 30.04 và 26.40\,dB lần lượt ở Stride 4, 8 và 12 (vượt FILM ở PSNR, SSIM và Temporal Flicker), tốc độ 13.0\,FPS (nhanh gấp 2.4 lần FILM và 1.7 lần FLAVR) với 2.69\,GB VRAM. Thí nghiệm so sánh $K=2$ và $K=4$ trên IFNet chỉ ra hai khung hình biên ngoài chỉ tăng 3.6\% tham số nhưng cải thiện +1.41\,dB ở Stride 8, giúp IFNet vượt lên trên FILM.
+    \item Thí nghiệm fine-tuning 3 epoch với VGG-16 Gram-Matrix Style Loss cải thiện rõ độ sắc nét ở vật thể chuyển động nhanh và giảm LPIPS ở Stride 8, 12 trong khi vẫn duy trì PSNR cao hơn FILM ở Stride 4 và 8.
+    \item Phép kiểm thử out-of-domain trên video tự quay giải Rubik 120\,FPS gốc (hạ 75\% khung hình xuống 30\,FPS rồi nội suy ngược 405 khung hình) ghi nhận Static-Background Anti-Bleed Gate giúp IFNet ($K=4$) tăng +0.57\,dB PSNR (32.52 lên 33.09\,dB), giảm 0.0084 LPIPS và đạt SSIM cao nhất trong cả 7 cấu hình (0.9083).
+    \item Xây dựng pipeline xử lý video dạng streaming, Static-Background Anti-Bleed Gate, Scene-Cut Guard và giao diện web tương tác phục vụ trình diễn trực tiếp.
 \end{itemize}
 
 \section{Hướng phát triển tiếp theo}
@@ -44,8 +44,8 @@ Hệ thống có thể tiếp tục mở rộng theo bốn hướng sau:
 \begin{enumerate}
     \setlength{\itemsep}{1pt}
     \setlength{\parskip}{0pt}
-    \item Tiền huấn luyện trên tập dữ liệu đa dạng kết hợp Style Loss: Huấn luyện bước đầu trên Vimeo-90K [6] (hơn 51 nghìn cảnh đa dạng) sau đó tinh chỉnh đa bước trên Adobe240 với VGG Gram Style Loss nhằm thu hẹp khoảng cách LPIPS và tổng quát hóa ngoài miền so với FILM.
-    \item Mở rộng kim tự tháp Optical Flow của IFNet lên 5 mức: Bổ sung thêm tỷ lệ đầu vào $1/16$ (kết hợp giảm mẫu nội bộ $4\times$ trong khối ước lượng flow để đạt độ sâu tương đương $H/64$) nhằm cải thiện khả năng theo dõi chuyển động trên 60 pixel ở video Full-HD và 4K.
-    \item Tối ưu hóa tốc độ suy luận thời gian thực (trên 30\,FPS ở 720p và 1080p): Chuyển đổi mô hình IFNet sang đồ thị tối ưu và chạy tăng tốc bằng NVIDIA TensorRT ở độ chính xác fp16.
-    \item Nâng cấp bộ phát hiện chuyển cảnh bằng mô hình phân loại nhẹ: Thay ngưỡng cố định MAD kết hợp EMD bằng một mạng phân loại nhỏ nhằm phát hiện ổn định các vết cắt cảnh có độ sáng tương đồng cũng như chuyển cảnh mờ dần (fade và dissolve).
+    \item Pretraining trên tập dữ liệu đa dạng kết hợp Style Loss: Huấn luyện bước đầu trên Vimeo-90K [6] (hơn 51 nghìn cảnh đa dạng) sau đó fine-tune Multi-Stride trên Adobe240 với VGG Gram Style Loss nhằm thu hẹp khoảng cách LPIPS và khả năng tổng quát hóa out-of-domain so với FILM.
+    \item Mở rộng Optical Flow pyramid của IFNet lên 5 mức: Bổ sung thêm tỷ lệ đầu vào $1/16$ (kết hợp downsampling nội bộ $4\times$ trong flow block để đạt độ sâu tương đương $H/64$) nhằm cải thiện khả năng theo dõi chuyển động trên 60 pixel ở video Full-HD và 4K.
+    \item Tối ưu hóa tốc độ inference real-time (trên 30\,FPS ở 720p và 1080p): Chuyển đổi mô hình IFNet sang đồ thị tối ưu và tăng tốc bằng NVIDIA TensorRT ở fp16.
+    \item Nâng cấp Scene-Cut Guard bằng mô hình phân loại nhẹ: Thay ngưỡng cố định MAD kết hợp EMD bằng một classifier nhỏ nhằm phát hiện ổn định các vết cắt cảnh có độ sáng tương đồng cũng như chuyển cảnh fade và dissolve.
 \end{enumerate}
