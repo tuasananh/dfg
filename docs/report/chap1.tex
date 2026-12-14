@@ -4,7 +4,7 @@
 
 Khi quay phim bằng điện thoại hay camera hành trình thông thường, video thường chỉ đạt 30 hoặc 60 khung hình mỗi giây (FPS). Nếu muốn làm hiệu ứng quay chậm 4 lần (4$\times$ slow-motion) cho mượt mà thì phải quay trực tiếp ở 120 hoặc 240\,FPS, nhưng chế độ này lại kén sáng, tốn bộ nhớ và nhiều thiết bị không hỗ trợ tốt ở độ phân giải cao. Vì vậy, thay vì phụ thuộc hoàn toàn vào phần cứng camera, bài toán Video Frame Interpolation (VFI) hướng tới việc dùng mạng học sâu để tự sinh thêm các khung hình ở giữa hai khung hình gốc liên tiếp.
 
-Nghe qua thì bài toán nội suy khung hình có vẻ đơn giản, nhiều người thậm chí nghĩ chỉ cần lấy trung bình hai khung hình liền kề $(I_0 + I_1)/2$ là ra khung hình ở giữa. Nhưng thực tế phép cộng trung bình không tạo ra chuyển động mà chỉ tạo ra hai bóng mờ chồng lên nhau (Hình~\ref{fig:averaging_ghosts}). Để sinh đúng 3 khung hình mới tại các thời điểm $t = 0.25, 0.50, 0.75$ nằm giữa $I_0$ và $I_1$ cho hiệu ứng 4$\times$ slow-motion, mô hình phải thực sự hiểu vật thể đang nằm ở đâu và đi về hướng nào. Có bốn khó khăn chính mà nhóm gặp trực tiếp trong suốt quá trình làm bài:
+Bài toán nội suy khung hình thường bị hiểu nhầm là chỉ cần lấy trung bình tuyến tính hai khung hình kề nhau $(I_0 + I_1)/2$. Trên thực tế, phép cộng trung bình không mô hình hóa được sự dịch chuyển của vật thể mà chỉ tạo ra hai ảnh bóng mờ chồng lên nhau (Hình~\ref{fig:averaging_ghosts}). Để sinh 3 khung hình trung gian tại các thời điểm $t = 0.25, 0.50, 0.75$ nằm giữa $I_0$ và $I_1$ cho hiệu ứng 4$\times$ slow-motion, mô hình cần ước lượng chính xác vị trí và quỹ đạo chuyển động của từng vùng ảnh. Quá trình nghiên cứu và thực nghiệm đặt ra các thách thức kỹ thuật sau:
 
 \begin{figure}[H]
     \centering
@@ -38,13 +38,13 @@ Nghe qua thì bài toán nội suy khung hình có vẻ đơn giản, nhiều ng
 \end{figure}
 
 \begin{itemize}
-    \item Chuyển động nhanh và không đều: Ở video 20 hay 30\,FPS, một người đi xe đạp hay một chiếc xe chạy ngang khung hình có thể dịch chuyển tới 40 đến 80 pixel chỉ trong một bước khung hình. Nếu chỉ nhìn 2 khung hình $I_0$ và $I_1$, mô hình buộc phải đoán vật thể đi thẳng đều, nhưng ngoài đời vật thể thường tăng tốc, giảm tốc hoặc rẽ cong.
-    \item Vùng bị che khuất và vùng mới lộ ra (occlusion và disocclusion): Khi vật thể di chuyển, phần nền phía trước nó bị che mất còn phần nền phía sau mới hiện ra. Nếu mô hình chỉ ghép ảnh thô sơ mà không biết pixel nào bị che ở khung hình nào, ảnh sinh ra sẽ bị bóng ma (ghosting) hoặc rách viền rất khó chịu.
-    \item Ảnh có chỉ số PSNR cao nhưng nhìn bằng mắt vẫn mờ: Khi mô hình không chắc chắn một chi tiết nhỏ nằm lệch trái hay lệch phải vài pixel, các hàm mất mát phổ biến như $L_1$ hay Charbonnier có xu hướng lấy trung bình cả hai khả năng. Cách làm này giúp giữ điểm PSNR đẹp nhưng lại làm mờ hẳn khuôn mặt, tay lái hay nếp gấp quần áo.
-    \item Giới hạn phần cứng 12\,GB VRAM và các lỗi khi chạy trên video thật: Toàn bộ quá trình huấn luyện và chạy thử của nhóm đều nằm trên một chiếc laptop gắn GPU NVIDIA RTX 4080 bản 12\,GB VRAM. Ở độ phân giải 720p hay 1080p, nhiều ý tưởng nghe rất hay trên giấy (như Global Self-Attention trên toàn ảnh) sẽ tràn bộ nhớ ngay lập tức. Chưa kể khi đem mô hình chạy thử trên video quay ngoài đời thật, nhiều vấn đề phát sinh như chuyển cảnh đột ngột (hard scene cut) hay nền tĩnh bị rung nhẹ theo vật thể chuyển động gần đó.
+    \item Chuyển động nhanh và phi tuyến: Ở video 20 hoặc 30\,FPS, vật thể chuyển động ngang khung hình như người đi xe đạp hay ô tô có thể dịch chuyển 40 đến 80 pixel chỉ trong một bước thời gian. Nếu chỉ quan sát hai khung hình $I_0$ và $I_1$, mô hình buộc phải giả định chuyển động thẳng đều, trong khi thực tế vật thể thường tăng tốc, giảm tốc hoặc rẽ cong.
+    \item Vùng bị che khuất và vùng mới lộ ra (occlusion và disocclusion): Khi vật thể di chuyển, phần nền phía trước bị che khuất trong khi phần nền phía sau mới xuất hiện. Việc ghép ảnh mà không xác định đúng điểm ảnh nào bị che ở khung hình nào sẽ gây ra hiện tượng bóng ma (ghosting) hoặc rách viền.
+    \item Chênh lệch giữa chỉ số PSNR và độ sắc nét thị giác: Khi vị trí của chi tiết nhỏ có độ bất định vài pixel, các hàm mất mát phổ biến như $L_1$ hoặc Charbonnier có xu hướng xuất ra giá trị trung bình của nhiều khả năng. Cách ước lượng này giữ PSNR cao nhưng làm mờ các chi tiết như khuôn mặt, tay lái hoặc nếp gấp quần áo.
+    \item Ràng buộc bộ nhớ 12\,GB VRAM và lỗi khi suy luận trên video thực tế: Toàn bộ quá trình huấn luyện và đánh giá được thực hiện trên GPU NVIDIA RTX 4080 Laptop 12\,GB VRAM. Ở độ phân giải 720p hoặc 1080p, các cơ chế có độ phức tạp bậc hai như Global Self-Attention trên toàn ảnh gây tràn bộ nhớ ngay lập tức. Khi chạy trên video quay ngoài thực tế, hệ thống còn phải xử lý các tình huống như chuyển cảnh đột ngột (hard scene cut) và hiện tượng nền tĩnh bị rung nhẹ quanh vật thể chuyển động.
 \end{itemize}
 
-Từ những vấn đề thực tế đó, nhóm xây dựng dự án Deep Frame Generation. Mục tiêu của nhóm không phải là tải sẵn một mô hình có sẵn trên mạng về chạy demo, mà là tự thiết kế, huấn luyện từ đầu và so sánh công bằng ba hướng tiếp cận khác nhau của VFI trên cùng một phần cứng, rồi hoàn thiện thành một quy trình xử lý video chạy được thực tế.
+Xuất phát từ các yêu cầu trên, đề tài Deep Frame Generation tập trung tự thiết kế, huấn luyện từ đầu và đối sánh công bằng ba trường phái kiến trúc VFI trên cùng một tập dữ liệu và phần cứng, sau đó xây dựng hoàn chỉnh đường ống suy luận video thực tế.
 
 \section{Phát biểu bài toán}
 
@@ -93,18 +93,17 @@ Từ những vấn đề thực tế đó, nhóm xây dựng dự án Deep Frame
     \label{fig:temporal_contract}
 \end{figure}
 
-\subsection{Phạm vi và yêu cầu chung của nghiên cứu}
+\subsection{Phạm vi và yêu cầu thiết kế}
 
-Để cuộc so sánh giữa các kiến trúc thực sự có ý nghĩa, nhóm đặt ra ba yêu cầu xuyên suốt: giữ kích thước các mô hình tự huấn luyện ngang nhau quanh mốc 10 triệu tham số trên cùng một GPU 12\,GB; phân tách dữ liệu rạch ròi theo từng đoạn video để tuyệt đối không lọt cảnh kiểm thử vào tập huấn luyện; và đảm bảo hệ thống xử lý được video thực tế ở mọi độ phân giải mà không tràn bộ nhớ. Các giải pháp kỹ thuật chi tiết cho từng yêu cầu này sẽ được trình bày cụ thể trong Chương 3 và Chương 4.
+Nhằm bảo đảm tính công bằng khi so sánh các kiến trúc, nghiên cứu đặt ra ba ràng buộc chung: duy trì quy mô các mô hình tự huấn luyện tương đương nhau quanh mức 10 đến 11.5 triệu tham số trên cùng GPU 12\,GB; phân tách dữ liệu chặt chẽ theo từng đoạn video gốc để tránh rò rỉ dữ liệu giữa các tập; và thiết kế đường ống suy luận xử lý được video độ phân giải cao với bộ nhớ ổn định.
 
-\section{Mục tiêu và những gì nhóm đã làm được}
+\section{Mục tiêu và nội dung thực hiện}
 
-Nhìn tổng thể, quá trình làm bài tập lớn của nhóm xoay quanh bốn nội dung chính:
+Đề tài tập trung vào các nội dung chính sau:
 
-Thứ nhất, nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba trường phái khác nhau của VFI trên bộ dữ liệu thực 240\,FPS là Adobe240: một mô hình tích chập 3D không dùng luồng quang học (FLAVR), một mô hình ước lượng Optical Flow đa tỉ lệ kết hợp Backward Warping (IFNet), và một mô hình lai giữa CNN với Transformer chú ý theo cửa sổ (EMA-VFI). Ngoài ra, nhóm còn đưa thêm mô hình pretrained nổi tiếng của Google là FILM (34.44 triệu tham số) làm thước đo đối chiếu bên ngoài.
-
-Thứ hai, trong quá trình thử nghiệm, nhóm không dừng lại ở lần chạy đầu tiên mà liên tục tìm nguyên nhân lỗi và cải tiến. Từ việc phát hiện dữ liệu giải nén ban đầu bị đọc nhầm bản 30\,FPS, chuyển sang huấn luyện đa bước thời gian (Multi-Stride Training với các bước nhảy 4, 8, 12 và 16), sửa lại nhánh ước lượng chuyển động của IFNet và EMA-VFI, cho tới lúc xem trực tiếp video demo thấy người đi xe đạp bị mờ hơn FILM rồi quyết định chạy thêm thí nghiệm tinh chỉnh với VGG-16 Gram Style Loss để kiểm chứng nguyên nhân.
-
-Thứ ba, nhóm xây dựng quy trình đánh giá cân bằng trên đủ 20 clip kiểm thử chưa từng thấy ở cả 3 mức độ chuyển động khó dần (Stride 4, 8 và 12), đo đồng thời chất lượng ảnh (PSNR, SSIM, LPIPS, Temporal Flicker) lẫn tốc độ thực tế ở độ phân giải 720p HD (GMACs, độ trễ, tốc độ xuất 4$\times$ FPS và đỉnh VRAM).
-
-Cuối cùng, nhóm hoàn thiện đường ống xử lý video thực tế kèm giao diện web tương tác, hỗ trợ xuất video 4$\times$ kèm làm chậm âm thanh, xem trực tiếp bản đồ chuyển động HSV Optical Flow, tự động xử lý cắt cảnh đột ngột (Scene-Cut Guard) và chống rung nền tĩnh (Static-Background Anti-Bleed Gate).
+\begin{itemize}
+    \item Cài đặt và huấn luyện từ đầu ba kiến trúc đại diện cho ba hướng tiếp cận chính của bài toán VFI trên bộ dữ liệu 240\,FPS Adobe240: mạng tích chập 3D không dùng dòng quang học (FLAVR), mạng ước lượng Optical Flow đa tỷ lệ kết hợp Backward Warping (IFNet) và mạng lai CNN với Transformer chú ý theo cửa sổ (EMA-VFI). Bên cạnh đó, mô hình tiền huấn luyện Google FILM (34.44 triệu tham số) được tích hợp làm mốc đối chiếu bên ngoài.
+    \item Thực hiện quy trình tinh chỉnh và gỡ lỗi theo từng giai đoạn: khắc phục lỗi nguồn dữ liệu 30\,FPS ban đầu sang luồng 240\,FPS gốc, áp dụng huấn luyện đa bước thời gian (Multi-Stride Training với các bước nhảy 4, 8, 12 và 16), tách nhánh ước lượng chuyển động cho IFNet và EMA-VFI, đồng thời chạy thí nghiệm kiểm chứng hàm mất mát VGG-16 Gram Style Loss và kích thước cửa sổ ngữ cảnh $K=2$ so với $K=4$.
+    \item Thiết lập quy trình đánh giá cân bằng trên đủ 20 clip kiểm thử độc lập ở ba mức chuyển động (Stride 4, 8 và 12) bằng các độ đo PSNR, SSIM, LPIPS và Temporal Flicker, đi kèm đo hiệu năng phần cứng tại độ phân giải 720p HD (GMACs, độ trễ, tốc độ xuất 4$\times$ FPS và đỉnh VRAM) và kiểm thử ngoài miền dữ liệu trên video tự quay 120\,FPS.
+    \item Xây dựng đường ống xử lý video thực tế theo luồng kèm giao diện web tương tác, hỗ trợ làm chậm âm thanh 0.25$\times$, trực quan hóa trường chuyển động HSV Optical Flow, phát hiện cắt cảnh đột ngột (Scene-Cut Guard) và giảm rung nền tĩnh (Static-Background Anti-Bleed Gate).
+\end{itemize}

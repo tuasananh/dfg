@@ -2,19 +2,19 @@
 
 \section{Các hướng tiếp cận chính trong bài toán VFI}
 
-Nếu nhìn vào các nghiên cứu học sâu cho bài toán nội suy khung hình trong vài năm trở lại đây, có thể gom chúng về bốn nhóm chính tùy theo cách mô hình xử lý chuyển động giữa hai khung hình:
+Các nghiên cứu học sâu gần đây cho bài toán nội suy khung hình có thể chia thành bốn hướng tiếp cận chính dựa trên cách mô hình hóa chuyển động giữa hai khung hình:
 
-Nhóm thứ nhất là hướng không dùng Optical Flow, tiêu biểu là AdaConv, SepConv và FLAVR [1]. Ý tưởng của nhóm này khá trực diện: cứ xếp chồng các khung hình liên tiếp lại với nhau thành một khối 3 chiều rồi dùng mạng tích chập 3D hoặc tích chập tách biệt không gian và thời gian $(2+1)\text{D}$ để dự đoán thẳng khung hình ở giữa. Cách này gọn gàng, chạy một lượt là ra luôn cả 3 khung hình, nhưng có một điểm yếu chí mạng là khả năng theo dõi chuyển động bị bó hẹp trong vùng tiếp nhận (receptive field) của bộ lọc tích chập. Khi vật thể chạy quá xa trong một khung hình, bộ lọc không với tới được và ảnh bắt đầu bị bóng ma.
+Hướng không sử dụng Optical Flow (tiêu biểu là SepConv [11] và FLAVR [1]) xếp chồng các khung hình liên tiếp thành một khối không gian và thời gian 3 chiều rồi áp dụng tích chập 3D hoặc tích chập tách biệt $(2+1)\text{D}$ để dự đoán trực tiếp các khung hình trung gian. Ưu điểm của hướng này là kiến trúc đơn giản và có thể sinh đồng thời cả 3 khung hình trong một lượt suy luận. Tuy nhiên, khả năng theo dõi dịch chuyển bị giới hạn bởi vùng tiếp nhận (receptive field) của bộ lọc tích chập; khi vật thể di chuyển vượt quá phạm vi này, ảnh sinh ra dễ xuất hiện bóng ma.
 
-Nhóm thứ hai là hướng ước lượng Optical Flow tường minh rồi biến dạng ảnh, tiêu biểu là họ mô hình RIFE / IFNet [2]. Thay vì bắt mạng tự vẽ lại toàn bộ pixel từ đầu, mô hình cố gắng đoán xem mỗi điểm ảnh ở thời điểm $t$ được dời từ tọa độ nào trên ảnh $I_0$ và $I_1$ (tức là hai trường vector $F_{t \to 0}$ và $F_{t \to 1}$). Sau đó, mô hình kéo trực tiếp pixel từ hai ảnh gốc về vị trí mới bằng phép Backward Warping, trộn chúng lại theo một mặt nạ che khuất (occlusion mask) $M_t$ rồi cho qua một mạng tinh chỉnh U-Net nhỏ để sửa các lỗi ở viền. Nhờ mượn trực tiếp pixel sắc nét từ ảnh gốc, hướng này thường cho độ nét và tốc độ rất tốt.
+Hướng ước lượng Optical Flow tường minh kết hợp biến dạng ảnh (tiêu biểu là RIFE / IFNet [2]) dự đoán trực tiếp hai trường vector dịch chuyển $F_{t \to 0}$ và $F_{t \to 1}$ cho mỗi điểm ảnh ở thời điểm $t$, kéo điểm ảnh từ hai khung hình gốc về vị trí mới bằng phép Backward Warping, trộn theo mặt nạ che khuất (occlusion mask) $M_t$ và đi qua một mạng U-Net tinh chỉnh để sửa lỗi vùng biên. Do tái sử dụng trực tiếp điểm ảnh từ khung hình gốc, phương pháp này thường cho độ sắc nét và hiệu quả tính toán cao.
 
-Nhóm thứ ba là hướng lai giữa CNN và Vision Transformer, tiêu biểu là EMA-VFI [3]. Mục tiêu của nhóm này là dùng cơ chế Cross-Frame Attention để hai khung hình trao đổi thông tin trực tiếp với nhau, vừa bắt chuyển động vừa giữ đặc trưng bề mặt vật thể. Tuy nhiên, nếu tính Attention giữa mọi cặp pixel trên ảnh HD thì bộ nhớ và thời gian tính toán tăng theo bình phương số pixel $O((HW)^2)$, hoàn toàn bất khả thi trên GPU cá nhân. Do đó EMA-VFI chỉ tính Attention trong các ô vuông nhỏ $8 \times 8$ và dịch chuyển ô (shifted windows) ở những tầng đặc trưng đã giảm kích thước xuống $H/4$ và $H/8$.
+Hướng lai giữa CNN và Vision Transformer (tiêu biểu là EMA-VFI [3]) sử dụng cơ chế Cross-Frame Attention nhằm trích xuất đồng thời thông tin chuyển động và đặc trưng bề mặt giữa các khung hình. Vì tính toán Attention giữa mọi cặp pixel trên ảnh HD có độ phức tạp bậc hai $O((HW)^2)$ và vượt quá bộ nhớ GPU cá nhân, EMA-VFI giới hạn Attention trong các cửa sổ cục bộ kích thước $8 \times 8$ kết hợp dịch chuyển cửa sổ (shifted windows) tại các tầng đặc trưng giảm mẫu $H/4$ và $H/8$.
 
-Nhóm thứ tư chuyên trị các chuyển động cực lớn, tiêu biểu là Google FILM (Frame Interpolation for Large Motion) [4]. FILM dùng chung một bộ trích xuất đặc trưng trên kim tự tháp rất sâu gồm 7 mức (thu nhỏ ảnh xuống tận $H/64$). Ở tỷ lệ nhỏ như vậy, một bước nhảy 64 pixel trên ảnh gốc chỉ còn là 1 pixel nên mạng vẫn bắt được dễ dàng. Khi cần tạo 4$\times$ slow-motion, FILM không dự đoán trực tiếp $t=0.25$ hay $0.75$ mà chỉ làm đúng một việc là chia đôi ở $t=0.5$ theo kiểu đệ quy. Ngoài ra, phiên bản công bố của FILM được huấn luyện với hàm mất mát VGG Gram Style Loss trên bộ dữ liệu khổng lồ Vimeo-90K nên cho độ sắc nét rất ấn tượng.
+Hướng chuyên xử lý chuyển động lớn (tiêu biểu là Google FILM [4]) áp dụng bộ trích xuất đặc trưng dùng chung trọng số trên kim tự tháp 7 mức giảm độ phân giải tới $H/64$. Ở tỷ lệ này, dịch chuyển 64 pixel trên ảnh gốc thu gọn còn 1 pixel, giúp mạng dễ dàng tìm điểm tương ứng. Khi tạo video 4$\times$ slow-motion, FILM nội suy đệ quy tại điểm giữa $t=0.5$ thay vì dự đoán trực tiếp $t=0.25$ hoặc $0.75$. Phiên bản công bố của FILM được huấn luyện với VGG Gram Style Loss trên bộ dữ liệu Vimeo-90K [6], do đó đạt độ sắc nét thị giác cao.
 
 \section{Phép biến dạng ảnh ngược (Backward Warping)}
 
-Trong IFNet và EMA-VFI, bước quan trọng nhất nối giữa ước lượng chuyển động và sinh ảnh là phép Backward Warping. Sở dĩ người ta chuộng biến dạng ngược hơn biến dạng xuôi (forward splatting) là vì phép biến dạng ngược luôn điền đầy mọi pixel trên ảnh đích mà không để lại lỗ trống, đồng thời có đạo hàm rõ ràng để lan truyền ngược khi huấn luyện.
+Trong IFNet và EMA-VFI, bước kết nối giữa ước lượng chuyển động và tổng hợp ảnh là phép Backward Warping. So với biến dạng xuôi (forward splatting), biến dạng ngược luôn điền đầy mọi điểm ảnh trên ảnh đích mà không tạo lỗ trống, đồng thời khả vi theo tọa độ để lan truyền ngược trong quá trình huấn luyện.
 
 Giả sử tại tọa độ $(x, y)$ trên khung hình cần sinh ở thời điểm $t$, trường dòng quang học $F_{t \to s}(x, y) = (\Delta x, \Delta y) \in \mathbb{R}^{2 \times H \times W}$ cho biết phải dịch đi một đoạn $(\Delta x, \Delta y)$ pixel để tìm điểm tương ứng trên ảnh nguồn $I_s$:
 \begin{equation}
@@ -32,7 +32,7 @@ Sau khi có hai phiên bản ảnh đã kéo về thời điểm $t$ là $\tilde
 \begin{equation}
     \hat{I}_t^{\text{merged}} = M_t \odot \tilde{I}_{0 \to t} + (1 - M_t) \odot \tilde{I}_{1 \to t}.
 \end{equation}
-Nhìn vào công thức có thể thấy ngay ý nghĩa vật lý của $M_t$: ở vùng nào xuất hiện ở $I_0$ nhưng sang $I_1$ bị vật thể che khuất mất, mạng chỉ cần học cách đẩy $M_t \approx 1$ để lấy trọn pixel từ $\tilde{I}_{0 \to t}$, và làm ngược lại với vùng mới lộ ra ở $I_1$. Hình~\ref{fig:backward_warp_intuition} minh họa cách hoạt động của phép kéo ngược này trên một hàng 5 pixel đơn giản với dịch chuyển $dx = +1$: mỗi ô trên ảnh đích hỏi ngược về ảnh nguồn xem nó lấy màu từ đâu (ô ngoài cùng bên phải không có hàng xóm nữa thì lấy lặp biên).
+Từ công thức trên có thể thấy ý nghĩa vật lý của mặt nạ $M_t$: với vùng xuất hiện ở $I_0$ nhưng bị che khuất ở $I_1$, mạng học cách đẩy $M_t \approx 1$ để lấy điểm ảnh từ $\tilde{I}_{0 \to t}$, và ngược lại với vùng mới lộ ra ở $I_1$. Hình~\ref{fig:backward_warp_intuition} minh họa phép kéo ngược trên một hàng 5 pixel với dịch chuyển $dx = +1$: mỗi ô trên ảnh đích tra ngược về ảnh nguồn để lấy giá trị màu, còn ô ngoài cùng bên phải áp dụng kẹp biên.
 
 \begin{figure}[H]
     \centering
@@ -75,7 +75,7 @@ Nhìn vào công thức có thể thấy ngay ý nghĩa vật lý của $M_t$: �
     \label{fig:backward_warp_intuition}
 \end{figure}
 
-Một điểm mấu chốt nữa là cách tìm ra trường flow khi vật thể di chuyển rất xa (ví dụ nhảy 64 pixel). Nếu đứng ngay ở ảnh gốc độ phân giải đầy đủ mà tìm, một bộ lọc $3 \times 3$ rất khó nhìn xa tới 64 pixel. Cách giải quyết chuẩn của các mô hình hiện đại là ước lượng từ thô đến tinh (coarse-to-fine, Hình~\ref{fig:coarse_to_fine}): thu nhỏ ảnh xuống còn $1/8$ kích thước trước, khi đó khoảng nhảy 64 pixel chỉ còn là 8 pixel nên mạng đoán hướng chuyển động tổng thể rất dễ. Sau đó qua từng nấc, bản đồ flow được phóng to gấp đôi kích thước đồng thời nhân đôi độ dài mọi mũi tên, dùng nó warp lại ảnh rồi mạng chỉ cần học phần sai số nhỏ còn sót lại (residual).
+Một vấn đề quan trọng khác là ước lượng trường flow khi vật thể dịch chuyển lớn (ví dụ 64 pixel). Ở độ phân giải gốc, bộ lọc tích chập $3 \times 3$ có vùng tiếp nhận quá hẹp để bao quát khoảng cách này. Giải pháp chuẩn là ước lượng từ thô đến tinh (coarse-to-fine, Hình~\ref{fig:coarse_to_fine}): ảnh được thu nhỏ xuống tỷ lệ $1/8$, khi đó dịch chuyển 64 pixel chỉ còn 8 pixel nên mạng ước lượng được hướng chuyển động tổng thể. Qua từng tầng tiếp theo, trường flow được phóng to gấp đôi kích thước kèm nhân đôi độ lớn vector, dùng để biến dạng lại ảnh và mạng chỉ cần dự đoán phần hiệu chỉnh dư (residual).
 
 \begin{figure}[H]
     \centering
@@ -141,22 +141,22 @@ trong đó mỗi tầng $\text{Lap}_\ell(I) = G_\ell(I) - \text{Up}(G_{\ell+1}(I
     \mathcal{L}_{\text{LPIPS}}(\hat{I}, I) = \sum_{\ell} \frac{1}{H_\ell W_\ell} \sum_{h, w} \left\| w_\ell \odot \left(\hat{\phi}^\ell_{h,w}(\hat{I}) - \hat{\phi}^\ell_{h,w}(I)\right) \right\|_2^2.
 \end{equation}
 
-\subsection{VGG-16 Gram-Matrix Style Loss và sự đánh đổi giữa PSNR với độ sắc nét}
-Một kết quả lý thuyết rất đáng chú ý của Blau và Michaeli [8] gọi là Perception-Distortion Trade-off chỉ ra rằng: không thể tối ưu đồng thời sai số pixel (PSNR) và độ chân thực thị giác tới mức cực đại cùng một lúc. Khi chuyển động lớn làm vị trí thực của vật thể có độ bất định, bất kỳ hàm mất mát nào thiên về $L_1$ hay $L_2$ cũng sẽ ép mô hình xuất ra ảnh trung bình cho an toàn, và kết quả là ảnh bị mềm hoặc mờ.
+\subsection{VGG-16 Gram-Matrix Style Loss và sự đánh đổi Perception-Distortion}
+Theo kết quả lý thuyết của Blau và Michaeli [8] về sự đánh đổi Perception-Distortion (Perception-Distortion Trade-off), một bộ ước lượng không thể đồng thời đạt cực tiểu sai số điểm ảnh (PSNR) và cực đại độ chân thực thị giác. Khi chuyển động lớn tạo ra độ bất định về vị trí vật thể, các hàm mất mát thiên về $L_1$ hoặc $L_2$ có xu hướng xuất ra ảnh trung bình của nhiều khả năng, dẫn tới hiện tượng làm mờ chi tiết.
 
-Tham khảo ý tưởng từ Gatys [9] và Google FILM [4], nhóm tích hợp thêm VGG-16 Gram-Matrix Style Loss trích xuất qua 3 tầng đặc trưng nông đến trung của mạng VGG-16. Với mỗi bản đồ đặc trưng $F_\ell \in \mathbb{R}^{C_\ell \times H_\ell W_\ell}$, ma trận Gram chuẩn hóa thể hiện tương quan thống kê giữa các kênh đặc trưng:
+Dựa trên đề xuất của Gatys [9] và Google FILM [4], nhóm bổ sung hàm VGG-16 Gram-Matrix Style Loss tính trên 3 tầng đặc trưng từ nông đến trung của mạng VGG-16. Với mỗi bản đồ đặc trưng $F_\ell \in \mathbb{R}^{C_\ell \times H_\ell W_\ell}$, ma trận Gram chuẩn hóa biểu diễn tương quan thống kê giữa các kênh đặc trưng:
 \begin{equation}
     \mathcal{G}_\ell(F_\ell) = \frac{1}{C_\ell H_\ell W_\ell} F_\ell F_\ell^\top \in \mathbb{R}^{C_\ell \times C_\ell},
 \end{equation}
-và phần mất mát phong cách là sai khác $L_1$ trung bình giữa hai ma trận Gram:
+và thành phần mất mát phong cách là sai khác $L_1$ trung bình giữa hai ma trận Gram:
 \begin{equation}
     \mathcal{L}_{\text{Style}}(\hat{I}, I) = \frac{1}{3} \sum_{\ell \in \{1, 2, 3\}} \left\| \mathcal{G}_\ell(\phi_\ell(\hat{I})) - \mathcal{G}_\ell(\phi_\ell(I)) \right\|_1.
 \end{equation}
-Vì ảnh mờ có tương quan đặc trưng rất khác ảnh nét, $\mathcal{L}_{\text{Style}}$ phạt mạnh các vùng bị nhòe và đẩy mô hình mạnh dạn tái tạo đường viền sắc hơn.
+Do ảnh bị mờ có phân bố tương quan đặc trưng khác biệt đáng kể so với ảnh sắc nét, $\mathcal{L}_{\text{Style}}$ phạt mạnh vùng bị nhòe và khuyến khích mạng tái tạo kết cấu cùng đường biên rõ hơn.
 
 \section{Các độ đo đánh giá sử dụng trong báo cáo}
 
-Chỉ nhìn mỗi PSNR rất dễ đưa ra kết luận sai lầm (một mô hình hơi mờ có thể ăn điểm PSNR cao hơn mô hình sắc nét nhưng lệch 1 pixel). Vì vậy, nhóm đo song song cả chất lượng điểm ảnh, chất lượng thị giác, độ mượt giữa các khung hình và tốc độ chạy thực tế trên GPU:
+Chỉ sử dụng PSNR không phản ánh đầy đủ chất lượng thị giác vì ảnh hơi mờ vẫn có thể đạt PSNR cao hơn ảnh sắc nét nhưng lệch vị trí 1 pixel. Do đó, nghiên cứu đánh giá đồng thời chất lượng điểm ảnh, chất lượng thị giác, độ ổn định theo thời gian và hiệu năng phần cứng trên GPU:
 
 \begin{itemize}
     \item PSNR (Peak Signal-to-Noise Ratio, đơn vị dB, càng cao càng tốt): Đo sai số bình phương trung bình giữa ảnh sinh ra và ảnh gốc:

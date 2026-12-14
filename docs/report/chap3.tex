@@ -19,7 +19,7 @@ Bảng~\ref{tab:arch_matrix} tóm tắt bốn mô hình xuất hiện trong nghi
         \midrule
         FLAVR & Flow-free $(2+1)\text{D}$ 3D U-Net & 4 & 9.99 & Không & Tự huấn luyện (Adobe240) \\
         EMA-VFI & Hybrid CNN + $8\times 8$ Shifted-Window Transformer & 4 & 10.96 & Có (Flow-guided) & Tự huấn luyện (Adobe240) \\
-        IFNet & 4-Scale Coarse-to-Fine Optical Flow + U-Net tinh chỉnh & 4 & 11.35 & Có (4 tỉ lệ) & Tự huấn luyện (Adobe240) \\
+        IFNet & 4-Scale Coarse-to-Fine Optical Flow + U-Net tinh chỉnh & 4 & 11.35 & Có (4 tỷ lệ) & Tự huấn luyện (Adobe240) \\
         \midrule
         FILM & 7-Level Scale-Agnostic Pyramid + Đệ quy $t=0.5$ & 2 & 34.44 & Nội tại (Pretrained) & Pretrained Google (Vimeo-90K) \\
         \bottomrule
@@ -83,11 +83,11 @@ Thay vì dùng tích chập 3D đầy đủ $3 \times 3 \times 3$ vừa nặng t
     \label{fig:flavr_arch}
 \end{figure}
 
-Điểm thú vị khi thực sự đưa FLAVR lên GPU mới lộ rõ: dù nó là mô hình ít tham số nhất trong ba mô hình tự huấn luyện (9.99 triệu), việc phải giữ các tensor đặc trưng 5 chiều xuyên suốt những tầng độ phân giải cao khiến khối lượng tính toán (2978.6\,GMACs ở 720p) và lượng VRAM tiêu thụ (5889\,MB) lại nặng nhất, gấp hơn hai lần IFNet. Chưa kể vì không có bước warp pixel tường minh, hễ vật thể di chuyển nhanh hơn tầm với của bộ lọc 3D là ảnh sinh ra lập tức bị nhòe và xuất hiện bóng ma.
+Kết quả đo thực tế trên GPU cho thấy dù FLAVR có ít tham số nhất trong ba mô hình tự huấn luyện (9.99 triệu), việc duy trì tensor đặc trưng 5 chiều qua các tầng độ phân giải cao làm khối lượng tính toán (2978.6\,GMACs ở 720p) và bộ nhớ đỉnh (5889\,MB VRAM) cao hơn gấp đôi IFNet. Ngoài ra, do không có bước biến dạng pixel tường minh, khi biên độ dịch chuyển vượt quá vùng tiếp nhận của bộ lọc 3D, khung hình sinh ra dễ bị mờ và xuất hiện bóng ma.
 
-\section{Kiến trúc IFNet (Optical Flow đa tỉ lệ kết hợp U-Net tinh chỉnh)}
+\section{Kiến trúc IFNet (Optical Flow đa tỷ lệ kết hợp U-Net tinh chỉnh)}
 
-IFNet (11.35 triệu tham số) được nhóm thiết kế dựa trên ý tưởng của RIFE và chỉnh sửa khá nhiều trong quá trình thử nghiệm để khai thác trọn vẹn cửa sổ 4 khung hình ($K=4$). Kiến trúc cuối cùng gồm bốn phần phối hợp chặt chẽ (Hình~\ref{fig:ifnet_arch}):
+IFNet (11.35 triệu tham số) được thiết kế dựa trên nguyên lý của RIFE [2] và mở rộng để khai thác hiệu quả cửa sổ 4 khung hình ($K=4$). Kiến trúc gồm bốn thành phần chính (Hình~\ref{fig:ifnet_arch}):
 
 \begin{enumerate}
     \item Nhánh trích xuất đặc trưng ngữ cảnh tách biệt: Một mạng CNN dùng chung trọng số trích xuất đặc trưng ở 4 tỷ lệ $[H, H/2, H/4, H/8]$ cho các khung hình đầu vào. Ở phiên bản thử nghiệm đầu, nhóm từng ghép trực tiếp đặc trưng CNN chưa chuẩn hóa vào đầu vào bộ ước lượng flow, nhưng quan sát thực tế cho thấy làm vậy khiến trường flow bị nhiễu và hội tụ rất kém. Sau khi tách hẳn ra (nhánh flow chỉ nhìn ảnh RGB và flow bước trước, còn đặc trưng đa tầng chỉ được warp theo flow cuối để đưa vào mạng tinh chỉnh), chất lượng ảnh và độ mượt của trường flow cải thiện rõ rệt.
@@ -221,7 +221,7 @@ Sau khi chú ý tìm được các vùng khớp nhau giữa các khung hình, đ
     \label{fig:shifted_windows}
 \end{figure}
 
-Để khép lại phần kiến trúc của ba mô hình tự cài đặt, Bảng~\ref{tab:building_blocks} đặt từng mảnh ghép cốt lõi của FLAVR, IFNet và EMA-VFI cạnh nhau nhằm thấy rõ điểm chung và chỗ rẽ nhánh thiết kế giữa chúng.
+Bảng~\ref{tab:building_blocks} tổng hợp và đối chiếu từng khối thành phần cốt lõi của FLAVR, IFNet và EMA-VFI.
 
 \begin{table}[H]
     \centering
@@ -248,6 +248,6 @@ Sau khi chú ý tìm được các vùng khớp nhau giữa các khung hình, đ
 
 \section{Mô hình đối chiếu FILM (Google Research Pretrained)}
 
-Để biết các mô hình tự huấn luyện của nhóm đang đứng ở đâu so với một mô hình nổi tiếng ngoài thực tế, nhóm tích hợp thêm mô hình pretrained FILM của Google Research (34.44 triệu tham số, đã huấn luyện sẵn trên Vimeo-90K).
+Để có mốc tham chiếu ngoài tập các mô hình tự huấn luyện, đề tài tích hợp mô hình tiền huấn luyện FILM của Google Research [4] (34.44 triệu tham số, huấn luyện trên Vimeo-90K [6]).
 
 Do dùng kim tự tháp 7 mức, FILM yêu cầu ảnh đầu vào phải chia hết cho 128 trước khi xử lý. Mô hình chỉ nhận $K = 2$ khung hình biên và khi tạo 4$\times$ slow-motion sẽ gọi đệ quy điểm giữa 3 lần: trước tiên tạo khung hình giữa $\hat{I}_{0.50} = f(I_0, I_1, 0.5)$, sau đó gọi thêm hai lượt để tạo $\hat{I}_{0.25} = f(I_0, \hat{I}_{0.50}, 0.5)$ và $\hat{I}_{0.75} = f(\hat{I}_{0.50}, I_1, 0.5)$. Cách làm này giúp xử lý các pha chuyển động lớn rất tốt nhờ thu ngắn một nửa quãng đường ở bước hai, đổi lại thời gian suy luận chậm hơn đáng kể (728\,ms cho một khoảng ở 720p HD).
