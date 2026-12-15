@@ -910,6 +910,7 @@ def new_hust_slide(
     slide_num: int,
     *,
     subtitle: str = "",
+    page_label: str | None = None,
 ):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     bg = ASSETS / ("text-slide-sub-169.png" if subtitle else "text-slide-169.png")
@@ -939,14 +940,14 @@ def new_hust_slide(
             color=WHITE,
             valign=MSO_ANCHOR.MIDDLE,
         )
-    auto_num = len(prs.slides) - 1
+    lbl = page_label if page_label is not None else str(len(prs.slides) - 1)
     _add_textbox(
         slide,
         11.85,
         7.03,
         1.05,
         0.34,
-        str(auto_num),
+        lbl,
         size=13.5,
         bold=True,
         color=HUST_RED,
@@ -1247,85 +1248,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             """Lấy ví dụ trực tiếp từ 2 khung hình giải Rubik 30 FPS do chính nhóm tự quay.
 [Click 1] Nếu chỉ lấy trung bình (I₀ + I₁)/2, ngón tay và cạnh Rubik lập tức bị nhân đôi mờ nhòe (ghosting).
 [Click 2] Với mô hình học sâu VFI (IFNet), mạng ước lượng quỹ đạo chuyển động nên sinh ra khung hình giữa sắc nét như quay 120 FPS thật.""",
-        )
-
-        # ===================================================================
-        # THEORY A — Probabilistic VFI Formulation & Why L2/L1 Blurs
-        # ===================================================================
-        st_a = new_hust_slide(
-            prs,
-            "Phát biểu Toán học & Bản chất Thống kê của VFI",
-            0,
-            subtitle="Vì sao VFI là bài toán ngược đặt không chỉnh (ill-posed) và tối ưu MSE/L1 dẫn tới ảnh mờ",
-        )
-        _add_math_card(
-            st_a,
-            tmp_dir,
-            0.58,
-            1.48,
-            12.16,
-            1.58,
-            "1. Ánh xạ Nội suy 4× (Supervised Regression theo thời điểm t)",
-            [
-                r"$f_\theta : \left(\mathcal{A} = \{I_{-1}, I_0, I_1, I_2\},\; t \in \{0.25, 0.50, 0.75\}\right) \;\longmapsto\; \hat{I}_t \in [0, 1]^{3 \times H \times W}$"
-            ],
-            [
-                r"• Với chuỗi đầu vào $N$ khung hình ($N - 1$ khoảng), đầu ra có đúng $N_{\mathrm{out}} = 4N - 3$ khung hình.",
-                r"• Khi vật thể đi nhanh hoặc bị che khuất, phân phối hậu nghiệm $p(I_t \mid \mathcal{A})$ có nhiều đỉnh (multimodal).",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=13.2,
-        )
-        ta_c2 = _add_math_card(
-            st_a,
-            tmp_dir,
-            0.58,
-            3.26,
-            6.00,
-            3.35,
-            "2. Nghiệm Bayes của L2 / L1 (Risk Minimization)",
-            [
-                r"$\hat{I}_t^{\,L_2} = \arg\min_{\hat{I}}\; \mathbb{E}\!\left[\|I_t - \hat{I}\|_2^2 \mid \mathcal{A}\right] = \mathbb{E}[I_t \mid \mathcal{A}]$",
-                r"$\hat{I}_t^{\,L_1} = \arg\min_{\hat{I}}\; \mathbb{E}\!\left[\|I_t - \hat{I}\|_1 \mid \mathcal{A}\right] = \mathrm{median}(I_t \mid \mathcal{A})$",
-            ],
-            [
-                r"• Khi $p(I_t \mid \mathcal{A})$ đa đỉnh, kỳ vọng và trung vị nằm giữa các đỉnh.",
-                "• Hệ quả: mạng 'trung bình hóa' các vị trí khả dĩ → ảnh bị mờ!",
-                "• Dù ảnh mờ, PSNR vẫn cao vì PSNR = 10 log₁₀(1 / MSE).",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=11.8,
-            note_fs=9.8,
-        )
-        ta_c3 = _add_math_card(
-            st_a,
-            tmp_dir,
-            6.74,
-            3.26,
-            6.00,
-            3.35,
-            "3. Hệ quả Thiết kế Kiến trúc & Hàm Loss",
-            [
-                r"$\min_\theta\; \mathbb{E}\!\left[\mathcal{L}_{\mathrm{pixel}} + \lambda_{\mathrm{perc}}\,\mathcal{L}_{\mathrm{LPIPS}} + \lambda_{\mathrm{style}}\,\mathcal{L}_{\mathrm{Gram}}\right]$"
-            ],
-            [
-                "• Không ép mạng vẽ pixel từ hư không → dùng Optical Flow",
-                "  kéo trực tiếp pixel sắc nét từ I₀, I₁ (giảm bất định hậu nghiệm).",
-                "• Kết hợp LPIPS & Gram Style Loss để chọn 1 đỉnh sắc nét thực tế.",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=12.4,
-            note_fs=9.8,
-        )
-        add_click_appear_steps(st_a, [[ta_c2], [ta_c3]])
-        _set_notes(
-            st_a,
-            """Về mặt toán học, VFI là bài toán ước lượng hậu nghiệm p(I_t | A) đặt không chỉnh (multimodal) khi chuyển động nhanh.
-[Click 1] Theo lý thuyết cực tiểu hóa rủi ro Bayes, nghiệm tối ưu của L2 là kỳ vọng có điều kiện và của L1 là trung vị — cả hai đều trung bình hóa các đỉnh khả dĩ, giải thích tại sao PSNR cao nhưng ảnh vẫn mờ.
-[Click 2] Do đó ta cần hai vũ khí: Optical Flow để kéo trực tiếp pixel sắc nét từ khung neo, và Perceptual/Gram Style Loss để khôi phục tần số cao.""",
         )
 
         # ===================================================================
@@ -1651,85 +1573,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
 
         # ===================================================================
-        # THEORY B — Optical Flow PDE, Aperture Problem & Differentiable Warping
-        # ===================================================================
-        st_b = new_hust_slide(
-            prs,
-            "Cơ sở Toán học: Optical Flow & Backward Warping khả vi",
-            0,
-            subtitle="Phương trình ràng buộc độ sáng, Bài toán Khẩu độ (Aperture Problem) và đạo hàm ngược qua Grid Sampling",
-        )
-        _add_math_card(
-            st_b,
-            tmp_dir,
-            0.58,
-            1.48,
-            12.16,
-            2.15,
-            "1. Giả thuyết Bất biến Độ sáng (Brightness Constancy) & Bài toán Khẩu độ",
-            [
-                r"$I(x + u,\, y + v,\, t + \Delta t) \approx I(x, y, t) \;\;\Longrightarrow\;\; \frac{\partial I}{\partial x}\,u + \frac{\partial I}{\partial y}\,v + \frac{\partial I}{\partial t} = 0$"
-            ],
-            [
-                "• 1 phương trình nhưng có tới 2 ẩn (u, v) → thiếu nghiệm (Aperture Problem): chỉ thấy thành phần vuông góc cạnh.",
-                "• Khai triển Taylor bậc 1 chỉ chính xác khi dịch chuyển (u, v) nhỏ → buộc phải dùng mạng đa tỷ lệ (Coarse-to-Fine)!",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=13.5,
-            note_fs=10.2,
-        )
-        tb_c2 = _add_math_card(
-            st_b,
-            tmp_dir,
-            0.58,
-            3.82,
-            6.00,
-            2.88,
-            "2. Vì sao Backward Warping thay vì Forward?",
-            [
-                r"$W_0(\mathbf{x}) = \sum_{\mathbf{p} \in \mathcal{N}(\mathbf{q})} I_0(\mathbf{p})\,(1 - |q_x - p_x|)(1 - |q_y - p_y|)$",
-                r"$\mathbf{q} = \mathbf{x} + F_{t \to 0}(\mathbf{x}), \quad \mathbf{p} \in \{\lfloor q_x \rfloor, \lceil q_x \rceil\} \times \{\lfloor q_y \rfloor, \lceil q_y \rceil\}$",
-            ],
-            [
-                "• Forward Splatting: tạo lỗ trống (holes) + xung đột Z-buffer.",
-                "• Backward Warping: duyệt mọi pixel đích x → điền kín 100%!",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=11.0,
-            note_fs=9.8,
-        )
-        tb_c3 = _add_math_card(
-            st_b,
-            tmp_dir,
-            6.74,
-            3.82,
-            6.00,
-            2.88,
-            "3. Khả vi để Backprop & Khởi tạo Mặt nạ Mₜ",
-            [
-                r"$\frac{\partial W_0(\mathbf{x})}{\partial F_{t \to 0, x}(\mathbf{x})} = \sum_{\mathbf{p} \in \mathcal{N}(\mathbf{q})} I_0(\mathbf{p})\,\mathrm{sgn}(p_x - q_x)\,(1 - |q_y - p_y|)$",
-                r"$M_{\mathrm{init}}(t) = \sigma\!\left(\mathrm{logit}(1 - t) + \Delta m\right) \;\Longrightarrow\; M_{\mathrm{init}}|_{\Delta m=0} = 1 - t$",
-            ],
-            [
-                "• Đạo hàm theo tọa độ flow tồn tại hầu khắp nơi → học end-to-end.",
-                "• Khởi tạo logit(1 − t) đảm bảo biên t=0 trả đúng I₀, t=1 trả đúng I₁.",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=11.0,
-            note_fs=9.8,
-        )
-        add_click_appear_steps(st_b, [[tb_c2], [tb_c3]])
-        _set_notes(
-            st_b,
-            """Phương trình Optical Flow kinh điển từ khai triển Taylor bậc 1 có 1 phương trình 2 ẩn (Aperture Problem) và chỉ đúng cho dịch chuyển nhỏ — đây là lý do lý thuyết bắt buộc ta phải dùng tháp đa tỷ lệ.
-[Click 1] Backward Warping duyệt từng tọa độ ảnh đích và lấy mẫu song tuyến tính 4 lân cận → điền kín 100%, tuyệt đối không có lỗ trống như Forward Splatting.
-[Click 2] Vì phép lấy mẫu song tuyến tính khả vi từng phần theo tọa độ flow nên gradient lan truyền thẳng về nhánh flow; cộng thêm cách khởi tạo mặt nạ logit(1−t) bảo toàn biên t=0, t=1.""",
-        )
-
-        # ===================================================================
         # SLIDE 8 — Coarse-to-Fine Pyramid (REAL 4-Scale HSV Flows!)
         # ===================================================================
         s8 = new_hust_slide(
@@ -1873,88 +1716,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             s9,
             """Với 2 khung I₀, I₁, về mặt vật lý mô hình chỉ ước lượng được vận tốc đều nên bị lệch khỏi quỹ đạo cong khi vật thể tăng tốc hay đổi hướng.
 [Click 1–2] Bổ sung I₋₁ và I₂ giúp mạng nhìn thấy đủ 4 mốc thời gian để suy ra gia tốc và lấy thêm thông tin các vùng bị che khuất.""",
-        )
-
-        # ===================================================================
-        # THEORY C — Coarse-to-Fine Scale Recursion & 2nd-Order Kinematics K=4
-        # ===================================================================
-        st_c = new_hust_slide(
-            prs,
-            "Lý thuyết Đa tỷ lệ & Động học Bậc hai (K = 4)",
-            0,
-            subtitle="Công thức cộng dồn Coarse-to-Fine, sai số gia tốc của K = 2 và chứng minh ngoại suy K = 4 an toàn số học",
-        )
-        _add_math_card(
-            st_c,
-            tmp_dir,
-            0.58,
-            1.48,
-            12.16,
-            1.78,
-            "1. Đệ quy ước lượng Coarse-to-Fine (cộng dồn phần dư ở float32)",
-            [
-                r"$F^{(s)} = 2 \cdot \mathrm{Up}_{\times 2}\!\left(F^{(2s)}\right) + \Delta F^{(s)}, \qquad s \in \left\{\frac{1}{8},\, \frac{1}{4},\, \frac{1}{2},\, 1\right\}$"
-            ],
-            [
-                "• Phóng đôi ×2 cả kích thước không gian lẫn độ lớn vector flow → đưa dịch chuyển 64 px về 8 px nơi Taylor bậc 1 còn hợp lệ.",
-                "• Cộng dồn ở float32 tránh mất độ chính xác dưới-pixel (subpixel quantization) khi huấn luyện bằng AMP bfloat16.",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=13.2,
-            note_fs=10.1,
-        )
-        tc_c2 = _add_math_card(
-            st_c,
-            tmp_dir,
-            0.58,
-            3.48,
-            6.00,
-            3.20,
-            "2. Động học Bậc hai: Sai số của K = 2",
-            [
-                r"$\mathbf{x}(t) = \mathbf{x}_0 + \mathbf{v}_0 t + \frac{1}{2}\mathbf{a}\,t^2$",
-                r"$\|\mathbf{x}(t) - \mathbf{x}_{\mathrm{lin}}(t)\| = \frac{1}{2}\|\mathbf{a}\|\,t(1 - t) \;\leq\; \frac{\|\mathbf{a}\|}{8}\;\;(t = 0.5)$",
-            ],
-            [
-                "• K = 2 chỉ có 2 phương trình (x₀, x₁) → buộc đặt gia tốc a = 0.",
-                "• Sai số lớn nhất tại t = 0.5 và tăng bình phương theo stride!",
-                "• K = 4 (I₋₁, I₀, I₁, I₂) đủ điểm xác định cả v₀ lẫn gia tốc a.",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=11.4,
-            note_fs=9.8,
-        )
-        tc_c3 = _add_math_card(
-            st_c,
-            tmp_dir,
-            6.74,
-            3.48,
-            6.00,
-            3.20,
-            "3. Ngoại suy Flow sang I₋₁, I₂ An toàn Số học",
-            [
-                r"$F_{t \to -1} = 2\,F_{t \to 0} - F_{t \to 1}, \qquad F_{t \to 2} = 2\,F_{t \to 1} - F_{t \to 0}$",
-                r"$\mathrm{Tránh\;chia\;} t:\;\; F_{t \to -1} = \frac{1+t}{t}\,F_{t \to 0} \;\longrightarrow\; \infty\;\;(t \to 0)$",
-            ],
-            [
-                "• Với vận tốc v đều: F(t→0) = −tv, F(t→1) = (1−t)v",
-                "  ⇒ 2F(t→0) − F(t→1) = −(1+t)v = F(t→−1) (đúng ở mọi t!).",
-                "• Không hề chia cho t → gradient luôn bị chặn trên [0, 1].",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=11.6,
-            note_fs=9.8,
-        )
-        add_click_appear_steps(st_c, [[tc_c2], [tc_c3]])
-        _set_notes(
-            st_c,
-            """Slide này chứng minh hai kết quả toán học quan trọng:
-(1) Đệ quy phóng đôi Coarse-to-Fine luôn nhân 2 cả không gian và biên độ flow ở float32.
-[Click 1] (2) Khai triển Taylor bậc 2 cho thấy K=2 buộc a=0 và chịu sai số vị trí ||a||/8 tại t=0.5 — tăng bình phương khi stride tăng.
-[Click 2] (3) Công thức ngoại suy 2F_{t→0} − F_{t→1} triệt tiêu hoàn toàn mẫu số t: với vận tốc đều nó khớp chính xác −(1+t)v ở mọi t ∈ [0, 1] mà không bao giờ gây bùng nổ gradient gần t=0 hay t=1.""",
         )
 
         # ===================================================================
@@ -2961,81 +2722,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
 
         # ===================================================================
-        # THEORY D — Complexity Analysis: Params vs Activation Memory vs FLOPs
-        # ===================================================================
-        st_d = new_hust_slide(
-            prs,
-            "Phân tích Độ phức tạp Toán học của Ba Trường phái",
-            0,
-            subtitle="Giải thích chặt chẽ vì sao số tham số (Params) KHÔNG quyết định GMACs, VRAM hay tốc độ thực thi",
-        )
-        _add_math_card(
-            st_d,
-            tmp_dir,
-            0.58,
-            1.48,
-            12.16,
-            1.60,
-            "1. FLAVR (9.99M): Nghịch lý 'Ít Param nhất nhưng Nặng VRAM & GMACs nhất'",
-            [
-                r"$\mathrm{Params}_{(2+1)\mathrm{D}} = k_s^2 C_{\mathrm{in}} M + k_t M C_{\mathrm{out}} \ll k_t k_s^2 C_{\mathrm{in}} C_{\mathrm{out}}, \qquad \mathrm{Activation} = \mathcal{O}(B \cdot C \cdot K \cdot H \cdot W)$"
-            ],
-            [
-                "• Phải giữ toàn bộ khối 5D (K = 4 khung song song) qua các tầng phân giải cao H, H/2 → 2,978.6 GMACs & 5,889 MB VRAM!",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=12.0,
-            note_fs=10.2,
-        )
-        td_c2 = _add_math_card(
-            st_d,
-            tmp_dir,
-            0.58,
-            3.26,
-            12.16,
-            1.62,
-            "2. EMA-VFI (10.96M): Giảm Attention bậc hai xuống tuyến tính bằng Shifted Window M × M",
-            [
-                r"$\mathcal{O}_{\mathrm{Global}} = \mathcal{O}\!\left((HW)^2 C\right) \;\Rightarrow\; (32400)^2 \approx 10^9\;\mathrm{(OOM!)} \qquad\mathrm{vs}\qquad \mathcal{O}_{\mathrm{Win}(M=8)} = \mathcal{O}\!\left(HW \cdot K M^2 C\right)$"
-            ],
-            [
-                "• Mỗi pixel chỉ chú ý 64 × 4 = 256 token (tuyến tính theo HW), nhưng 6 khối Transformer + AdaLN vẫn tốn 1,812 GMACs (640 ms).",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=11.8,
-            note_fs=10.2,
-        )
-        td_c3 = _add_math_card(
-            st_d,
-            tmp_dir,
-            0.58,
-            5.06,
-            12.16,
-            1.62,
-            "3. IFNet (11.35M): Chi phí thấp nhất nhờ 2D Conv Đa tỷ lệ & Cache Context Encoder",
-            [
-                r"$\mathrm{FLOPs}_{\mathrm{interval}} = \mathrm{FLOPs}(\mathrm{ContextEnc})_{\times 1} + 3 \cdot \left(\sum_{s \in \{8,4,2,1\}} \mathcal{O}\!\left(\frac{HW}{s^2} C_s^2\right) + \mathrm{RefineUNet}\right)$"
-            ],
-            [
-                "• Chỉ 1,137 GMACs (thấp hơn FLAVR 2.6×), độ trễ 307 ms (13.0 FPS ở 720p) và 2.69 GB VRAM — thống trị tuyệt đối biên Pareto!",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=12.0,
-            note_fs=10.2,
-        )
-        add_click_appear_steps(st_d, [[td_c2], [td_c3]])
-        _set_notes(
-            st_d,
-            """Slide phân tích độ phức tạp giải đáp trọn vẹn câu hỏi vì sao ít param không đồng nghĩa chạy nhanh:
-(1) FLAVR tách (2+1)D giảm số trọng số xuống 9.99M, nhưng kích thước tensor kích hoạt 5D vẫn tỉ lệ với K·H·W ở độ phân giải gốc nên đẩy lên gần 3,000 GMACs và 5.89 GB VRAM.
-[Click 1] (2) Global Attention ở H/8 của 1080p cần ma trận 10⁹ phần tử (tràn ngay 12 GB); cửa sổ 8×8 giảm xuống tuyến tính HW·KM²C nhưng 6 khối Transformer vẫn đẩy độ trễ lên 640 ms.
-[Click 2] (3) IFNet chỉ chạy ContextEncoder đúng 1 lần dùng chung cho cả 3 mốc t và toàn bộ là 2D Conv đa tỷ lệ nên tối ưu nhất trên Tensor Cores.""",
-        )
-
-        # ===================================================================
         # SLIDE 16 — Section 4 Divider
         # ===================================================================
         add_section_toc_slide(
@@ -3121,120 +2807,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             """133 clip Adobe240 được tách độc lập theo thư mục clip (93/20/20) để không rò rỉ dữ liệu.
 [Click 1] Đợt đầu từng vấp lỗi đọc nhầm nhánh 30 FPS khiến PSNR kẹt ở 23 dB; sửa về 240 FPS gốc bật thẳng lên 36 dB.
 [Click 2] Huấn luyện Multi-Stride (4, 8, 12, 16) trong 15 epoch bằng bfloat16, cả 4 mô hình hội tụ êm, dẫn đầu là IFNet K=4 đạt 36.42 dB.""",
-        )
-
-        # ===================================================================
-        # THEORY E — Composite Loss Mathematical Formulation & λ_style Calibration
-        # ===================================================================
-        st_e = new_hust_slide(
-            prs,
-            "Cơ sở Toán học Hàm Loss Tổng hợp (tính ở float32)",
-            0,
-            subtitle="Thiết kế 4 thành phần bù trừ lẫn nhau từ độ chính xác điểm ảnh đến kết cấu tần số cao",
-        )
-        _add_math_card(
-            st_e,
-            tmp_dir,
-            0.58,
-            1.44,
-            12.16,
-            1.04,
-            "Hàm mục tiêu tổng hợp (Ép tính toàn bộ ở float32 tránh tràn số trên VGG)",
-            [
-                r"$\mathcal{L}(\hat{I}, I) = 1.0\,\mathcal{L}_{\mathrm{Charb}} + 0.5\,\mathcal{L}_{\mathrm{Lap}} + \lambda_{\mathrm{LPIPS}}\,\mathcal{L}_{\mathrm{LPIPS}} + \lambda_{\mathrm{Style}}\,\mathcal{L}_{\mathrm{Style}}$"
-            ],
-            [],
-            border_hex="#231F20",
-            bg_hex="#F6F6F7",
-            title_fs=11.2,
-            eq_fs=13.2,
-        )
-        te_c1 = _add_math_card(
-            st_e,
-            tmp_dir,
-            0.58,
-            2.64,
-            5.96,
-            1.92,
-            "1. Charbonnier (Smooth L1, ε = 10⁻³)",
-            [
-                r"$\mathcal{L}_{\mathrm{Charb}} = \mathbb{E}\!\left[\sqrt{(\hat{I} - I)^2 + \varepsilon^2}\right]$"
-            ],
-            [
-                "• Khả vi tại 0 (khắc phục góc nhọn |x| của L1).",
-                "• Ít nhạy nhiễu ngoại lai hơn MSE → giữ cạnh sắc hơn L2.",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=12.4,
-            note_fs=9.6,
-        )
-        te_c2 = _add_math_card(
-            st_e,
-            tmp_dir,
-            6.78,
-            2.64,
-            5.96,
-            1.92,
-            "2. 4-Level Laplacian Pyramid Loss",
-            [
-                r"$\mathcal{L}_{\mathrm{Lap}} = \sum_{l=1}^{4} 2^{l-1}\,\| L_l(\hat{I}) - L_l(I) \|_1$"
-            ],
-            [
-                "• Tách ảnh thành 4 dải tần số không gian (thô → mịn).",
-                "• Trọng số 2^(l−1) phạt mạnh sai lệch cấu trúc ở tầng thô.",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=12.4,
-            note_fs=9.6,
-        )
-        te_c3 = _add_math_card(
-            st_e,
-            tmp_dir,
-            0.58,
-            4.74,
-            5.96,
-            1.98,
-            "3. Perceptual VGG LPIPS (λ = 0.12 → 0.25)",
-            [
-                r"$\mathcal{L}_{\mathrm{LPIPS}} = \sum_{\ell} \frac{1}{H_\ell W_\ell}\sum_{h,w} \| w_\ell \odot (\hat{\phi}_\ell^{hw} - \phi_\ell^{hw}) \|_2^2$"
-            ],
-            [
-                "• So sánh đặc trưng VGG chuẩn hóa kênh theo thị giác người.",
-                "• Phạt mờ ngay cả khi sai lệch pixel trung bình nhỏ.",
-            ],
-            border_hex="#6D28D9",
-            bg_hex="#F5F3FF",
-            eq_fs=11.4,
-            note_fs=9.6,
-        )
-        te_c4 = _add_math_card(
-            st_e,
-            tmp_dir,
-            6.78,
-            4.74,
-            5.96,
-            1.98,
-            "4. VGG-16 Gram Style Loss & Chọn λ = 40",
-            [
-                r"$\mathcal{G}_\ell = \frac{1}{C_\ell H_\ell W_\ell} F_\ell F_\ell^\top, \quad \mathcal{L}_{\mathrm{Style}} = \frac{1}{3}\sum_{\ell \in \mathcal{S}} \|\mathcal{G}_\ell(\hat{I}) - \mathcal{G}_\ell(I)\|_1$"
-            ],
-            [
-                "• Đo tương quan kết cấu bất biến vị trí (relu 1-2, 2-2, 3-3).",
-                "• Đo trên Val: Charb ≈ 1.8×10⁻² vs Style ≈ 4.4×10⁻⁴ ⇒ λ = 40!",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=10.8,
-            note_fs=9.6,
-        )
-        add_click_appear_steps(st_e, [[te_c1, te_c2], [te_c3, te_c4]])
-        _set_notes(
-            st_e,
-            """Toàn bộ hàm mất mát được tính ở float32 để tuyệt đối tránh tràn số trên đặc trưng VGG.
-[Click 1] Charbonnier bảo toàn cường độ điểm ảnh khả vi tại 0; Laplacian 4 mức tách các dải tần số để giữ cấu trúc đa tỷ lệ.
-[Click 2] LPIPS đo khoảng cách thị giác; còn Ma trận Gram đo tương quan kết cấu bất biến vị trí. Con số λ = 40 không hề đoán mò mà cân chỉnh trực tiếp từ tỷ lệ thực đo trên tập Val: 1.8×10⁻² / 4.4×10⁻⁴ ≈ 40.""",
         )
 
         # ===================================================================
@@ -3438,66 +3010,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
 
         # ===================================================================
-        # THEORY F — Blau & Michaeli (CVPR 2018) Perception-Distortion Theorem
-        # ===================================================================
-        st_f = new_hust_slide(
-            prs,
-            "Định lý Perception–Distortion Tradeoff (Blau & Michaeli, 2018)",
-            0,
-            subtitle="Giới hạn lý thuyết bất khả vượt qua giữa sai số điểm ảnh (PSNR) và độ chân thực thị giác (LPIPS)",
-        )
-        _add_math_card(
-            st_f,
-            tmp_dir,
-            0.58,
-            1.48,
-            5.85,
-            2.42,
-            "1. Phát biểu Định lý (CVPR 2018)",
-            [
-                r"$P(D) = \inf_{p_{\hat{I} \mid \mathcal{A}}} \; d_{\mathrm{perc}}(p_{\hat{I}},\, p_I) \;\;\;\mathrm{s.t.}\;\;\; \mathbb{E}[\Delta(\hat{I}, I)] \leq D$"
-            ],
-            [
-                r"• Nếu phân kỳ $d_{\mathrm{perc}}$ lồi theo đối số đầu (KL, JS, Wasserstein):",
-                r"  Hàm biên $P(D)$ luôn LỒI và KHÔNG TĂNG theo $D$.",
-                "• Không thể đồng thời cực tiểu Distortion (max PSNR)",
-                "  lẫn sai lệch phân phối thị giác (min LPIPS)!",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=11.4,
-            note_fs=9.6,
-        )
-        tf_c2 = _add_math_card(
-            st_f,
-            tmp_dir,
-            0.58,
-            4.12,
-            5.85,
-            2.58,
-            "2. Ý nghĩa Thực tiễn khi Chọn Mô hình",
-            [],
-            [
-                "• Điểm tối ưu Distortion (IFNet Base — 30.04 dB):",
-                "  Phù hợp đo đạc khoa học / y tế cần bảo toàn pixel.",
-                "• Điểm tối ưu Perception (IFNet + Style FT — 29.52 dB):",
-                "  Dịch chuyển đúng dọc biên P(D): nét hơn hẳn bằng",
-                "  mắt người cho quay chậm giải trí (LPIPS cải thiện).",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            note_fs=10.0,
-        )
-        tf_plot = _add_picture_fit(st_f, pd_plot, 6.62, 1.48, 6.18, 5.22, tmp_dir)
-        add_click_appear_steps(st_f, [[tf_plot], [tf_c2]])
-        _set_notes(
-            st_f,
-            """Định lý Perception–Distortion của Blau & Michaeli (CVPR 2018) chứng minh biên tối ưu P(D) giữa sai số điểm ảnh D và phân kỳ phân phối ảnh d_perc(p_Î, p_I) là hàm lồi không tăng.
-[Click 1] Đồ thị bên phải vẽ thẳng 3 điểm thực nghiệm của nhóm trên Adobe240 Stride 8: bật Style FT dịch chuyển đúng dọc theo biên P(D) — LPIPS giảm, PSNR đổi nhẹ −0.52 dB.
-[Click 2] Điều này giải thích rõ cách chọn bản Base (đo đạc chính xác) hay Style FT (thị giác giải trí).""",
-        )
-
-        # ===================================================================
         # SLIDE 19 — Real-World Inference Pipeline (3 Progressive REAL Panels!)
         # ===================================================================
         s19 = new_hust_slide(
@@ -3624,81 +3136,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
 
         # ===================================================================
-        # THEORY G — Mathematical Basis of Real-World Pipeline Algorithms
-        # ===================================================================
-        st_g = new_hust_slide(
-            prs,
-            "Cơ sở Toán học của Ba Thuật toán Pipeline Thực tế",
-            0,
-            subtitle="Phân hoạch đơn vị Raised-Cosine, Khoảng cách Wasserstein 1D (EMD) và Lọc nền tĩnh bất biến bóng đổ",
-        )
-        _add_math_card(
-            st_g,
-            tmp_dir,
-            0.58,
-            1.48,
-            12.16,
-            1.60,
-            "1. Spatial Tiling 2D: Phân hoạch Đơn vị (Partition of Unity) trơn C¹",
-            [
-                r"$w_{\mathrm{1D}}(u) = \frac{1}{2}\left(1 - \cos\!\left(\frac{\pi u}{r}\right)\right)\;\;(0 \leq u \leq r), \qquad \hat{I}(x,y) = \frac{\sum_k W_k(x,y)\,\hat{I}_k(x,y)}{\sum_k W_k(x,y)}$"
-            ],
-            [
-                "• Đạo hàm w'(0) = w'(r) = 0 triệt tiêu hoàn toàn đường ghép (seam) ở biên 768 px ngay cả khi flow hơi lệch giữa 2 tile.",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=12.2,
-            note_fs=10.2,
-        )
-        tg_c2 = _add_math_card(
-            st_g,
-            tmp_dir,
-            0.58,
-            3.26,
-            12.16,
-            1.62,
-            "2. Scene-Cut Guard: Kết hợp MAD cục bộ + 1D Wasserstein / EMD toàn cục",
-            [
-                r"$S_{\mathrm{cut}}(I_0, I_1) = \frac{1}{2}\,\mathbb{E}\!\left[|I_1 - I_0|\right] + \frac{1}{2}\,\sum_{b=1}^{16}\left|\mathrm{CDF}_b(I_1) - \mathrm{CDF}_b(I_0)\right|$"
-            ],
-            [
-                "• Lia máy nhanh (pan) làm MAD lớn nhưng bảng màu tổng thể (CDF 16 mức) đổi rất ít → cộng thêm EMD chặn báo động giả!",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=12.4,
-            note_fs=10.2,
-        )
-        tg_c3 = _add_math_card(
-            st_g,
-            tmp_dir,
-            0.58,
-            5.06,
-            12.16,
-            1.64,
-            "3. Shadow-Aware Anti-Bleed Gate: Tách Cường độ (Bóng đổ) khỏi Cấu trúc Cạnh",
-            [
-                r"$d_{\mathrm{blur}} = |B_1 - B_0|, \quad d_{\mathrm{struct}} = \left|\|\nabla B_1\| - \|\nabla B_0\|\right|, \quad \hat{I}_t^{\,\mathrm{gate}} = (1 - \alpha)\,\hat{I}_t + \alpha\left[(1-t)I_0 + t I_1\right]$"
-            ],
-            [
-                r"• Bóng đổ bàn tay làm đổi nhẹ cường độ nhưng giữ nguyên gradient cạnh phím ($d_{\mathrm{struct}} \approx 0$) + đóng hình thái học bảo vệ ngón tay.",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            eq_fs=11.4,
-            note_fs=10.1,
-        )
-        add_click_appear_steps(st_g, [[tg_c2], [tg_c3]])
-        _set_notes(
-            st_g,
-            """Cả 3 kỹ thuật hậu xử lý đều có cơ sở toán học rõ ràng chứ không phải heuristic tùy tiện:
-(1) Trọng số Raised-Cosine có đạo hàm bằng 0 tại hai đầu biên chồng giúp ghép tile trơn C¹.
-[Click 1] (2) Cộng thêm khoảng cách Wasserstein 1D (EMD trên CDF 16 bin) giúp phân biệt cắt cảnh thật với lia máy nhanh.
-[Click 2] (3) Kết hợp hiệu cường độ làm mờ với hiệu độ lớn gradient Sobel giúp nhận diện bóng đổ (đổi sáng nhưng không đổi cạnh) và đóng hình thái học bảo vệ vùng bàn tay chuyển động.""",
-        )
-
-        # ===================================================================
         # SLIDE 20 — Section 5 Divider
         # ===================================================================
         add_section_toc_slide(
@@ -3706,88 +3143,6 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             active_idx=4,
             slide_num=19,
             notes="Phần 5: Kết quả thực nghiệm, Ablation Study và 5 video đối chiếu.",
-        )
-
-        # ===================================================================
-        # THEORY H — Evaluation Metrics, Statistical Rigor & Domain Shift
-        # ===================================================================
-        st_h = new_hust_slide(
-            prs,
-            "Độ đo Đánh giá, Kỷ luật Thống kê & Chuyển dịch Miền (Domain Shift)",
-            0,
-            subtitle="Định nghĩa chuẩn 4 chỉ số định lượng, chống data leakage và công bằng thực nghiệm",
-        )
-        _add_math_card(
-            st_h,
-            tmp_dir,
-            0.58,
-            1.48,
-            6.00,
-            5.20,
-            "1. Bốn Độ đo Định lượng (PSNR · SSIM · LPIPS · Flicker)",
-            [
-                r"$\mathrm{PSNR} = 10\,\log_{10}\!\left(\frac{1}{\mathrm{MSE}(\hat{I}, I)}\right)\;\;[\mathrm{dB}]$",
-                r"$\mathrm{SSIM} = \frac{(2\mu_x\mu_y + c_1)(2\sigma_{xy} + c_2)}{(\mu_x^2 + \mu_y^2 + c_1)(\sigma_x^2 + \sigma_y^2 + c_2)}$",
-                r"$\mathrm{LPIPS} = \sum_\ell \frac{1}{H_\ell W_\ell}\sum_{h,w}\|w_\ell \odot (\hat{\phi}_\ell^{hw} - \phi_\ell^{hw})\|_2^2$",
-                r"$\mathrm{Flicker} = \mathbb{E}\!\left[\left|\,|\hat{I}_{k+1} - \hat{I}_k| - |I_{k+1}^{\mathrm{GT}} - I_k^{\mathrm{GT}}|\,\right|\right]$",
-            ],
-            [
-                "• Đánh giá đồng thời cả 4 khía cạnh tránh thiên lệch 1 chỉ số.",
-            ],
-            border_hex="#1D5D9B",
-            bg_hex="#EFF6FF",
-            eq_fs=11.2,
-            note_fs=10.0,
-        )
-        th_c2 = _add_math_card(
-            st_h,
-            tmp_dir,
-            6.74,
-            1.48,
-            6.00,
-            2.48,
-            "2. Kỷ luật Thống kê & Chống Data Leakage",
-            [],
-            [
-                "• Tách theo thư mục clip (93 / 20 / 20): khung kề nhau ở",
-                "  240 FPS tương quan >99% → chia theo frame gây rò rỉ nặng!",
-                "• Chấm cân bằng 10 cửa sổ × đủ 20 clip (= 600 khung/stride):",
-                "  tránh bẫy lấy 200 mẫu đầu rơi gọn vào đúng 1 clip duy nhất.",
-                "• Minh bạch ngân sách: FLAVR chấm 180K khung / 60K cửa sổ",
-                "  vs IFNet/EMA-VFI 120K khung / 120K cửa sổ (đều đã hội tụ).",
-            ],
-            border_hex="#1B7F3A",
-            bg_hex="#ECFDF5",
-            note_fs=9.6,
-        )
-        th_c3 = _add_math_card(
-            st_h,
-            tmp_dir,
-            6.74,
-            4.16,
-            6.00,
-            2.52,
-            "3. Phân tích Chuyển dịch Miền (In-Domain vs OOD)",
-            [
-                r"$p_{\mathrm{train}}(\mathrm{Adobe240:\;93\;clip}) \;\neq\; p_{\mathrm{test}}(\mathrm{Rubik\;120\;FPS})$"
-            ],
-            [
-                "• In-Domain (Adobe240): IFNet có lợi thế K=4 & khớp miền",
-                "  → vượt FILM +0.85 dB PSNR.",
-                "• Out-of-Domain (Rubik tự quay): FILM học 51,312 cảnh",
-                "  Vimeo-90K → nhỉnh +0.54 dB PSNR, nhưng IFNet thắng SSIM!",
-            ],
-            border_hex="#CE1628",
-            bg_hex="#FAE7E9",
-            eq_fs=10.8,
-            note_fs=9.6,
-        )
-        add_click_appear_steps(st_h, [[th_c2], [th_c3]])
-        _set_notes(
-            st_h,
-            """Trước khi vào bảng số liệu, nhóm trình bày ngắn 4 công thức đánh giá (PSNR, SSIM, LPIPS và Temporal Flicker — đo độ khớp sai phân thời gian bậc nhất so với GT).
-[Click 1] Kỷ luật thực nghiệm chống data leakage theo clip và chấm trải đều 10 cửa sổ × 20 clip để tránh lệch mẫu.
-[Click 2] Khung phân tích chuyển dịch miền giải thích rất rõ vì sao IFNet vượt FILM trên Adobe240 (+0.85 dB) còn FILM nhỉnh +0.54 dB PSNR trên bối cảnh trong nhà mới.""",
         )
 
         # ===================================================================
@@ -4318,7 +3673,495 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             line_spacing=1.35,
         )
         _set_notes(
-            s30, "Cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe! Mời Thầy đặt câu hỏi ạ."
+            s30,
+            """Cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe! Mời Thầy đặt câu hỏi ạ.
+
+--- MÃ NHẢY NHANH PHỤ LỤC Q&A (Gõ số slide + Enter trong PowerPoint) ---
+• 31 + Enter → A1: Vì sao tối ưu L2 / L1 dẫn tới ảnh mờ (Bayes Risk Minimization)
+• 32 + Enter → A2: Backward Warping khả vi & Ngoại suy K = 4 an toàn (Taylor bậc 2)
+• 33 + Enter → A3: Độ phức tạp Toán học (FLAVR 5D vs Window Attention vs IFNet)
+• 34 + Enter → A4: Công thức 4 Hàm Loss & Cân chỉnh thực đo λ_style = 40
+• 35 + Enter → A5: Định lý Perception–Distortion (Blau & Michaeli, 2018) + Đồ thị thực chứng
+• 36 + Enter → A6: Toán học Pipeline (Raised-Cosine, EMD, Shadow Gate) & Độ đo / Domain Shift""",
+        )
+
+        # ===================================================================
+        # BACKUP A1 (Slide 31) — Why L2/L1 Blurs (Bayesian Risk Minimization)
+        # ===================================================================
+        ba1 = new_hust_slide(
+            prs,
+            "Phụ lục A1 · Vì sao tối ưu L2 / L1 dẫn tới ảnh mờ?",
+            0,
+            subtitle="Bản chất thống kê của bài toán ngược đặt không chỉnh (ill-posed) và nghiệm cực tiểu hóa rủi ro Bayes",
+            page_label="A1",
+        )
+        _add_math_card(
+            ba1,
+            tmp_dir,
+            0.58,
+            1.48,
+            12.16,
+            1.58,
+            "1. Ánh xạ Nội suy 4× & Phân phối Hậu nghiệm Đa đỉnh (Multimodal)",
+            [
+                r"$f_\theta : \left(\mathcal{A} = \{I_{-1}, I_0, I_1, I_2\},\; t \in \{0.25, 0.50, 0.75\}\right) \;\longmapsto\; \hat{I}_t \in [0, 1]^{3 \times H \times W}$"
+            ],
+            [
+                r"• Chuỗi đầu vào $N$ khung hình ($N - 1$ khoảng) sinh đúng $N_{\mathrm{out}} = 4N - 3$ khung hình.",
+                r"• Khi vật thể chạy nhanh hoặc che khuất, phân phối hậu nghiệm $p(I_t \mid \mathcal{A})$ có nhiều đỉnh khả dĩ.",
+            ],
+            border_hex="#1D5D9B",
+            bg_hex="#EFF6FF",
+            eq_fs=13.2,
+        )
+        _add_math_card(
+            ba1,
+            tmp_dir,
+            0.58,
+            3.26,
+            6.00,
+            3.35,
+            "2. Nghiệm Bayes của L2 / L1 (Risk Minimization)",
+            [
+                r"$\hat{I}_t^{\,L_2} = \arg\min_{\hat{I}}\; \mathbb{E}\!\left[\|I_t - \hat{I}\|_2^2 \mid \mathcal{A}\right] = \mathbb{E}[I_t \mid \mathcal{A}]$",
+                r"$\hat{I}_t^{\,L_1} = \arg\min_{\hat{I}}\; \mathbb{E}\!\left[\|I_t - \hat{I}\|_1 \mid \mathcal{A}\right] = \mathrm{median}(I_t \mid \mathcal{A})$",
+            ],
+            [
+                r"• Khi $p(I_t \mid \mathcal{A})$ đa đỉnh, kỳ vọng và trung vị nằm giữa các đỉnh.",
+                "• Hệ quả: mạng 'trung bình hóa' các khả năng → ảnh bị mờ!",
+                "• Dù ảnh mờ, PSNR vẫn cao vì PSNR = 10 log₁₀(1 / MSE).",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=11.8,
+            note_fs=9.8,
+        )
+        _add_math_card(
+            ba1,
+            tmp_dir,
+            6.74,
+            3.26,
+            6.00,
+            3.35,
+            "3. Hệ quả Thiết kế Kiến trúc & Hàm Loss",
+            [
+                r"$\min_\theta\; \mathbb{E}\!\left[\mathcal{L}_{\mathrm{pixel}} + \lambda_{\mathrm{perc}}\,\mathcal{L}_{\mathrm{LPIPS}} + \lambda_{\mathrm{style}}\,\mathcal{L}_{\mathrm{Gram}}\right]$"
+            ],
+            [
+                "• Dùng Optical Flow kéo trực tiếp pixel sắc nét từ I₀, I₁",
+                "  thay vì ép mạng tự vẽ pixel → giảm mạnh bất định hậu nghiệm.",
+                "• Bật LPIPS & Gram Style Loss để ép mạng chọn 1 đỉnh sắc nét.",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            eq_fs=12.4,
+            note_fs=9.8,
+        )
+        _set_notes(
+            ba1,
+            "[Phụ lục Q&A A1] Trả lời câu hỏi: Tại sao Charbonnier/L1/L2 cho PSNR cao nhưng ảnh vật thể nhanh vẫn bị mờ?",
+        )
+
+        # ===================================================================
+        # BACKUP A2 (Slide 32) — Differentiable Backward Warping & Safe K=4
+        # ===================================================================
+        ba2 = new_hust_slide(
+            prs,
+            "Phụ lục A2 · Backward Warping khả vi & Ngoại suy K = 4 an toàn",
+            0,
+            subtitle="Vì sao không dùng Forward Splatting, đạo hàm qua Bilinear Grid và chứng minh ngoại suy K = 4 không chia t",
+            page_label="A2",
+        )
+        _add_math_card(
+            ba2,
+            tmp_dir,
+            0.58,
+            1.48,
+            6.00,
+            5.20,
+            "1. Backward Warping khả vi & Mặt nạ Mₜ",
+            [
+                r"$W_0(\mathbf{x}) = \sum_{\mathbf{p} \in \mathcal{N}(\mathbf{q})} I_0(\mathbf{p})\,(1 - |q_x - p_x|)(1 - |q_y - p_y|)$",
+                r"$\mathbf{q} = \mathbf{x} + F_{t \to 0}(\mathbf{x}), \quad \frac{\partial W_0}{\partial F_{t\to 0, x}} = \sum_{\mathbf{p}} I_0(\mathbf{p})\,\mathrm{sgn}(p_x - q_x)(1 - |q_y - p_y|)$",
+                r"$M_{\mathrm{init}}(t) = \sigma\!\left(\mathrm{logit}(1 - t) + \Delta m\right) \;\Longrightarrow\; M_{\mathrm{init}}|_{\Delta m=0} = 1 - t$",
+            ],
+            [
+                "• Forward Splatting tạo lỗ trống (holes) & xung đột Z-buffer.",
+                "• Backward Warping duyệt mọi pixel đích → điền kín 100%!",
+                "• Đạo hàm theo flow tồn tại hầu khắp nơi → học end-to-end.",
+                "• Khởi tạo logit(1 − t) bảo toàn biên: t=0 → I₀, t=1 → I₁.",
+            ],
+            border_hex="#1D5D9B",
+            bg_hex="#EFF6FF",
+            eq_fs=10.6,
+            note_fs=9.7,
+        )
+        _add_math_card(
+            ba2,
+            tmp_dir,
+            6.74,
+            1.48,
+            6.00,
+            2.48,
+            "2. Động học Bậc hai: Vì sao K = 2 sai số lớn?",
+            [
+                r"$\mathbf{x}(t) = \mathbf{x}_0 + \mathbf{v}_0 t + \frac{1}{2}\mathbf{a}\,t^2 \;\Longrightarrow\; \|\mathbf{x}(t) - \mathbf{x}_{\mathrm{lin}}(t)\| = \frac{1}{2}\|\mathbf{a}\|\,t(1-t) \leq \frac{\|\mathbf{a}\|}{8}$"
+            ],
+            [
+                "• K = 2 chỉ có 2 mốc → buộc a = 0; sai số cực đại tại t = 0.5.",
+                "• K = 4 (I₋₁, I₀, I₁, I₂) đủ điểm suy ra cả gia tốc a (+1.41 dB).",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            eq_fs=10.2,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba2,
+            tmp_dir,
+            6.74,
+            4.16,
+            6.00,
+            2.52,
+            "3. Ngoại suy Flow sang I₋₁, I₂ An toàn Số học",
+            [
+                r"$F_{t \to -1} = 2\,F_{t \to 0} - F_{t \to 1}, \qquad F_{t \to 2} = 2\,F_{t \to 1} - F_{t \to 0}$",
+                r"$\mathrm{Tránh\;chia\;} t:\;\; \frac{1+t}{t}\,F_{t \to 0} \;\longrightarrow\; \infty\;\;(t \to 0)$",
+            ],
+            [
+                "• Với v đều: 2(−tv) − (1−t)v = −(1+t)v = F(t→−1) đúng mọi t!",
+                "• Tuyệt đối không chia cho t → gradient luôn bị chặn trên [0, 1].",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=11.0,
+            note_fs=9.6,
+        )
+        _set_notes(
+            ba2,
+            "[Phụ lục Q&A A2] Trả lời câu hỏi: Backward vs Forward Warping và cách mở rộng K=4 an toàn số học.",
+        )
+
+        # ===================================================================
+        # BACKUP A3 (Slide 33) — Complexity Analysis: Params vs Activation vs FLOPs
+        # ===================================================================
+        ba3 = new_hust_slide(
+            prs,
+            "Phụ lục A3 · Độ phức tạp Toán học: FLAVR vs EMA-VFI vs IFNet",
+            0,
+            subtitle="Giải thích chặt chẽ vì sao số tham số (Params) KHÔNG quyết định GMACs, VRAM hay tốc độ 720p",
+            page_label="A3",
+        )
+        _add_math_card(
+            ba3,
+            tmp_dir,
+            0.58,
+            1.48,
+            12.16,
+            1.60,
+            "1. FLAVR (9.99M): Nghịch lý 'Ít Param nhất nhưng Nặng VRAM & GMACs nhất'",
+            [
+                r"$\mathrm{Params}_{(2+1)\mathrm{D}} = k_s^2 C_{\mathrm{in}} M + k_t M C_{\mathrm{out}} \ll k_t k_s^2 C_{\mathrm{in}} C_{\mathrm{out}}, \qquad \mathrm{Activation} = \mathcal{O}(B \cdot C \cdot K \cdot H \cdot W)$"
+            ],
+            [
+                "• Phải giữ toàn bộ khối 5D (K = 4 khung song song) qua các tầng phân giải cao H, H/2 → 2,978.6 GMACs & 5,889 MB VRAM!",
+            ],
+            border_hex="#1D5D9B",
+            bg_hex="#EFF6FF",
+            eq_fs=12.0,
+            note_fs=10.2,
+        )
+        _add_math_card(
+            ba3,
+            tmp_dir,
+            0.58,
+            3.26,
+            12.16,
+            1.62,
+            "2. EMA-VFI (10.96M): Giảm Attention bậc hai xuống tuyến tính bằng Shifted Window M × M",
+            [
+                r"$\mathcal{O}_{\mathrm{Global}} = \mathcal{O}\!\left((HW)^2 C\right) \;\Rightarrow\; (32400)^2 \approx 10^9\;\mathrm{(OOM!)} \qquad\mathrm{vs}\qquad \mathcal{O}_{\mathrm{Win}(M=8)} = \mathcal{O}\!\left(HW \cdot K M^2 C\right)$"
+            ],
+            [
+                "• Mỗi pixel chỉ chú ý 64 × 4 = 256 token (tuyến tính theo HW), nhưng 6 khối Transformer + AdaLN vẫn tốn 1,812 GMACs (640 ms).",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=11.8,
+            note_fs=10.2,
+        )
+        _add_math_card(
+            ba3,
+            tmp_dir,
+            0.58,
+            5.06,
+            12.16,
+            1.62,
+            "3. IFNet (11.35M): Chi phí thấp nhất nhờ 2D Conv Đa tỷ lệ & Cache Context Encoder",
+            [
+                r"$\mathrm{FLOPs}_{\mathrm{interval}} = \mathrm{FLOPs}(\mathrm{ContextEnc})_{\times 1} + 3 \cdot \left(\sum_{s \in \{8,4,2,1\}} \mathcal{O}\!\left(\frac{HW}{s^2} C_s^2\right) + \mathrm{RefineUNet}\right)$"
+            ],
+            [
+                "• Chỉ 1,137 GMACs (thấp hơn FLAVR 2.6×), độ trễ 307 ms (13.0 FPS ở 720p) và 2.69 GB VRAM — thống trị tuyệt đối biên Pareto!",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            eq_fs=12.0,
+            note_fs=10.2,
+        )
+        _set_notes(
+            ba3,
+            "[Phụ lục Q&A A3] Trả lời câu hỏi: Vì sao FLAVR ít param nhất nhưng tốn GMACs/VRAM nhất? Vì sao dùng Shifted Window 8×8?",
+        )
+
+        # ===================================================================
+        # BACKUP A4 (Slide 34) — Composite Loss & λ_style = 40 Calibration
+        # ===================================================================
+        ba4 = new_hust_slide(
+            prs,
+            "Phụ lục A4 · Công thức 4 Hàm Loss & Cân chỉnh λ = 40",
+            0,
+            subtitle="Ép tính toàn bộ ở float32 tránh tràn số VGG — cân chỉnh trọng số bằng tỷ lệ độ lớn thực đo trên Val",
+            page_label="A4",
+        )
+        _add_math_card(
+            ba4,
+            tmp_dir,
+            0.58,
+            1.44,
+            12.16,
+            1.04,
+            "Hàm mục tiêu tổng hợp (float32)",
+            [
+                r"$\mathcal{L}(\hat{I}, I) = 1.0\,\mathcal{L}_{\mathrm{Charb}} + 0.5\,\mathcal{L}_{\mathrm{Lap}} + \lambda_{\mathrm{LPIPS}}\,\mathcal{L}_{\mathrm{LPIPS}} + \lambda_{\mathrm{Style}}\,\mathcal{L}_{\mathrm{Style}}$"
+            ],
+            [],
+            border_hex="#231F20",
+            bg_hex="#F6F6F7",
+            title_fs=11.4,
+            eq_fs=13.2,
+        )
+        _add_math_card(
+            ba4,
+            tmp_dir,
+            0.58,
+            2.64,
+            5.96,
+            1.92,
+            "1. Charbonnier (Smooth L1, ε = 10⁻³)",
+            [
+                r"$\mathcal{L}_{\mathrm{Charb}} = \mathbb{E}\!\left[\sqrt{(\hat{I} - I)^2 + \varepsilon^2}\right]$"
+            ],
+            [
+                "• Khả vi tại 0 (khắc phục góc nhọn |x| của L1).",
+                "• Ít nhạy nhiễu ngoại lai hơn MSE → giữ cạnh sắc hơn L2.",
+            ],
+            border_hex="#1D5D9B",
+            bg_hex="#EFF6FF",
+            eq_fs=12.4,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba4,
+            tmp_dir,
+            6.78,
+            2.64,
+            5.96,
+            1.92,
+            "2. 4-Level Laplacian Pyramid Loss",
+            [
+                r"$\mathcal{L}_{\mathrm{Lap}} = \sum_{l=1}^{4} 2^{l-1}\,\| L_l(\hat{I}) - L_l(I) \|_1$"
+            ],
+            [
+                "• Tách ảnh thành 4 dải tần số không gian (thô → mịn).",
+                "• Trọng số 2^(l−1) phạt mạnh sai lệch cấu trúc ở tầng thô.",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            eq_fs=12.4,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba4,
+            tmp_dir,
+            0.58,
+            4.74,
+            5.96,
+            1.98,
+            "3. Perceptual VGG LPIPS (λ = 0.12 → 0.25)",
+            [
+                r"$\mathcal{L}_{\mathrm{LPIPS}} = \sum_{\ell} \frac{1}{H_\ell W_\ell}\sum_{h,w} \| w_\ell \odot (\hat{\phi}_\ell^{hw} - \phi_\ell^{hw}) \|_2^2$"
+            ],
+            [
+                "• So sánh đặc trưng VGG chuẩn hóa kênh theo thị giác người.",
+                "• Phạt mờ ngay cả khi sai lệch pixel trung bình nhỏ.",
+            ],
+            border_hex="#6D28D9",
+            bg_hex="#F5F3FF",
+            eq_fs=11.4,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba4,
+            tmp_dir,
+            6.78,
+            4.74,
+            5.96,
+            1.98,
+            "4. VGG-16 Gram Style Loss & Chọn λ = 40",
+            [
+                r"$\mathcal{G}_\ell = \frac{1}{C_\ell H_\ell W_\ell} F_\ell F_\ell^\top, \quad \mathcal{L}_{\mathrm{Style}} = \frac{1}{3}\sum_{\ell \in \mathcal{S}} \|\mathcal{G}_\ell(\hat{I}) - \mathcal{G}_\ell(I)\|_1$"
+            ],
+            [
+                "• Đo tương quan kết cấu bất biến vị trí (relu 1-2, 2-2, 3-3).",
+                "• Đo trên Val: Charb ≈ 1.8×10⁻² vs Style ≈ 4.4×10⁻⁴ ⇒ λ = 40!",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=10.8,
+            note_fs=9.6,
+        )
+        _set_notes(
+            ba4,
+            "[Phụ lục Q&A A4] Trả lời câu hỏi: Ma trận Gram đo cái gì? Tại sao chọn λ_style = 40?",
+        )
+
+        # ===================================================================
+        # BACKUP A5 (Slide 35) — Perception-Distortion Theorem + Empirical Plot
+        # ===================================================================
+        ba5 = new_hust_slide(
+            prs,
+            "Phụ lục A5 · Định lý Perception–Distortion (Blau & Michaeli, 2018)",
+            0,
+            subtitle="Giới hạn lý thuyết bất khả vượt qua giữa sai số điểm ảnh (PSNR) và độ chân thực thị giác (LPIPS)",
+            page_label="A5",
+        )
+        _add_math_card(
+            ba5,
+            tmp_dir,
+            0.58,
+            1.48,
+            5.85,
+            2.42,
+            "1. Phát biểu Định lý (CVPR 2018)",
+            [
+                r"$P(D) = \inf_{p_{\hat{I} \mid \mathcal{A}}} \; d_{\mathrm{perc}}(p_{\hat{I}},\, p_I) \;\;\;\mathrm{s.t.}\;\;\; \mathbb{E}[\Delta(\hat{I}, I)] \leq D$"
+            ],
+            [
+                r"• Nếu phân kỳ $d_{\mathrm{perc}}$ lồi theo đối số đầu (KL, JS, Wasserstein):",
+                r"  Hàm biên $P(D)$ luôn LỒI và KHÔNG TĂNG theo $D$.",
+                "• Không thể đồng thời cực tiểu Distortion (max PSNR)",
+                "  lẫn sai lệch phân phối thị giác (min LPIPS)!",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=11.4,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba5,
+            tmp_dir,
+            0.58,
+            4.12,
+            5.85,
+            2.58,
+            "2. Ý nghĩa Thực tiễn khi Chọn Mô hình",
+            [],
+            [
+                "• Điểm tối ưu Distortion (IFNet Base — 30.04 dB):",
+                "  Phù hợp đo đạc khoa học / y tế cần bảo toàn pixel.",
+                "• Điểm tối ưu Perception (IFNet + Style FT — 29.52 dB):",
+                "  Dịch chuyển đúng dọc biên P(D): nét hơn hẳn bằng",
+                "  mắt người cho quay chậm giải trí (LPIPS cải thiện).",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            note_fs=10.0,
+        )
+        _add_picture_fit(ba5, pd_plot, 6.62, 1.48, 6.18, 5.22, tmp_dir)
+        _set_notes(
+            ba5,
+            "[Phụ lục Q&A A5] Trả lời câu hỏi: Định lý Perception–Distortion thể hiện thế nào và khi nào chọn Base vs Style FT?",
+        )
+
+        # ===================================================================
+        # BACKUP A6 (Slide 36) — Pipeline Math & Metrics / Domain Shift
+        # ===================================================================
+        ba6 = new_hust_slide(
+            prs,
+            "Phụ lục A6 · Toán học Pipeline & Độ đo / Chuyển dịch Miền",
+            0,
+            subtitle="Raised-Cosine C¹, Wasserstein 1D (EMD), Shadow-Aware Gate, 4 Độ đo chuẩn & Kỷ luật In-Domain / OOD",
+            page_label="A6",
+        )
+        _add_math_card(
+            ba6,
+            tmp_dir,
+            0.58,
+            1.48,
+            6.00,
+            5.20,
+            "1. Toán học Ba Cơ chế Pipeline Thực tế",
+            [
+                r"$w_{\mathrm{1D}}(u) = \frac{1}{2}\!\left(1 - \cos\frac{\pi u}{r}\right), \quad \hat{I} = \frac{\sum_k W_k \odot \hat{I}_k}{\sum_k W_k}$",
+                r"$S_{\mathrm{cut}} = \frac{1}{2}\,\mathbb{E}|I_1 - I_0| + \frac{1}{2}\sum_{b=1}^{16}\left|\mathrm{CDF}_b(I_1) - \mathrm{CDF}_b(I_0)\right|$",
+                r"$d_{\mathrm{blur}} = |B_1 - B_0|, \quad d_{\mathrm{struct}} = \left|\|\nabla B_1\| - \|\nabla B_0\|\right|$",
+            ],
+            [
+                "• Raised-Cosine: w'(0) = w'(r) = 0 → ghép tile trơn C¹, không vết nối.",
+                "• EMD (1D Wasserstein): chặn báo động giả khi lia máy nhanh (pan).",
+                r"• Shadow Gate: bóng đổ đổi sáng nhưng giữ cạnh phím ($d_{\mathrm{struct}} \approx 0$).",
+            ],
+            border_hex="#1D5D9B",
+            bg_hex="#EFF6FF",
+            eq_fs=10.6,
+            note_fs=9.6,
+        )
+        _add_math_card(
+            ba6,
+            tmp_dir,
+            6.74,
+            1.48,
+            6.00,
+            2.65,
+            "2. Bốn Độ đo Định lượng (PSNR · SSIM · LPIPS · Flicker)",
+            [
+                r"$\mathrm{PSNR} = 10\log_{10}\!\frac{1}{\mathrm{MSE}}, \quad \mathrm{SSIM} = \frac{(2\mu_x\mu_y+c_1)(2\sigma_{xy}+c_2)}{(\mu_x^2+\mu_y^2+c_1)(\sigma_x^2+\sigma_y^2+c_2)}$",
+                r"$\mathrm{Flicker} = \mathbb{E}\!\left[\left|\,|\hat{I}_{k+1} - \hat{I}_k| - |I_{k+1}^{\mathrm{GT}} - I_k^{\mathrm{GT}}|\,\right|\right]$",
+            ],
+            [
+                "• Tách tuyệt đối theo 133 clip (93/20/20) chống rò rỉ >99% tương quan.",
+                "• Chấm cân bằng 10 cửa sổ × 20 clip (= 600 khung/stride).",
+            ],
+            border_hex="#1B7F3A",
+            bg_hex="#ECFDF5",
+            eq_fs=10.2,
+            note_fs=9.5,
+        )
+        _add_math_card(
+            ba6,
+            tmp_dir,
+            6.74,
+            4.32,
+            6.00,
+            2.36,
+            "3. Chuyển dịch Miền (In-Domain vs OOD)",
+            [
+                r"$p_{\mathrm{train}}(\mathrm{Adobe240:\;93\;clip}) \;\neq\; p_{\mathrm{test}}(\mathrm{Rubik\;120\;FPS})$"
+            ],
+            [
+                "• Adobe240: IFNet K=4 thắng FILM +0.85 dB PSNR.",
+                "• Rubik 120 FPS (OOD): FILM nhờ 51K cảnh Vimeo-90K nhỉnh",
+                "  +0.54 dB PSNR, nhưng IFNet vẫn thắng SSIM (0.9083) & nhanh 2.4×!",
+            ],
+            border_hex="#CE1628",
+            bg_hex="#FAE7E9",
+            eq_fs=10.4,
+            note_fs=9.5,
+        )
+        _set_notes(
+            ba6,
+            "[Phụ lục Q&A A6] Trả lời câu hỏi: Anti-Bleed Gate chịu bóng đổ, Scene-Cut EMD, chống data leakage và Domain Shift.",
         )
 
         OUT_PPTX.parent.mkdir(parents=True, exist_ok=True)

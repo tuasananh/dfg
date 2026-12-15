@@ -10,10 +10,10 @@
 
 ## 1. Checklist Chuẩn bị Trước Giờ Bảo vệ (2 phút trước khi lên bảng)
 
-Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_slides.pptx` (**38 slide** mẫu HUST chính thức, kết hợp **minh họa trực quan trên frame Rubik/xe đạp thật** với **8 slide cơ sở Toán học & Lý thuyết Học máy** chuẩn công thức LaTeX để sẵn sàng phản biện mọi câu hỏi lý thuyết của Thầy Thân Quang Khoát; **không chuyển cảnh slide, không fade**, chỉ dùng **Appear tức thì** từng bước giống Beamer; nhúng sẵn **5 video MP4 H.264**, không cần live demo):
+Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_slides.pptx` (**30 slide mạch chính** siêu trực quan trên frame Rubik/xe đạp thật + **6 slide Phụ lục Q&A `A1`–`A6`** nằm ngay sau trang Cảm ơn & Q&A để trả lời mọi câu hỏi lý thuyết sâu của Thầy Thân Quang Khoát mà không làm đứt mạch kể chuyện 11 phút; **0 chuyển cảnh slide, 0 fade**, dùng **Appear tức thì** trên mạch chính và **hiện sẵn 100%** trên Phụ lục `A1`–`A6`; nhúng sẵn **5 video MP4 H.264**, không cần live demo):
 
-1. Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa đọc sẵn **Speaker Notes** và xem đồng hồ đếm giờ.
-2. Bấm chạy thử nhanh các video nhúng tại **Slide 31** (Truck + HSV Flow), **Slide 32** (Cyclist Style Ablation), **Slide 34** (Rubik 120 FPS GT vs IFNet), và **Slide 35** (Video gốc 30 FPS 1.5s vs Kết quả IFNet 4× Slow-Motion 5.9s).
+1. Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa xem sẵn **Speaker Notes** và bảng mã nhảy nhanh Phụ lục Q&A (`31`–`36`) ở ngay Slide 30.
+2. Bấm chạy thử nhanh các video nhúng tại **Slide 23** (Truck + HSV Flow), **Slide 24** (Cyclist Style Ablation), **Slide 26** (Rubik 120 FPS GT vs IFNet), và **Slide 27** (Video gốc 30 FPS 1.5s vs Kết quả IFNet 4× Slow-Motion 5.9s).
 3. Nếu cần dựng lại 9 hình minh họa phương pháp (`docs/report/images/method_01..09.png`) và tệp `.pptx`, chạy:
    ```bash
    uv run python scripts/generate_method_figures.py
@@ -22,18 +22,27 @@ Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_sli
 
 ---
 
-## 2. Kịch bản & Bản đồ 38 Slide (11:00 liền mạch + 8 Slide Lá chắn Lý thuyết cho Q&A)
+## 2. Kịch bản Mạch chính 30 Slide (11:00 liền mạch) & 6 Slide Phụ lục Q&A (`A1`–`A6`)
 
-| Chặng | Nội dung | Slide | Slide Lý thuyết Toán/ML tích hợp |
-| :--- | :--- | :---: | :--- |
-| **Mở đầu & Phần 1** | Bìa, Mục lục, Ghosting vs VFI trên Rubik thật & 4 thách thức | 1 → 6 | **Slide 5**: Bài toán ill-posed & Nghiệm Bayes của $L_2$/$L_1$ |
-| **Phần 2** | Cơ sở lý thuyết (Flow/Warp/Occlusion, Coarse-to-Fine, $K=4$) | 7 → 12 | **Slide 9**: Optical Flow PDE, Aperture Problem & Backprop qua Bilinear Warp · **Slide 12**: Đệ quy Coarse-to-Fine, Taylor bậc 2 & Ngoại suy $K=4$ không chia $t$ |
-| **Phần 3** | Ma trận công bằng + 4 slide riêng cho FLAVR, EMA-VFI, IFNet, FILM | 13 → 19 | **Slide 19**: Phân tích Độ phức tạp Params vs Activation 5D vs Window Attention vs 2D Flow |
-| **Phần 4** | Dữ liệu Adobe240, VGG Gram Style Loss & Pipeline thực tế | 20 → 26 | **Slide 22**: Công thức 4 thành phần Loss & Cân chỉnh $\lambda=40$ · **Slide 24**: Định lý Perception–Distortion (Blau & Michaeli 2018) · **Slide 26**: Toán học Raised-Cosine, Wasserstein 1D (EMD) & Shadow-Aware Gate |
-| **Phần 5** | Benchmark 20 clip, Pareto 720p, 2 Ablation & 5 Video nhúng (gồm Gốc vs 4×) | 27 → 35 | **Slide 28**: Định nghĩa 4 độ đo (PSNR/SSIM/LPIPS/Flicker), chống data leakage & Domain Shift |
-| **Phần 6** | Kết luận, Hạn chế trung thực, Hướng phát triển & Q&A | 36 → 38 | — |
+| Chặng | Nội dung | Slide | Thời lượng | Mốc đồng hồ |
+| :--- | :--- | :---: | :---: | :---: |
+| **Mở đầu & Phần 1** | Bìa, Mục lục, Ghosting vs VFI trên Rubik thật & 4 thách thức | 1 → 5 | **1:50** | `0:00 – 1:50` |
+| **Phần 2** | Cơ sở lý thuyết (Flow/Warp/Occlusion, Coarse-to-Fine 4 mức, $K=4$) | 6 → 9 | **1:45** | `1:50 – 3:35` |
+| **Phần 3** | Ma trận công bằng + 4 slide riêng cho FLAVR, EMA-VFI, IFNet, FILM | 10 → 15 | **2:20** | `3:35 – 5:55` |
+| **Phần 4** | Dữ liệu Adobe240, Trực giác VGG Gram Style Loss & Pipeline 3 cơ chế | 16 → 19 | **1:45** | `5:55 – 7:40` |
+| **Phần 5** | Benchmark 20 clip, Pareto 720p, 2 Ablation & 5 Video nhúng (S23, S24, S26, S27) | 20 → 27 | **2:45** | `7:40 – 10:25` |
+| **Phần 6** | Kết luận, Hạn chế trung thực, Hướng phát triển & **Cảm ơn / Q&A** | 28 → 30 | **0:35** | `10:25 – 11:00` |
 
-> **Mẹo trình bày 11 phút + Q&A**: Lúc thuyết trình chính, lướt nhanh các slide công thức trong **15–20 giây/slide** bằng trực giác 1 câu (không đọc từng ký hiệu); khi Thầy Thân Quang Khoát hỏi sâu vào lý thuyết ở phần Q&A, nhảy thẳng về đúng slide trong cột bên phải để chỉ trực tiếp vào công thức! Toàn bộ Speaker Notes đã được nhúng sẵn vào cả 38 slide trong file PowerPoint.
+### Bản đồ nhảy nhanh Phụ lục Q&A (nằm sau Slide 30 — gõ số slide + `Enter` trong PowerPoint)
+
+| Phím nhảy | Nhãn | Nội dung Công thức / Chứng minh (Hiện sẵn 100%, không cần click) |
+| :---: | :---: | :--- |
+| **`31` + Enter** | **A1** | Vì sao tối ưu $L_2$/$L_1$ dẫn tới ảnh mờ (Ill-posed multimodal posterior & Bayes Risk $\mathbb{E}$ / $\mathrm{median}$) |
+| **`32` + Enter** | **A2** | Backward Warping khả vi (vs Forward holes), $\mathrm{logit}(1-t)$, sai số Taylor bậc 2 ($\|a\|/8$) & ngoại suy $K=4$ không chia $t$ |
+| **`33` + Enter** | **A3** | Độ phức tạp Toán học: FLAVR 5D (`2,979 GMACs`, `5.89 GB`) vs EMA-VFI Window Attention vs IFNet 2D Cached |
+| **`34` + Enter** | **A4** | Công thức 4 Hàm Loss (`float32`): Charbonnier, Laplacian 4 mức, LPIPS, VGG Gram & cân chỉnh thực đo $\lambda = 40$ |
+| **`35` + Enter** | **A5** | Định lý Perception–Distortion (Blau & Michaeli, CVPR 2018) + Đồ thị thực chứng `Base → Style FT → FILM` |
+| **`36` + Enter** | **A6** | Toán học Pipeline (Raised-Cosine $C^1$, Wasserstein 1D/EMD, Shadow Gate) & 4 Độ đo / Chống leakage / Domain Shift |
 
 ---
 
