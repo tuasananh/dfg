@@ -59,3 +59,7 @@ docs/report/*.synctex.gz
 docs/report/*.toc
 docs/report/*.xdv
 docs/report/main.pdf
+
+# Large generated PowerPoint deck with embedded MP4 videos (rebuild via scripts/build_defense_slides.py)
+docs/slides/*.pptx
+.~lock.*#

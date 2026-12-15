@@ -132,8 +132,10 @@ uv run dfg compare --runs-dir runs --manifest data/adobe240/manifest.json --out-
 ## Capstone Deliverables & Presentation Deck
 
 - **Vietnamese Technical Report (XeLaTeX)**: [`docs/report/main.tex`](docs/report/main.tex) (`chap1.tex`–`chap6.tex`, `refs.tex`, high-DPI figures in `docs/report/images/`). Compile with `cd docs/report && latexmk -xelatex main.tex`.
-- **PowerPoint Defense Deck (12 slides + Speaker Notes)**: [`docs/slides/dfg_defense_slides.pptx`](docs/slides/dfg_defense_slides.pptx).
-- **Interactive Local HTML5 Video Deck**: [`docs/slides/index.html`](docs/slides/index.html) (embeds local H.264 demo videos inline; serve locally with `python3 -m http.server 8000` and open `http://127.0.0.1:8000/docs/slides/index.html`).
+- **HUST-Branded PowerPoint Defense Deck (25 slides, transitions, animations & 3 embedded MP4 videos)**: Generated locally to `docs/slides/dfg_defense_slides.pptx` (gitignored because of embedded H.264 video size) via [`scripts/build_defense_slides.py`](scripts/build_defense_slides.py):
+  ```bash
+  uv run --with python-pptx python scripts/build_defense_slides.py
+  ```
 - **Timed 11-Minute Speaker Script & Top-12 Q&A Guide**: [`docs/slides/DEFENSE_QA_GUIDE.md`](docs/slides/DEFENSE_QA_GUIDE.md).
 
 ---
@@ -144,7 +146,7 @@ uv run dfg compare --runs-dir runs --manifest data/adobe240/manifest.json --out-
 configs/                 # Base YAML, smoke YAML, and 6 experiment configs (flavr/ifnet/emavfi x k2/k4)
 docs/
   report/                # XeLaTeX Vietnamese capstone report & high-DPI benchmark figures
-  slides/                # 12-slide PPTX deck, HTML5 video deck, and Q&A speaker guide
+  slides/                # HUST slide backgrounds, Q&A speaker guide, and generated 25-slide PPTX deck
 scripts/                 # Unified capstone benchmarking, figure plotting, and demo rendering scripts
 src/dfg/
   app.py                 # Gradio 6 interactive 4x slow-mo studio & 3-architecture race

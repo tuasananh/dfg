@@ -3,28 +3,25 @@
 - **Học phần**: Nhập môn Học máy và Khai phá dữ liệu (`IT3190`, Mã lớp: `175684`) — Đại học Bách khoa Hà Nội (SoICT)
 - **Giảng viên hướng dẫn**: Thân Quang Khoát
 - **Nhóm thực hiện**: Trần Tuấn Anh (`202416124`) · Lê Thành Trung (`202400076`) · Nguyễn Tuấn Long (`202416269`)
-- **Ngày bảo vệ**: 16/12/2025 | **Hạn nộp Teams**: 23/12/2025
-- **Tổng thời lượng mục tiêu**: **11 phút 00 giây** (dư đúng 1 phút đệm an toàn dưới trần 12 phút)
+- **Ngày bảo vệ**: 16/12/2026 | **Hạn nộp Teams**: 23/12/2026
+- **Tổng thời lượng mục tiêu**: **11 phút 00 giây** (dư đúng 1 phút đệm an toàn dưới trần 12 phút; kịch bản liền mạch cho **1 người trình bày xuyên suốt**, dễ dàng linh hoạt nếu cần chia đoạn).
 
 ---
 
 ## 1. Checklist Chuẩn bị Trước Giờ Bảo vệ (5 phút trước khi lên bảng)
 
-### 1.1 Khởi chạy 2 cửa sổ nền sẵn trên laptop RTX 4080
+### 1.1 Mở sẵn 2 cửa sổ trên laptop RTX 4080
 
-1. **Terminal 1 — Khởi chạy Gradio Studio (đã nạp sẵn trọng số IFNet K=4)**:
+1. **PowerPoint Slide Deck (25 slide mẫu HUST chính thức, tích hợp sẵn 3 video MP4, hiệu ứng chuyển cảnh & fade-in từng ý)**:
+   - Tệp trình chiếu: `docs/slides/dfg_defense_slides.pptx` (đã nhúng sẵn 3 video H.264 — không cần mở file ngoài hay chạy web server; muốn build lại sau khi sửa chữ chỉ cần chạy `uv run --with python-pptx python scripts/build_defense_slides.py`).
+   - Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa xem sẵn **Speaker Notes** và đồng hồ đếm giờ ngay trên màn hình laptop.
+   - Bấm thử trước 3 video nhúng tại **Slide 19** (Truck + HSV Flow), **Slide 20** (Cyclist Style Ablation), và **Slide 22** (Rubik 120 FPS GT vs IFNet) để bảo đảm codec phát trơn tru.
+
+2. **Cửa sổ nền — Gradio Studio cho Live Demo (Slide 23)**:
    ```bash
    uv run dfg demo --checkpoint runs/ifnet_k4_multistride/best_psnr.pt --port 7860
    ```
-   Mở sẵn trình duyệt tại `http://127.0.0.1:7860`, chọn sẵn kiến trúc `IFNet (K=4)`.
-
-2. **Terminal 2 (hoặc mở thẳng trình duyệt) — Trình chiếu Slide HTML5 tích hợp Video**:
-   ```bash
-   python3 -m http.server 8000
-   ```
-   Mở `http://127.0.0.1:8000/docs/slides/index.html` rồi nhấn phím **`F`** (toàn màn hình).
-   - Phím tắt trên bản HTML5: **`←` / `→`** chuyển slide · **`Space`** phát/dừng video đang mở · **`N`** bật/tắt ghi chú thuyết trình · **`G`** mở lưới 12 slide để nhảy nhanh lúc Q&A · bấm vào đồng hồ góc dưới phải để đếm giờ 12 phút.
-   - Bản dự phòng PowerPoint: `docs/slides/dfg_defense_slides.pptx` (có đầy đủ Speaker Notes).
+   Mở sẵn trình duyệt tại `http://127.0.0.1:7860`, chọn sẵn kiến trúc `IFNet (K=4)`. Đến Slide 23 chỉ cần `Alt+Tab` sang chạy trực tiếp.
 
 ### 1.2 Thời gian Live Demo đã đo thực tế trên RTX 4080 Laptop
 
@@ -35,88 +32,83 @@
 
 ---
 
-## 2. Kịch bản Thuyết trình Chi tiết Theo Thời gian (11:00 tổng — Chia đều 3 thành viên)
+## 2. Kịch bản Thuyết trình 25 Slide (11:00 liền mạch — 1 người trình bày)
 
-| Phần | Thành viên | Slide | Thời lượng | Mốc đồng hồ |
+| Chặng | Nội dung | Slide | Thời lượng | Mốc đồng hồ |
 | :--- | :--- | :---: | :---: | :---: |
-| **Phần 1**: Đặt vấn đề, Cơ sở lý thuyết & 3 Kiến trúc | **Trần Tuấn Anh** | 1 → 4 | **3:20** | `0:00 – 3:20` |
-| **Phần 2**: Huấn luyện Multi-Stride, Benchmark 720p, Trực quan & Style Ablation | **Lê Thành Trung** | 5 → 8 | **4:00** | `3:20 – 7:20` |
-| **Phần 3**: Context K=2 vs K=4, Kỹ thuật thực chiến 120 FPS, Live Demo & Kết luận | **Nguyễn Tuấn Long** | 9 → 12 | **3:40** | `7:20 – 11:00` |
+| **Mở đầu & Phần 1** | Bìa, Mục lục, Bài toán 4× & 4 thách thức | 1 → 5 | **2:05** | `0:00 – 2:05` |
+| **Phần 2** | Cơ sở lý thuyết (Flow, Backward Warping, Coarse-to-Fine, $K=4$) | 6 → 8 | **1:35** | `2:05 – 3:40` |
+| **Phần 3** | Ba kiến trúc ngang tầm tham số (~10–11.35M) | 9 → 12 | **2:05** | `3:40 – 5:45` |
+| **Phần 4** | Dữ liệu Adobe240, Multi-Stride Training & Inference Pipeline | 13 → 15 | **1:35** | `5:45 – 7:20` |
+| **Phần 5** | Benchmark 20 clip, Pareto 720p, 3 Video nhúng, 2 Ablation & Live Demo | 16 → 23 | **3:05** | `7:20 – 10:25` |
+| **Phần 6** | Kết luận, Hạn chế trung thực, Hướng phát triển & Q&A | 24 → 25 | **0:35** | `10:25 – 11:00` |
+
+> **Mẹo nhịp kể chuyện**: Các slide Mục lục chuyển phần (Slide 3, 6, 9, 13, 16) có hiệu ứng **Push từ phải sang** — chỉ dừng đúng **3–5 giây** để chuyển chương tự nhiên rồi bấm qua ngay, không đọc lại cả 6 dòng mục lục!
 
 ---
 
-### Phần 1 — Trần Tuấn Anh (`0:00 – 3:20`)
+### Mở đầu & Phần 1 — Bài toán & Thách thức (`0:00 – 2:05`)
 
-#### Slide 1 — Trang bìa & Giới thiệu (`0:00 – 0:30` · 30 giây)
-> "Em xin chào Thầy Thân Quang Khoát và các bạn. Hôm nay nhóm em gồm Trần Tuấn Anh, Lê Thành Trung và Nguyễn Tuấn Long xin trình bày bài tập lớn môn Nhập môn Học máy với đề tài **Deep Frame Generation**: nghiên cứu, tự xây dựng từ đầu và so sánh công bằng ba trường phái kiến trúc học sâu cho bài toán nội suy khung hình video 4× — tức là biến video 30 FPS thông thường thành 120 FPS quay chậm mượt mà — đồng thời đối chiếu với mô hình tiền huấn luyện Google FILM và kiểm chứng định lượng trên video 120 FPS tự quay ngoài thực tế."
+- **Slide 1 — Trang bìa (`0:00 – 0:25`)**:
+  > "Em xin chào Thầy Thân Quang Khoát và Hội đồng. Hôm nay em xin đại diện nhóm gồm Trần Tuấn Anh, Lê Thành Trung và Nguyễn Tuấn Long trình bày đề tài **Deep Frame Generation**: nghiên cứu, tự huấn luyện từ đầu và so sánh công bằng ba trường phái kiến trúc học sâu cho bài toán nội suy khung hình video 4× (30 → 120 FPS), đối chiếu với pretrained **Google FILM** và kiểm chứng định lượng trên video 120 FPS tự quay thực tế."
+- **Slide 2 — Mục lục tổng quan (`0:25 – 0:45`)**:
+  > "Bài trình bày đi qua 6 phần theo mạch câu chuyện: từ bài toán thực tế và cơ sở lý thuyết, đến 3 kiến trúc ngang tầm tham số, quy trình huấn luyện và pipeline thực tế, trọng tâm là các kết quả benchmark cùng 3 ablation study, Live Demo và kết luận."
+- **Slide 3 — Chuyển Phần 1 (`0:45 – 0:50`)**: *"Đầu tiên, vì sao bài toán này lại khó?"*
+- **Slide 4 — Vì sao không thể chỉ lấy trung bình khung hình? (`0:50 – 1:25`)**:
+  > *(Bấm 3 nhịp fade-in theo sơ đồ bên phải)* "Điện thoại phổ thông quay 30 FPS, còn quay 240 FPS gốc rất kén sáng và nặng bộ nhớ. Nếu chỉ lấy trung bình $(I_0 + I_1)/2$, phép cộng không hề mô hình hóa chuyển động mà chỉ tạo hai bóng ma (**ghosting**) chồng lên nhau. **Video Frame Interpolation (VFI)** dùng mạng học sâu ước lượng quỹ đạo để sinh ra khung hình trung gian sắc nét."
+- **Slide 5 — Mục tiêu 4× Slow-Motion & 4 Thách thức (`1:25 – 2:05`)**:
+  > "Mọi mô hình đều tuân thủ chung một contract: nhận $K$ khung hình neo ($K=2$ hoặc $K=4$) và sinh đúng 3 khung tại $t = 0.25, 0.50, 0.75$, nâng số khung từ $N$ lên $4N - 3$. Bốn thách thức xuyên suốt đề tài là: chuyển động nhanh 40–80 px có gia tốc và rẽ cong; vùng che khuất (**occlusion / disocclusion**); nghịch lý PSNR cao nhưng ảnh vẫn mờ do hàm loss $L_1$/Charbonnier; và giới hạn **12 GB VRAM** trên laptop kèm lỗi cắt cảnh, rung nền tĩnh ở video thật."
 
-#### Slide 2 — Đặt vấn đề & Động lực (`0:30 – 1:20` · 50 giây)
-> "Thoạt nghe, nhiều người nghĩ tạo khung hình ở giữa chỉ cần lấy trung bình hai khung hình liền kề $(I_0 + I_1)/2$. Nhưng như hình bên trái, phép lấy trung bình hoàn toàn không tạo ra chuyển động mà chỉ sinh hai bóng ma mờ chồng lên nhau. Để tạo hiệu ứng 4× slow-motion, mô hình phải sinh đúng ba khung hình tại $t = 0.25, 0.50, 0.75$ cho mỗi khoảng, nâng tổng số khung hình từ $N$ lên $4N - 3$.
-> Trong quá trình làm bài, nhóm trực tiếp đối mặt với bốn thách thức lớn: chuyển động nhanh 40 đến 80 pixel có gia tốc và quỹ đạo cong; vùng bị che khuất và mới lộ ra (occlusion); sự đánh đổi giữa điểm PSNR cao nhưng ảnh vẫn mờ; và cuối cùng là giới hạn 12 GB VRAM trên laptop kèm các lỗi thực tế như cắt cảnh đột ngột và rung nền tĩnh."
+### Phần 2 — Cơ sở lý thuyết (`2:05 – 3:40`)
 
-#### Slide 3 — Các khối nền tảng cốt lõi (`1:20 – 2:20` · 60 giây)
-> "Các kiến trúc VFI hiện đại giải quyết bài toán này dựa trên ba trụ cột chính.
-> Thứ nhất là **Optical Flow kết hợp Backward Warping**: thay vì tự vẽ lại từng pixel từ đầu, mô hình dự đoán trường chuyển động rồi kéo ngược pixel sắc nét từ $I_0$ và $I_1$ về thời điểm $t$ bằng nội suy song tuyến tính. Dùng kéo ngược vì nó điền kín mọi pixel không để lại lỗ trống và khả vi để lan truyền ngược, kết hợp mặt nạ che khuất $M_t$ để chọn đúng khung hình còn nhìn rõ vùng bị che.
-> Thứ hai là ước lượng **Coarse-to-Fine**: ở ảnh gốc, một bộ lọc $3 \times 3$ rất khó nhìn xa 64 pixel; nhưng khi thu nhỏ xuống tỷ lệ $1/8$, 64 pixel chỉ còn 8 pixel nên mạng bắt hướng tổng thể rất dễ, rồi phóng gấp đôi dần qua 4 mức và chỉ sửa phần sai số dư.
-> Thứ ba là mở rộng **ngữ cảnh thời gian từ $K=2$ lên $K=4$**: như biểu đồ góc dưới phải, nếu chỉ nhìn hai khung $I_0, I_1$, mô hình buộc phải nối thẳng; thêm hai khung biên $I_{-1}$ và $I_2$ giúp nắm bắt được độ cong và gia tốc chuyển động."
+- **Slide 6 — Chuyển Phần 2 (`2:05 – 2:10`)**: *"Các kiến trúc VFI hiện đại giải quyết bài toán này bằng ba trụ cột."*
+- **Slide 7 — Optical Flow, Backward Warping & Occlusion Mask (`2:10 – 2:55`)**:
+  > *(Bấm 3 nhịp fade-in)* "Thay vì vẽ lại toàn bộ ảnh từ đầu, mạng dự đoán **Optical Flow** để kéo trực tiếp pixel sắc nét từ $I_0$ và $I_1$. Ta dùng **Backward Warping** chứ không dùng Forward Splatting vì kéo ngược điền kín 100% ảnh đích không để lại lỗ trống và khả vi mượt qua bilinear interpolation. Sau đó **Occlusion Mask** $M_t \in [0, 1]$ tự học chọn pixel từ khung nào ở những vùng bị che khuất."
+- **Slide 8 — Coarse-to-Fine Pyramid & Context Window $K = 4$ (`2:55 – 3:40`)**:
+  > "Phía trên: bộ lọc $3 \times 3$ ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ về tỷ lệ $1/8$ thì 64 pixel chỉ còn 8 pixel — mạng bắt hướng tổng thể rồi phóng đôi ×2 qua từng tầng và chỉ sửa phần residual. *(Bấm fade-in nửa dưới)* Phía dưới: nếu chỉ nhìn $K=2$, mô hình buộc phải nối thẳng; bổ sung khung quá khứ $I_{-1}$ và tương lai $I_2$ giúp nắm bắt được độ cong và gia tốc chuyển động."
 
-#### Slide 4 — Ba kiến trúc ngang tầm tham số (`2:20 – 3:20` · 60 giây)
-> "Để cuộc so sánh thực sự công bằng, cả ba kiến trúc tự huấn luyện đều được nhóm cân chỉnh gọn trong cùng ngân sách từ 9.99 đến 11.35 triệu tham số và chung một chuẩn đệm biên bội số 64:
-> - **FLAVR (9.99M)** đại diện cho hướng 3D CNN không dùng Optical Flow, dùng tích chập tách biệt $(2+1)$D sinh một lượt cả 3 khung hình — rất gọn về cấu trúc nhưng dễ sinh bóng ma khi chuyển động vượt tầm nhìn và tiêu tốn VRAM cao nhất do giữ tensor 5 chiều.
-> - **EMA-VFI (10.96M)** đại diện cho hướng lai CNN và Transformer: chỉ tính Cross-Frame Attention trong cửa sổ $8 \times 8$ dịch chuyển 4 pixel ở tầng $H/8$ và $H/4$ để tránh tràn 12 GB VRAM, dẫn đường cho 3 tầng flow.
-> - **IFNet (11.35M)** đại diện cho hướng Optical Flow tường minh 4 tỷ lệ ($1/8 \to 1/1$): nhóm tách biệt hẳn nhánh trích đặc trưng khỏi nhánh ước lượng flow và ngoại suy flow sang $I_{-1}, I_2$ bằng công thức $F_{t\to -1} = 2F_{t\to 0} - F_{t\to 1}$ không chứa phép chia cho $t$ để tránh bùng nổ số học.
-> Ngoài ra, nhóm tích hợp thêm **Google FILM** (34.44M tham số, lớn gấp 3 lần, học sẵn trên hơn 51 nghìn cảnh Vimeo-90K) làm thước đo đối chiếu bên ngoài. Tiếp theo bạn Lê Thành Trung sẽ trình bày phần huấn luyện và kết quả benchmark."
+### Phần 3 — Ba kiến trúc ngang tầm tham số (`3:40 – 5:45`)
 
----
+- **Slide 9 — Chuyển Phần 3 (`3:40 – 3:45`)**: *"Nhóm đưa ba trường phái kiến trúc vào một cuộc đua công bằng."*
+- **Slide 10 — Ma trận so sánh ngang tầm (~10–11.35M) (`3:45 – 4:20`)**:
+  > "Cả ba mô hình tự huấn luyện từ đầu đều được cân chỉnh gọn trong dải **9.99–11.35 triệu tham số**, chung padding bội số 64, chung dữ liệu Adobe240 và ngân sách GPU 12 GB: **FLAVR** (3D CNN không dùng flow), **EMA-VFI** (lai Shifted-Window Transformer), và **IFNet** (Optical Flow 4 tỷ lệ). Đặt cạnh đó là **Google FILM** (34.44M tham số — lớn gấp 3 lần, pretrained trên 51K cảnh Vimeo-90K) làm mốc đối chiếu khách quan."
+- **Slide 11 — FLAVR (3D CNN) và EMA-VFI (Hybrid Transformer) (`4:20 – 5:05`)**:
+  > "Bên trái là **FLAVR (9.99M)**: dùng tích chập tách biệt $(2+1)$D, gọn nhất và 1 lượt forward sinh luôn cả 3 khung hình, nhưng không có warping nên vượt receptive field là sinh bóng ma, đồng thời tensor 5D ngốn VRAM và GMACs rất nặng. *(Bấm fade-in cột phải)* Bên phải là **EMA-VFI (10.96M)**: để tránh Attention toàn ảnh $O((HW)^2)$ tràn 12 GB VRAM, nhóm giới hạn Cross-Frame Attention trong cửa sổ $8 \times 8$ dịch 4 pixel ở $H/8$ và $H/4$; giữ cạnh tốt hơn FLAVR nhưng độ trễ 720p vẫn cao (640 ms)."
+- **Slide 12 — IFNet · 11.35M: Multiscale Optical Flow + Refinement U-Net (`5:05 – 5:45`)**:
+  > "Kiến trúc thứ ba là **IFNet (11.35M)** gồm 4 khối ước lượng flow từ $1/8 \to 1/1$ ghép với Refinement U-Net 4 mức. Hai chi tiết thiết kế then chốt giúp IFNet vượt trội: *(click 1)* tách riêng Context Encoder khỏi nhánh ước lượng flow và cộng dồn flow ở `float32` để trường flow sạch nhiễu; *(click 2)* ngoại suy flow về $I_{-1}, I_2$ bằng công thức $F(t \to -1) = 2\cdot F(t \to 0) - F(t \to 1)$ không chứa phép chia cho $t$, an toàn tuyệt đối về số học."
 
-### Phần 2 — Lê Thành Trung (`3:20 – 7:20`)
+### Phần 4 — Huấn luyện & Pipeline thực tế (`5:45 – 7:20`)
 
-#### Slide 5 — Dữ liệu, Multi-Stride & Hàm mất mát (`3:20 – 4:15` · 55 giây)
-> "Cảm ơn Tuấn Anh. Về dữ liệu, nhóm sử dụng bộ chuẩn thực tế **Adobe240-fps** gồm 133 clip và 124,139 khung hình, phân tách tuyệt đối theo từng clip (93 train, 20 val, 20 test) để tuyệt đối không rò rỉ dữ liệu. Một kinh nghiệm thực tế đáng nhớ là đợt chạy đầu nhóm vô tình giải nén nhầm nhánh 30 FPS khiến cả ba mô hình kẹt PSNR quanh 23 dB; sau khi kiểm tra từng khung hình và chuyển về luồng 240 FPS gốc, điểm lập tức tăng vọt hơn 12 dB.
-> Để mô hình chạy tốt trên video 30 FPS và 20 FPS ngoài đời thay vì chỉ quen 60 FPS, nhóm dùng chiến lược **Multi-Stride Training** với đồng thời 4 bước nhảy 4, 8, 12 và 16 trên vùng cắt $384 \times 384$, chạy AMP `bfloat16` với kích thước batch hiệu dụng bằng 8 trong 15 epoch. Hàm mất mát tính ở `float32` gồm Charbonnier, Laplacian Pyramid 4 mức và VGG LPIPS. Như đồ thị bên phải, cả bốn mô hình đều hội tụ êm, trong đó IFNet ($K=4$) dẫn đầu với 36.42 dB trên tập kiểm định chỉ sau 4 giờ huấn luyện."
+- **Slide 13 — Chuyển Phần 4 (`5:45 – 5:50`)**: *"Tiếp theo là quy trình huấn luyện và pipeline xử lý video thực tế."*
+- **Slide 14 — Dữ liệu Adobe240, Multi-Stride Training & Hội tụ (`5:50 – 6:40`)**:
+  > "133 clip Adobe240 được tách độc lập theo thư mục clip (93 train / 20 val / 20 test) để tuyệt đối chống **data leakage**. Một bài học thực tế nhớ đời là đợt đầu nhóm giải nén nhầm nhánh 30 FPS khiến cả 3 mạng kẹt ở 23 dB; sửa sang luồng 240 FPS gốc lập tức bật lên 36 dB. Nhóm dùng **Multi-Stride Training** (stride 4, 8, 12, 16), crop $384 \times 384$, mixed precision `bfloat16`, effective batch = 8, composite loss ở `float32` (Charbonnier + Laplacian + VGG LPIPS). Đồ thị bên phải cho thấy cả 4 mô hình hội tụ êm sau 15 epoch, dẫn đầu là IFNet $K=4$ đạt Val **36.42 dB** sau 4 giờ trên RTX 4080."
+- **Slide 15 — Pipeline Inference cho Video Thực tế (`6:40 – 7:20`)**:
+  > "Để chạy ổn định video 1080p/4K dài nhiều phút trong 12 GB VRAM, nhóm xây dựng pipeline 5 bước: đọc ghi streaming FFmpeg với RAM hằng số, **Scene-Cut Guard** ($0.5\text{ MAD} + 0.5\text{ EMD}$) phát hiện cắt cảnh đột ngột để chặn bóng ma, chia ô **Raised-Cosine Spatial Tiling** 768 px không lộ đường nối, và **Shadow-Aware Static-Background Anti-Bleed Gate** khóa sắc nét vùng nền tĩnh chịu được bóng đổ."
 
-#### Slide 6 — Kết quả Benchmark chính & Biên Pareto 720p HD (`4:15 – 5:25` · 70 giây)
-> "Để tránh đánh giá lệch vào một vài clip đầu danh sách, nhóm lấy đúng 10 cửa sổ trải đều trên mỗi clip trong đủ 20 clip kiểm thử chưa từng thấy — tức 200 khoảng hay 600 khung hình cho mỗi mức stride.
-> Bảng số liệu và hai đồ thị cho thấy ba phát hiện cốt lõi:
-> Thứ nhất, **IFNet ($K=4$)** vượt trội toàn diện nhóm tự huấn luyện: đạt **30.04 dB** ở Stride 8, bỏ xa FLAVR (27.80 dB) và EMA-VFI (27.72 dB) hơn 2.2 dB, đồng thời nhỉnh hơn cả Google FILM 34.4M ở PSNR (+0.85 dB), SSIM và Temporal Flicker. Tuy nhiên, FILM vẫn giữ chỉ số thị giác LPIPS tốt nhất (0.1142 so với 0.1163).
-> Thứ hai, **ít tham số không có nghĩa là chạy nhanh**: FLAVR nhẹ tham số nhất (9.99M) nhưng lại tốn tới gần **3,000 GMACs** và **5.89 GB VRAM** ở 720p do tích chập 3D, đồng thời LPIPS vọt hơn gấp đôi lên 0.2340 ở Stride 12.
-> Thứ ba, trên biểu đồ Pareto góc dưới phải, họ IFNet thống trị rõ rệt: bản $K=2$ nhanh nhất ở 16.4 FPS, còn bản $K=4$ đạt **13.0 FPS** ở 720p — **nhanh gấp 2.4 lần FILM và 1.7 lần FLAVR** với chỉ **2.69 GB VRAM**."
+### Phần 5 — Thực nghiệm, Ablation Study & Live Demo (`7:20 – 10:25`)
 
-#### Slide 7 — So sánh trực quan & Video Demo 2×2 (`5:25 – 6:25` · 60 giây)
-> *(Thao tác HTML5: chỉ vào ảnh phóng đại 10 giây, sau đó bấm nhanh tab `▶ Xe bán tải 2×2 Grid` khoảng 8 giây và `▶ Người đi xe đạp 2×2` khoảng 10 giây)*
-> "Nhìn trực tiếp vào ảnh phóng đại vùng chuyển động mạnh nhất ở Stride 8 và video lưới 2×2:
-> Ở cảnh **xe bán tải** chuyển động cứng, IFNet đạt tới **22.88 dB**, bỏ xa FILM (16.35 dB) và giữ sắc nét từng chi tiết lưới tản nhiệt, đèn pha sát ảnh thật.
-> Ở cảnh khó nhất là **người đi xe đạp** chạy nhanh: FLAVR hoàn toàn vỡ thành bóng ma (15.76 dB); IFNet đặt đúng vị trí thân xe và người, nhưng khi soi kỹ so với FILM (18.21 dB) thì tay lái và nếp áo của IFNet vẫn hơi mềm hơn. Câu hỏi rất thú vị đặt ra là: độ mờ này do Adobe240 nhỏ hay do hàm mất mát Charbonnier/L1 đang ép mạng lấy trung bình?"
+- **Slide 16 — Chuyển Phần 5 (`7:20 – 7:25`)**: *"Bây giờ là kết quả thực nghiệm trên 20 clip chưa từng thấy và 3 kiểm chứng quan trọng."*
+- **Slide 17 — Kết quả chính trên 20 Unseen Clips (`7:25 – 8:05`)**:
+  > "Giao thức đánh giá lấy đều 10 cửa sổ trên từng clip trong đủ 20 clip test (600 khung/stride). **IFNet ($K=4$)** dẫn đầu PSNR ở cả 3 mức chuyển động: đạt **30.04 dB** ở Stride 8, hơn FLAVR và EMA-VFI trên **2.2 dB** và vượt cả Google FILM 34.4M (**+0.85 dB**). Ở chiều ngược lại, FLAVR tăng LPIPS vọt lên 0.2340 ở Stride 12 vì không warp pixel, còn FILM vẫn giữ LPIPS tốt nhất (`0.1142`)."
+- **Slide 18 — Biên Pareto 720p HD (`8:05 – 8:35`)**:
+  > "Đo phần cứng 720p trên RTX 4080 lộ ra nghịch lý thú vị: **FLAVR** nhẹ tham số nhất (9.99M) nhưng tensor 5D đẩy lên gần **2,979 GMACs** và **5.89 GB VRAM**! Ngược lại, họ **IFNet** thống trị biên Pareto: bản $K=4$ đạt **13.0 FPS** (nhanh **2.4× FILM** và **1.7× FLAVR**) chỉ tốn **2.69 GB VRAM**, còn bản $K=2$ đạt **16.4 FPS**."
+- **Slide 19 — Video nhúng 1: Xe bán tải 720p & HSV Optical Flow (`8:35 – 8:55`)**:
+  > *(Bấm phát video ngay trên slide ~6 giây)* "Đây là video trực tiếp IFNet 4× đặt cạnh bản đồ HSV Optical Flow. Trường flow bám chặt thân xe bán tải, giữ sắc nét lưới tản nhiệt và đèn pha — đạt **22.88 dB** trên vùng phóng đại so với FILM **16.35 dB**."
+- **Slide 20 — Ablation 1 & Video nhúng 2: VGG-16 Gram Style Loss (`8:55 – 9:25`)**:
+  > *(Bấm phát video 3 khung cạnh nhau ~6 giây)* "Ở cảnh xe đạp chạy nhanh, IFNet Base đúng vị trí nhưng tay lái hơi mềm so với FILM. Giữ nguyên 93 clip Adobe240 và chỉ fine-tune thêm **3 epoch (44 phút)** với **VGG-16 Gram Style Loss ($\lambda = 40$)**, độ nét tay lái và nếp áo bật lên gần sát FILM, LPIPS cải thiện ở cả Stride 8 và 12, đổi lại PSNR giảm 0.52 dB (còn 29.52 dB, vẫn hơn FILM 29.19 dB) — minh chứng rõ ràng cho **Perception–Distortion Tradeoff**."
+- **Slide 21 — Ablation 2: Context Window $K = 2$ vs $K = 4$ (`9:25 – 9:45`)**:
+  > "Đối chứng IFNet $K=2$ cho thấy chỉ tăng **+3.6% tham số** lên $K=4$ đã kéo PSNR tăng **+1.41 dB** ở Stride 8, và tăng **+2.6 đến +3.0 dB** trên các clip hành động khó nhất bên trái biểu đồ — chính $K=4$ là bước ngoặt đưa IFNet (30.04 dB) vượt mốc FILM (29.19 dB)."
+- **Slide 22 — Out-of-Domain 120 FPS & Video nhúng 3: Giải Rubik tự quay (`9:45 – 10:05`)**:
+  > *(Bấm phát video 120 FPS GT vs IFNet ~6 giây)* "Để kiểm chứng công tâm ngoài miền Adobe240, nhóm tự quay clip giải Rubik 120 FPS gốc bằng iPhone, chủ động bỏ 75% khung xuống 30 FPS rồi nội suy ngược và chấm thẳng 405 khung Ground Truth thật. Bật **Anti-Bleed Gate** tăng thẳng **+0.57 dB** lên **33.09 dB** và đạt **SSIM 0.9083 cao nhất toàn bộ 7 cấu hình** (vượt cả FILM). Đồng thời nhóm ghi nhận trung thực FILM nhỉnh hơn +0.54 dB PSNR ngoài miền nhờ 51K cảnh Vimeo-90K."
+- **Slide 23 — Live Demo Checkpoint (`10:05 – 10:25`)**:
+  > *(Nếu còn đủ ~40 giây, `Alt+Tab` sang Gradio chạy `demo1_truck_rigid_30fps.mp4` tắt Flow ~20s và thuyết minh trực tiếp trong lúc GPU chạy; nếu sát mốc 11 phút thì giữ lại chạy lúc Q&A)* "Em xin demo trực tiếp Gradio Studio trên RTX 4080 với IFNet $K=4$: nạp clip xe bán tải 720p 45 khung hình, GPU nội suy ra đúng 177 khung trong ~20 giây với đỉnh 2.74 GB VRAM."
 
-#### Slide 8 — Ablation 1: Tinh chỉnh VGG-16 Gram Style Loss (`6:25 – 7:20` · 55 giây)
-> *(Thao tác HTML5: có thể bấm nhanh tab `▶ Video Style Ablation` ~8 giây nếu dư nhịp)*
-> "Để kiểm chứng thẳng giả thuyết đó, nhóm giữ nguyên 100% 93 clip Adobe240 cũ, chỉ lấy trọng số IFNet vừa huấn luyện xong và tinh chỉnh thêm đúng **3 epoch (44 phút)** với duy nhất một thay đổi: bật **VGG-16 Gram-Matrix Style Loss** với trọng số $\lambda_{\text{style}} = 40$ (được cân chỉnh theo tỷ lệ độ lớn thực đo so với Charbonnier) và nâng LPIPS lên 0.25.
-> Kết quả cực kỳ ấn tượng: nhìn vào hàng trên, đôi tay nắm ghi-đông, phuộc xe và nếp áo người đi xe đạp lập tức sắc lên rõ rệt, gần như bắt kịp FILM, trong khi xe bán tải vẫn giữ ưu thế vượt trội. Về định lượng, LPIPS cải thiện ở cả Stride 8 và Stride 12, đổi lại PSNR giảm nhẹ khoảng 0.5 dB (xuống 29.52 dB, vẫn cao hơn FILM 29.19 dB) — minh họa đúng sách giáo khoa định lý **Perception–Distortion Tradeoff**. Tiếp theo bạn Nguyễn Tuấn Long sẽ trình bày Ablation 2, kiểm thử 120 FPS thực tế và Demo trực tiếp."
+### Phần 6 — Kết luận & Q&A (`10:25 – 11:00`)
 
----
-
-### Phần 3 — Nguyễn Tuấn Long (`7:20 – 11:00`)
-
-#### Slide 9 — Ablation 2: Ngữ cảnh K=2 vs K=4 trên IFNet (`7:20 – 8:15` · 55 giây)
-> "Cảm ơn Trung. Ở thí nghiệm đối chứng thứ hai, nhóm huấn luyện thêm bản **IFNet ($K=2$, 10.96M)** trên đúng cùng cấu hình 15 epoch để đo chính xác giá trị của hai khung hình biên ngoài $[I_{-1}, I_2]$.
-> Chi phí đánh đổi rất nhỏ: chỉ tăng **+3.6% tham số** (+0.39M) và thêm 339 MB VRAM. Nhưng hiệu quả ở chuyển động khó lại vượt xa kỳ vọng: ở Stride 8, PSNR bật lên tới **+1.41 dB** (từ 28.63 lên 30.04 dB), SSIM tăng +0.0337. Trên đồ thị 20 clip bên phải, ở các clip hành động khó nhất phía bên trái, $K=4$ giúp tăng vọt từ **+2.6 đến hơn +3.0 dB**.
-> Điểm rất đáng chú ý: ngay cả ở $K=2$, IFNet đã vượt cả FLAVR lẫn EMA-VFI chạy $K=4$ (khẳng định lợi thế kiến trúc Optical Flow); nhưng chính bước mở rộng lên $K=4$ là điểm ngoặt giúp IFNet **vượt qua mô hình Google FILM 34.4M**."
-
-#### Slide 10 — Kỹ thuật Thực chiến & Kiểm thử Ngoài miền 120 FPS (`8:15 – 9:25` · 70 giây)
-> *(Thao tác HTML5: bấm tab `▶ 120 FPS GT vs IFNet` hoặc `▶ Gate OFF vs ON` ~12 giây)*
-> "Để chạy ổn định trên video thực tế mọi độ phân giải, nhóm hoàn thiện đường ống 5 bước: đọc luồng FFmpeg RAM hằng số, **Scene-Cut Guard** chặn bóng ma cắt cảnh, chia ô Raised-Cosine 768 pixel không lộ đường nối, và đặc biệt là bộ lọc **Static-Background Anti-Bleed Gate**.
-> Nhằm trả lời thẳng thắn câu hỏi liệu mô hình có chỉ mạnh trong miền Adobe240 hay không, nhóm tự quay một video giải Rubik tốc độ cao ở chuẩn **120 FPS gốc bằng iPhone 11 Pro** đặt phía trên bàn phím cơ. Nhóm chủ động bỏ đi đúng 75% khung hình xuống 30 FPS rồi nội suy ngược 405 khung hình và chấm thẳng với 405 khung hình thật của camera.
-> Số liệu mang lại bằng chứng cực kỳ thuyết phục: chỉ riêng việc bật **Anti-Bleed Gate** giúp IFNet tăng thẳng **+0.57 dB PSNR** (từ 32.52 lên **33.09 dB**) và đạt **SSIM 0.9083 cao nhất toàn bộ 7 cấu hình — vượt cả FILM**, khóa sắc nét từng phím chữ trên bàn phím mà không hề làm giật ngón tay. Nhóm cũng ghi nhận rất trung thực: khi rời Adobe240 sang bối cảnh trong nhà mới, FILM nhỉnh hơn +0.54 dB PSNR nhờ được học trên hơn 51 nghìn cảnh Vimeo-90K."
-
-#### Slide 11 — Live Demo Trực tiếp (`9:25 – 10:15` · 50 giây)
-> *(Thao tác: Alt+Tab sang cửa sổ Gradio `http://127.0.0.1:7860`, nạp `demo1_truck_rigid_30fps.mp4`, nhấn chạy — tắt HSV Flow để xong trong ~20 giây, hoặc bật Flow nếu còn dư nhịp; trong lúc GPU chạy 20 giây, giải thích trực tiếp)*
-> "Bây giờ em xin chạy trực tiếp giao diện Gradio trên laptop RTX 4080 với trọng số IFNet ($K=4$). Em nạp đoạn clip xe bán tải 720p 30 FPS dài 1.5 giây (45 khung hình). Trong khoảng 20 giây, GPU xử lý toàn bộ 44 khoảng nội suy ở `bfloat16` với đỉnh bộ nhớ chỉ ~2.74 GB VRAM, xuất ra đúng **177 khung hình** theo chuẩn $4N - 3$, 0 báo động giả cắt cảnh, kéo mượt video sang gần 6 giây slow-motion 4×."
-> *(Phát video kết quả vừa sinh ra 5–6 giây rồi quay lại Slide 12 chốt bài).*
-
-#### Slide 12 — Kết luận, Hạn chế & Hướng phát triển (`10:15 – 11:00` · 45 giây)
-> "Khép lại phần trình bày, nhóm đúc kết bốn đóng góp chính: so sánh công bằng ba trường phái kiến trúc ngang tầm tham số; khẳng định IFNet ($K=4$) dẫn đầu biên Pareto ở 720p HD (30.04 dB, 13.0 FPS, 2.69 GB VRAM); ba thí nghiệm kiểm chứng định lượng rất rõ ràng về $K=4$, Style Loss và kiểm thử 120 FPS ngoài miền; cùng hệ thống xử lý video thực tế hoàn chỉnh.
-> Nhóm cũng thẳng thắn nhìn nhận các hạn chế hiện tại — chủ yếu là quy mô 93 clip của Adobe240 còn nhỏ so với Vimeo-90K, ca vật thể cực mảnh ở Stride 12 và ngưỡng cắt cảnh cố định — từ đó đề xuất hướng phát triển tiếp theo là tiền huấn luyện trên Vimeo-90K kết hợp Style Loss, mở rộng tháp flow lên mức $1/16$ và tăng tốc TensorRT FP16 để vượt 30 FPS thời gian thực.
-> Em xin thay mặt nhóm cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe. Nhóm rất mong nhận được câu hỏi và góp ý của Thầy ạ!"
+- **Slide 24 — Kết luận, Hạn chế trung thực & Hướng phát triển (`10:25 – 10:55`)**:
+  > "Khép lại bài trình bày, nhóm đúc kết 3 đóng góp cốt lõi: IFNet ($K=4$) dẫn đầu biên Pareto (30.04 dB, 13.0 FPS, 2.69 GB VRAM), 3 thí nghiệm ablation định lượng rõ ràng, và pipeline xử lý video thực tế hoàn chỉnh. Nhóm thẳng thắn nhìn nhận 2 hạn chế về quy mô 93 clip Adobe240 và ca biên Stride 12 / ngưỡng Scene-Cut cố định, từ đó đề xuất hướng phát triển pretrain Vimeo-90K + Style Loss, mở rộng flow pyramid 5 mức cùng TensorRT FP16 đạt >30 FPS real-time."
+- **Slide 25 — Cảm ơn & Q&A (`10:55 – 11:00`)**:
+  > "Em xin cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe! Nhóm rất mong nhận được câu hỏi và góp ý của Thầy ạ."
 
 ---
 
