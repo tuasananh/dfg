@@ -1,9 +1,9 @@
 """Build the HUST-themed 25-slide defense PowerPoint deck for Deep Frame Generation (dfg).
 
 Uses official HUST slide backgrounds (matching ~/repos/lingine visual identity),
-clean booktabs-style tables, crisp HUST-palette diagrams, native OOXML slide
-transitions (Fade/Push), selective on-click Fade-in animations, and 3 embedded
-H.264 comparison demo videos.
+clean booktabs-style tables, crisp HUST-palette diagrams, pure click-and-show
+slides (no transitions or animations), and 5 embedded H.264 demo videos
+(including side-by-side Original 30 FPS vs 4x Slow-Motion).
 
 Run:
     uv run --with python-pptx python scripts/build_defense_slides.py
@@ -27,7 +27,6 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
-from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,132 +61,6 @@ SECTIONS = [
     "5. Thực nghiệm & Ablation Study",
     "6. Kết luận & Hướng phát triển",
 ]
-
-
-# ---------------------------------------------------------------------------
-# OOXML Helpers: Native Transitions & On-Click Fade-In Animations
-# ---------------------------------------------------------------------------
-def add_slide_transition(slide, kind: str = "fade", speed: str = "med") -> None:
-    """Attach a native ECMA-376 <p:transition> element (PowerPoint + LibreOffice)."""
-    sld = slide._element
-    existing = sld.find(qn("p:transition"))
-    if existing is not None:
-        sld.remove(existing)
-
-    p_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
-    trans = etree.Element(f"{{{p_ns}}}transition", spd=speed)
-    if kind == "push":
-        etree.SubElement(trans, f"{{{p_ns}}}push", dir="l")
-    elif kind == "wipe":
-        etree.SubElement(trans, f"{{{p_ns}}}wipe", dir="l")
-    else:
-        etree.SubElement(trans, f"{{{p_ns}}}fade")
-
-    # Insert right after <p:clrMapOvr> (or <p:cSld>), before <p:timing>
-    timing = sld.find(qn("p:timing"))
-    if timing is not None:
-        sld.insert(list(sld).index(timing), trans)
-    else:
-        sld.append(trans)
-
-
-def add_click_fade_animations(slide, shape_groups: list[list[object]]) -> None:
-    """Add clean ECMA-376 on-click Fade-in animations for groups of shapes.
-
-    Each entry in `shape_groups` is revealed together on one click.
-    Never call on slides with embedded videos (preserves native media timing).
-    """
-    if not shape_groups:
-        return
-    sld = slide._element
-    if sld.find(qn("p:timing")) is not None:
-        return  # Keep existing media/custom timing untouched
-
-    p = "http://schemas.openxmlformats.org/presentationml/2006/main"
-    nid = [2]
-
-    def next_id() -> str:
-        val = str(nid[0])
-        nid[0] += 1
-        return val
-
-    timing = etree.Element(f"{{{p}}}timing")
-    tn_lst = etree.SubElement(timing, f"{{{p}}}tnLst")
-    root_par = etree.SubElement(tn_lst, f"{{{p}}}par")
-    root_ctn = etree.SubElement(
-        root_par, f"{{{p}}}cTn", id="1", dur="indefinite", restart="never", nodeType="tmRoot"
-    )
-    root_child = etree.SubElement(root_ctn, f"{{{p}}}childTnLst")
-
-    seq = etree.SubElement(root_child, f"{{{p}}}seq", concurrent="1", nextAc="seek")
-    seq_ctn = etree.SubElement(
-        seq, f"{{{p}}}cTn", id=next_id(), dur="indefinite", nodeType="mainSeq"
-    )
-    seq_child = etree.SubElement(seq_ctn, f"{{{p}}}childTnLst")
-
-    for group in shape_groups:
-        spids = [str(sh.shape_id) for sh in group if sh is not None]
-        if not spids:
-            continue
-        # Outer click-step par
-        step_par = etree.SubElement(seq_child, f"{{{p}}}par")
-        step_ctn = etree.SubElement(step_par, f"{{{p}}}cTn", id=next_id(), fill="hold")
-        st_lst = etree.SubElement(step_ctn, f"{{{p}}}stCondLst")
-        etree.SubElement(st_lst, f"{{{p}}}cond", delay="indefinite")
-        step_child = etree.SubElement(step_ctn, f"{{{p}}}childTnLst")
-
-        # Inner trigger par
-        inner_par = etree.SubElement(step_child, f"{{{p}}}par")
-        inner_ctn = etree.SubElement(inner_par, f"{{{p}}}cTn", id=next_id(), fill="hold")
-        ist_lst = etree.SubElement(inner_ctn, f"{{{p}}}stCondLst")
-        etree.SubElement(ist_lst, f"{{{p}}}cond", delay="0")
-        inner_child = etree.SubElement(inner_ctn, f"{{{p}}}childTnLst")
-
-        for idx, spid in enumerate(spids):
-            epar = etree.SubElement(inner_child, f"{{{p}}}par")
-            ectn = etree.SubElement(
-                epar,
-                f"{{{p}}}cTn",
-                id=next_id(),
-                presetID="10",
-                presetClass="entr",
-                presetSubtype="0",
-                fill="hold",
-                nodeType="clickEffect" if idx == 0 else "withEffect",
-            )
-            est = etree.SubElement(ectn, f"{{{p}}}stCondLst")
-            etree.SubElement(est, f"{{{p}}}cond", delay="0")
-            echild = etree.SubElement(ectn, f"{{{p}}}childTnLst")
-
-            # Set visibility = visible
-            set_el = etree.SubElement(echild, f"{{{p}}}set")
-            cbhvr = etree.SubElement(set_el, f"{{{p}}}cBhvr")
-            etree.SubElement(cbhvr, f"{{{p}}}cTn", id=next_id(), dur="1", fill="hold")
-            tgt = etree.SubElement(cbhvr, f"{{{p}}}tgtEl")
-            etree.SubElement(tgt, f"{{{p}}}spTgt", spid=spid)
-            attr_lst = etree.SubElement(cbhvr, f"{{{p}}}attrNameLst")
-            etree.SubElement(attr_lst, f"{{{p}}}attrName").text = "style.visibility"
-            to_el = etree.SubElement(set_el, f"{{{p}}}to")
-            etree.SubElement(to_el, f"{{{p}}}strVal", val="visible")
-
-            # Smooth 320ms fade-in
-            anim_eff = etree.SubElement(
-                echild, f"{{{p}}}animEffect", transition="in", filter="fade"
-            )
-            cb2 = etree.SubElement(anim_eff, f"{{{p}}}cBhvr")
-            etree.SubElement(cb2, f"{{{p}}}cTn", id=next_id(), dur="320")
-            tgt2 = etree.SubElement(cb2, f"{{{p}}}tgtEl")
-            etree.SubElement(tgt2, f"{{{p}}}spTgt", spid=spid)
-
-    prev_lst = etree.SubElement(seq, f"{{{p}}}prevCondLst")
-    c_prev = etree.SubElement(prev_lst, f"{{{p}}}cond", evt="onPrev", delay="0")
-    etree.SubElement(etree.SubElement(c_prev, f"{{{p}}}tgtEl"), f"{{{p}}}sldTgt")
-
-    next_lst = etree.SubElement(seq, f"{{{p}}}nextCondLst")
-    c_next = etree.SubElement(next_lst, f"{{{p}}}cond", evt="onNext", delay="0")
-    etree.SubElement(etree.SubElement(c_next, f"{{{p}}}tgtEl"), f"{{{p}}}sldTgt")
-
-    sld.append(timing)
 
 
 # ---------------------------------------------------------------------------
@@ -1239,7 +1112,6 @@ def new_hust_slide(
     slide_num: int,
     *,
     subtitle: str = "",
-    transition: str = "fade",
 ):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     bg = ASSETS / ("text-slide-sub-169.png" if subtitle else "text-slide-169.png")
@@ -1282,7 +1154,6 @@ def new_hust_slide(
         color=HUST_RED,
         align=PP_ALIGN.RIGHT,
     )
-    add_slide_transition(slide, kind=transition)
     return slide
 
 
@@ -1292,7 +1163,6 @@ def add_section_toc_slide(prs: Presentation, active_idx: int | None, slide_num: 
         prs,
         "Mục lục",
         slide_num,
-        transition="push" if active_idx is not None else "fade",
     )
     start_y = 1.48
     step_y = 0.82
@@ -1351,8 +1221,8 @@ def build_deck() -> None:
             ("v1", DEMO_DIR / "demo1_truck_ifnet_and_flow.mp4", "2.0"),
             ("v2", DEMO_DIR / "demo2_cyclist_style_ablation.mp4", "2.5"),
             ("v3", DEMO_DIR / "demo5_rubiks120_ifnet_vs_gt.mp4", "6.0"),
-            ("live1", DEMO_DIR / "inputs/demo1_truck_rigid_30fps.mp4", "0.5"),
-            ("live2", DEMO_DIR / "demo5_rubiks120_input_30fps.mp4", "1.5"),
+            ("orig", DEMO_DIR / "inputs/demo1_truck_rigid_30fps.mp4", "0.5"),
+            ("slow4x", DEMO_DIR / "per_model/demo1_ifnet.mp4", "2.0"),
         ]
         for key, vpath, ts in poster_specs:
             pout = tmp_dir / f"poster_{key}.png"
@@ -1429,7 +1299,7 @@ Hôm nay em xin đại diện nhóm trình bày bài tập lớn môn Nhập mô
             active_idx=None,
             slide_num=1,
             notes="""[0:25 – 0:45]
-Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý thuyết, sau đó phân tích 3 kiến trúc ngang tầm tham số, quy trình huấn luyện và pipeline thực tế, trọng tâm là các kết quả thực nghiệm cùng 3 ablation study, Live Demo và kết luận.""",
+Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý thuyết, sau đó phân tích 3 kiến trúc ngang tầm tham số, quy trình huấn luyện và pipeline thực tế, trọng tâm là các kết quả thực nghiệm cùng 3 ablation study, video so sánh gốc vs 4× slow-motion và kết luận.""",
         )
 
         # ===================================================================
@@ -1446,7 +1316,7 @@ Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý
         # SLIDE 4 — Why Frame Averaging Fails (Visual Story Hook)
         # ===================================================================
         s4 = new_hust_slide(prs, "Vì sao không thể chỉ lấy trung bình khung hình?", 3)
-        b1 = _add_bullet_item(
+        _add_bullet_item(
             s4,
             0.68,
             1.55,
@@ -1455,7 +1325,7 @@ Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý
             "Thực tế quay phim: ",
             "Điện thoại phổ thông quay 30 FPS; quay 240 FPS gốc rất kén sáng và nặng bộ nhớ.",
         )
-        b2 = _add_bullet_item(
+        _add_bullet_item(
             s4,
             0.68,
             2.85,
@@ -1464,7 +1334,7 @@ Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý
             "Lấy trung bình (I₀ + I₁)/2: ",
             "Không mô hình hóa chuyển động — chỉ tạo 2 bóng ma (ghosting) chồng lên nhau.",
         )
-        b3 = _add_bullet_item(
+        _add_bullet_item(
             s4,
             0.68,
             4.25,
@@ -1474,7 +1344,6 @@ Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý
             "Dùng mạng học sâu ước lượng quỹ đạo để sinh khung hình trung gian sắc nét.",
         )
         _add_picture_fit(s4, d_ghost, 6.15, 1.25, 6.55, 5.35, tmp_dir)
-        add_click_fade_animations(s4, [[b1], [b2], [b3]])
         _set_notes(
             s4,
             """[0:50 – 1:30]
@@ -1487,7 +1356,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
         s5 = new_hust_slide(prs, "Mục tiêu 4× Slow-Motion & Bốn thách thức kỹ thuật", 4)
         _add_picture_fit(s5, d_time, 0.72, 1.12, 11.9, 2.25, tmp_dir)
 
-        c1 = _add_bullet_item(
+        _add_bullet_item(
             s5,
             0.75,
             3.65,
@@ -1497,7 +1366,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Dịch chuyển 40–80 px/frame kèm tăng tốc và rẽ cong.",
             size=15.5,
         )
-        c2 = _add_bullet_item(
+        _add_bullet_item(
             s5,
             6.85,
             3.65,
@@ -1507,7 +1376,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Vùng nền bị che khuất / mới lộ ra dễ gây bóng ma nếu trộn thô.",
             size=15.5,
         )
-        c3 = _add_bullet_item(
+        _add_bullet_item(
             s5,
             0.75,
             5.15,
@@ -1517,7 +1386,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Hàm loss thiên về L1/Charbonnier làm mềm chi tiết chuyển động nhanh.",
             size=15.5,
         )
-        c4 = _add_bullet_item(
+        _add_bullet_item(
             s5,
             6.85,
             5.15,
@@ -1527,7 +1396,6 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Attention toàn ảnh tràn bộ nhớ; video thật gặp cắt cảnh và rung nền tĩnh.",
             size=15.5,
         )
-        add_click_fade_animations(s5, [[c1, c2], [c3, c4]])
         _set_notes(
             s5,
             """[1:30 – 2:10]
@@ -1549,7 +1417,7 @@ Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–
         # SLIDE 7 — Optical Flow & Backward Warping
         # ===================================================================
         s7 = new_hust_slide(prs, "Optical Flow, Backward Warping & Occlusion Mask", 6)
-        w1 = _add_bullet_item(
+        _add_bullet_item(
             s7,
             0.68,
             1.48,
@@ -1558,7 +1426,7 @@ Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–
             "Tái sử dụng pixel gốc: ",
             "Thay vì vẽ lại toàn bộ ảnh, mạng dự đoán Optical Flow để kéo trực tiếp pixel sắc nét từ I₀, I₁.",
         )
-        w2 = _add_bullet_item(
+        _add_bullet_item(
             s7,
             0.68,
             3.00,
@@ -1567,7 +1435,7 @@ Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–
             "Vì sao dùng Backward Warping? ",
             "Không tạo lỗ trống như Forward Splatting và khả vi hoàn toàn qua bilinear interpolation.",
         )
-        w3 = _add_bullet_item(
+        _add_bullet_item(
             s7,
             0.68,
             4.72,
@@ -1577,7 +1445,6 @@ Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–
             "Tự học chọn pixel từ I₀ (Mₜ ≈ 1) hay I₁ (Mₜ ≈ 0) tại các vùng bị che khuất.",
         )
         _add_picture_fit(s7, d_warp, 6.25, 1.15, 6.45, 5.55, tmp_dir)
-        add_click_fade_animations(s7, [[w1], [w2], [w3]])
         _set_notes(
             s7,
             """[2:15 – 3:00]
@@ -1601,7 +1468,7 @@ Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping. Sở dĩ
         )
         _add_picture_fit(s8, d_c2f, 0.72, 1.50, 11.85, 2.25, tmp_dir)
 
-        t2_title = _add_textbox(
+        _add_textbox(
             s8,
             0.72,
             3.92,
@@ -1612,8 +1479,7 @@ Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping. Sở dĩ
             bold=True,
             color=GREEN,
         )
-        t2_fig = _add_picture_fit(s8, d_k2k4, 0.72, 4.35, 11.85, 2.35, tmp_dir)
-        add_click_fade_animations(s8, [[t2_title, t2_fig]])
+        _add_picture_fit(s8, d_k2k4, 0.72, 4.35, 11.85, 2.35, tmp_dir)
         _set_notes(
             s8,
             """[3:00 – 3:45]
@@ -1682,7 +1548,7 @@ Phía dưới: với K=2 mô hình buộc phải giả định chuyển động 
             italic_row=3,
             font_size=13.8,
         )
-        co10 = _add_callout(
+        _add_callout(
             s10,
             0.72,
             5.48,
@@ -1693,7 +1559,6 @@ Phía dưới: với K=2 mô hình buộc phải giả định chuyển động 
             bg=HUST_RED_SOFT,
             size=15.2,
         )
-        add_click_fade_animations(s10, [[co10]])
         _set_notes(
             s10,
             """[3:50 – 4:25]
@@ -1760,7 +1625,7 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
         )
 
         # Right column: EMA-VFI + Shifted-window diagram
-        e_hdr = _add_textbox(
+        _add_textbox(
             s11,
             6.95,
             1.22,
@@ -1771,7 +1636,7 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             bold=True,
             color=HUST_RED,
         )
-        e1 = _add_bullet_item(
+        _add_bullet_item(
             s11,
             6.95,
             1.85,
@@ -1782,7 +1647,7 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             size=15.0,
             bullet_color=HUST_RED,
         )
-        e2 = _add_bullet_item(
+        _add_bullet_item(
             s11,
             6.95,
             3.05,
@@ -1793,9 +1658,8 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             size=15.0,
             bullet_color=HUST_RED,
         )
-        e_fig = _add_picture_fit(s11, d_win, 6.95, 4.12, 5.75, 2.50, tmp_dir)
+        _add_picture_fit(s11, d_win, 6.95, 4.12, 5.75, 2.50, tmp_dir)
 
-        add_click_fade_animations(s11, [[e_hdr, e1, e2, e_fig]])
         _set_notes(
             s11,
             """[4:25 – 5:10]
@@ -1809,7 +1673,7 @@ Bên phải là EMA-VFI: dùng Cross-Frame Attention kết hợp 3 tầng flow. 
         s12 = new_hust_slide(prs, "IFNet · 11.35M: Multiscale Optical Flow + Refinement U-Net", 11)
         _add_picture_fit(s12, d_ifnet, 0.68, 1.15, 11.95, 3.25, tmp_dir)
 
-        i1 = _add_bullet_item(
+        _add_bullet_item(
             s12,
             0.75,
             4.65,
@@ -1820,7 +1684,7 @@ Bên phải là EMA-VFI: dùng Cross-Frame Attention kết hợp 3 tầng flow. 
             size=15.0,
             bullet_color=GREEN,
         )
-        i2 = _add_bullet_item(
+        _add_bullet_item(
             s12,
             6.80,
             4.65,
@@ -1831,7 +1695,6 @@ Bên phải là EMA-VFI: dùng Cross-Frame Attention kết hợp 3 tầng flow. 
             size=15.0,
             bullet_color=HUST_RED,
         )
-        add_click_fade_animations(s12, [[i1], [i2]])
         _set_notes(
             s12,
             """[5:10 – 5:55]
@@ -1853,7 +1716,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
         # SLIDE 14 — Training Strategy + Real 30 FPS Story + Convergence
         # ===================================================================
         s14 = new_hust_slide(prs, "Dữ liệu Adobe240, Multi-Stride Training & Hội tụ", 13)
-        t1 = _add_bullet_item(
+        _add_bullet_item(
             s14,
             0.65,
             1.25,
@@ -1863,7 +1726,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             "133 clip Adobe240 tách độc lập theo thư mục clip (93 train / 20 val / 20 test).",
             size=14.8,
         )
-        t2 = _add_bullet_item(
+        _add_bullet_item(
             s14,
             0.65,
             2.38,
@@ -1874,7 +1737,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             size=14.8,
             bullet_color=HUST_RED,
         )
-        t3 = _add_bullet_item(
+        _add_bullet_item(
             s14,
             0.65,
             3.65,
@@ -1885,7 +1748,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             size=14.8,
             bullet_color=BLUE,
         )
-        t4 = _add_bullet_item(
+        _add_bullet_item(
             s14,
             0.65,
             4.98,
@@ -1909,7 +1772,6 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             color=GREEN,
             align=PP_ALIGN.CENTER,
         )
-        add_click_fade_animations(s14, [[t1], [t2], [t3], [t4]])
         _set_notes(
             s14,
             """[6:00 – 6:50]
@@ -1924,7 +1786,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
         s15 = new_hust_slide(prs, "Pipeline Inference cho Video Thực tế (1080p / 4K)", 14)
         _add_picture_fit(s15, d_pipe, 0.65, 1.25, 12.0, 2.35, tmp_dir)
 
-        p1 = _add_bullet_item(
+        _add_bullet_item(
             s15,
             0.72,
             3.92,
@@ -1935,7 +1797,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
             size=15.0,
             bullet_color=BLUE,
         )
-        p2 = _add_bullet_item(
+        _add_bullet_item(
             s15,
             6.78,
             3.92,
@@ -1946,7 +1808,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
             size=15.0,
             bullet_color=HUST_RED,
         )
-        p3 = _add_bullet_item(
+        _add_bullet_item(
             s15,
             0.72,
             5.32,
@@ -1957,7 +1819,6 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
             size=15.0,
             bullet_color=GREEN,
         )
-        add_click_fade_animations(s15, [[p1, p2], [p3]])
         _set_notes(
             s15,
             """[6:50 – 7:30]
@@ -2012,7 +1873,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
         _add_picture_fit(
             s17, REPORT_IMG / "motion_stride_degradation.png", 0.72, 3.56, 7.65, 3.20, tmp_dir
         )
-        co17 = _add_callout(
+        _add_callout(
             s17,
             8.55,
             3.95,
@@ -2024,7 +1885,6 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
             size=13.5,
             align=PP_ALIGN.LEFT,
         )
-        add_click_fade_animations(s17, [[co17]])
         _set_notes(
             s17,
             """[7:35 – 8:25]
@@ -2040,7 +1900,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             s18, REPORT_IMG / "quality_vs_latency_720p.png", 0.75, 1.05, 11.85, 4.45, tmp_dir
         )
 
-        k1 = _add_callout(
+        _add_callout(
             s18,
             0.72,
             5.62,
@@ -2051,7 +1911,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=HUST_RED_SOFT,
             size=13.2,
         )
-        k2 = _add_callout(
+        _add_callout(
             s18,
             4.78,
             5.62,
@@ -2062,7 +1922,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=GREEN_SOFT,
             size=13.2,
         )
-        k3 = _add_callout(
+        _add_callout(
             s18,
             8.84,
             5.62,
@@ -2073,7 +1933,6 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=BLUE_SOFT,
             size=13.2,
         )
-        add_click_fade_animations(s18, [[k1], [k2, k3]])
         _set_notes(
             s18,
             """[8:25 – 9:05]
@@ -2172,7 +2031,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
         # SLIDE 21 — Ablation 2: Context Window K=2 vs K=4
         # ===================================================================
         s21 = new_hust_slide(prs, "Ablation 2: Context Window K = 2 vs K = 4 trên IFNet", 20)
-        a1 = _add_callout(
+        _add_callout(
             s21,
             0.70,
             1.15,
@@ -2183,7 +2042,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
             bg=BLUE_SOFT,
             size=14.0,
         )
-        a2 = _add_callout(
+        _add_callout(
             s21,
             4.78,
             1.15,
@@ -2194,7 +2053,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
             bg=GREEN_SOFT,
             size=14.0,
         )
-        a3 = _add_callout(
+        _add_callout(
             s21,
             8.86,
             1.15,
@@ -2209,7 +2068,6 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
         _add_picture_fit(
             s21, REPORT_IMG / "per_clip_psnr_20clips.png", 0.70, 2.55, 11.95, 4.18, tmp_dir
         )
-        add_click_fade_animations(s21, [[a1], [a2], [a3]])
         _set_notes(
             s21,
             """[10:20 – 10:55]
@@ -2278,61 +2136,86 @@ Bật Anti-Bleed Gate tăng thẳng +0.57 dB PSNR và đẩy SSIM lên 0.9083 ca
         )
 
         # ===================================================================
-        # SLIDE 23 — Live Demo Checkpoint (Gradio on RTX 4080)
+        # SLIDE 23 — Side-by-Side Embedded Video Demo: Original vs 4x Slow-Mo
         # ===================================================================
-        s23 = new_hust_slide(prs, "Live Demo: Gradio Studio trên RTX 4080 Laptop", 22)
+        s23 = new_hust_slide(
+            prs,
+            "Demo Video: Đầu vào 30 FPS vs Kết quả 4× Slow-Motion",
+            22,
+            subtitle="So sánh trực tiếp video gốc 30 FPS (1.5 giây) và video nội suy bởi IFNet K = 4 (5.9 giây · 4N − 3 khung)",
+        )
         _add_textbox(
             s23,
-            0.72,
-            1.15,
-            5.75,
-            0.42,
-            "Clip 1 · Xe bán tải 720p (45 → 177 khung)",
-            size=16.5,
+            0.68,
+            1.42,
+            5.80,
+            0.40,
+            "Video gốc 30 FPS · 45 khung (1.5 giây)",
+            size=16.0,
             bold=True,
             color=HUST_RED,
+            align=PP_ALIGN.CENTER,
         )
-        _add_picture_fit(s23, posters["live1"], 0.72, 1.65, 5.75, 3.25, tmp_dir)
-        _add_bullet_item(
+        _add_movie_fit(
             s23,
-            0.72,
-            5.05,
-            5.75,
-            1.45,
-            "Đo thực tế: ",
-            "~20 giây (video 4×) · ~41 giây (kèm HSV Flow) · 2.74 GB VRAM · 0 báo động giả.",
-            size=14.2,
+            DEMO_DIR / "inputs/demo1_truck_rigid_30fps.mp4",
+            posters["orig"],
+            0.68,
+            1.88,
+            5.80,
+            3.35,
+        )
+        _add_textbox(
+            s23,
+            0.68,
+            5.35,
+            5.80,
+            0.85,
+            "Đầu vào 720p ở tốc độ thật (30 FPS).\nBấm video để xem chuyển động gốc.",
+            size=13.5,
+            color=INK_MUTED,
+            align=PP_ALIGN.CENTER,
         )
 
         _add_textbox(
             s23,
             6.85,
-            1.15,
-            5.75,
-            0.42,
-            "Clip 2 · Giải Rubik tự quay 540p (136 → 541 khung)",
-            size=16.5,
+            1.42,
+            5.80,
+            0.40,
+            "IFNet (K = 4) · 4× Slow-Motion · 177 khung (5.9 giây)",
+            size=16.0,
             bold=True,
-            color=BLUE,
+            color=GREEN,
+            align=PP_ALIGN.CENTER,
         )
-        _add_picture_fit(s23, posters["live2"], 6.85, 1.65, 5.75, 3.25, tmp_dir)
-        _add_bullet_item(
+        _add_movie_fit(
+            s23,
+            DEMO_DIR / "per_model/demo1_ifnet.mp4",
+            posters["slow4x"],
+            6.85,
+            1.88,
+            5.80,
+            3.35,
+        )
+        _add_textbox(
             s23,
             6.85,
-            5.05,
-            5.75,
-            1.45,
-            "Đo thực tế: ",
-            "~28 giây (video 4×) · 1.58 GB VRAM · Khóa sắc nét từng ký tự bàn phím.",
-            size=14.2,
-            bullet_color=BLUE,
+            5.35,
+            5.80,
+            0.85,
+            "Sinh thêm 132 khung trung gian (4N − 3 = 177).\nMượt 4× ở 720p — sắc nét lưới tản nhiệt và đèn pha.",
+            size=13.5,
+            bold=True,
+            color=INK,
+            align=PP_ALIGN.CENTER,
         )
         _set_notes(
             s23,
-            """[Live Demo — ~25 giây thực thi trên RTX 4080]
-Lệnh khởi chạy sẵn trước giờ bảo vệ:
-  uv run dfg demo --checkpoint runs/ifnet_k4_multistride/best_psnr.pt --port 7860
-Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV Flow để xong trong ~20 giây, hoặc bật Flow nếu dư giờ ~41 giây).""",
+            """[10:05 – 10:30]
+[Bấm phát video bên trái (1.5 giây) trước, sau đó bấm phát video bên phải (5.9 giây)]
+Để trực quan nhất hiệu quả cuối cùng của hệ thống, bên trái là đoạn video gốc 720p ở tốc độ 30 FPS chỉ dài 1.5 giây với 45 khung hình.
+Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nội suy sinh thêm 132 khung trung gian thành 177 khung hình (5.9 giây), giữ chuyển động trơn mượt và sắc nét hoàn toàn không bóng ma.""",
         )
 
         # ===================================================================
@@ -2384,10 +2267,10 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             bullet_color=GREEN,
         )
 
-        r_h1 = _add_textbox(
+        _add_textbox(
             s24, 6.95, 1.20, 5.7, 0.45, "Hạn chế trung thực", size=19.0, bold=True, color=HUST_RED
         )
-        r_l1 = _add_bullet_item(
+        _add_bullet_item(
             s24,
             6.95,
             1.78,
@@ -2398,7 +2281,7 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             size=14.5,
             bullet_color=HUST_RED,
         )
-        r_l2 = _add_bullet_item(
+        _add_bullet_item(
             s24,
             6.95,
             2.78,
@@ -2410,10 +2293,10 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             bullet_color=HUST_RED,
         )
 
-        r_h2 = _add_textbox(
+        _add_textbox(
             s24, 6.95, 4.02, 5.7, 0.45, "Hướng phát triển", size=19.0, bold=True, color=BLUE
         )
-        r_f1 = _add_bullet_item(
+        _add_bullet_item(
             s24,
             6.95,
             4.58,
@@ -2424,7 +2307,7 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             size=14.5,
             bullet_color=BLUE,
         )
-        r_f2 = _add_bullet_item(
+        _add_bullet_item(
             s24,
             6.95,
             5.30,
@@ -2435,7 +2318,7 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             size=14.5,
             bullet_color=BLUE,
         )
-        r_f3 = _add_bullet_item(
+        _add_bullet_item(
             s24,
             6.95,
             6.02,
@@ -2447,7 +2330,6 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
             bullet_color=BLUE,
         )
 
-        add_click_fade_animations(s24, [[r_h1, r_l1, r_l2], [r_h2, r_f1, r_f2, r_f3]])
         _set_notes(
             s24,
             """Tóm lại 3 đóng góp cốt lõi, nhìn nhận thẳng thắn 2 hạn chế chính về độ đa dạng dữ liệu và ca biên Stride 12, cùng 3 hướng mở rộng khả thi sau học phần: pretrain Vimeo-90K, mở rộng tháp flow 5 mức kết hợp TensorRT FP16 đạt >30 FPS real-time.""",
@@ -2458,7 +2340,6 @@ Tải lên: results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4 (tắt HSV 
         # ===================================================================
         s25 = prs.slides.add_slide(prs.slide_layouts[6])
         _apply_bg_image(s25, ASSETS / "bg-169-5.png")
-        add_slide_transition(s25, kind="fade")
         _add_textbox(
             s25,
             5.15,

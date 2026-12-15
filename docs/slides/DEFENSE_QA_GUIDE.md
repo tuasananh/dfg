@@ -8,27 +8,16 @@
 
 ---
 
-## 1. Checklist Chuẩn bị Trước Giờ Bảo vệ (5 phút trước khi lên bảng)
+## 1. Checklist Chuẩn bị Trước Giờ Bảo vệ (2 phút trước khi lên bảng)
 
-### 1.1 Mở sẵn 2 cửa sổ trên laptop RTX 4080
+Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_slides.pptx` (25 slide mẫu HUST chính thức, không hiệu ứng chuyển cảnh/animation phức tạp — chỉ bấm là hiện, đã nhúng sẵn **5 video MP4 H.264** trực tiếp trong slide, không cần chạy live demo hay chuyển cửa sổ):
 
-1. **PowerPoint Slide Deck (25 slide mẫu HUST chính thức, tích hợp sẵn 3 video MP4, hiệu ứng chuyển cảnh & fade-in từng ý)**:
-   - Tệp trình chiếu: `docs/slides/dfg_defense_slides.pptx` (đã nhúng sẵn 3 video H.264 — không cần mở file ngoài hay chạy web server; muốn build lại sau khi sửa chữ chỉ cần chạy `uv run --with python-pptx python scripts/build_defense_slides.py`).
-   - Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa xem sẵn **Speaker Notes** và đồng hồ đếm giờ ngay trên màn hình laptop.
-   - Bấm thử trước 3 video nhúng tại **Slide 19** (Truck + HSV Flow), **Slide 20** (Cyclist Style Ablation), và **Slide 22** (Rubik 120 FPS GT vs IFNet) để bảo đảm codec phát trơn tru.
-
-2. **Cửa sổ nền — Gradio Studio cho Live Demo (Slide 23)**:
+1. Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa đọc sẵn **Speaker Notes** và xem đồng hồ đếm giờ.
+2. Bấm chạy thử nhanh các video nhúng tại **Slide 19** (Truck + HSV Flow), **Slide 20** (Cyclist Style Ablation), **Slide 22** (Rubik 120 FPS GT vs IFNet), và **Slide 23** (Video gốc 30 FPS 1.5s vs Kết quả IFNet 4× Slow-Motion 5.9s).
+3. Nếu cần sửa câu chữ và build lại tệp `.pptx`, chạy:
    ```bash
-   uv run dfg demo --checkpoint runs/ifnet_k4_multistride/best_psnr.pt --port 7860
+   uv run --with python-pptx python scripts/build_defense_slides.py
    ```
-   Mở sẵn trình duyệt tại `http://127.0.0.1:7860`, chọn sẵn kiến trúc `IFNet (K=4)`. Đến Slide 23 chỉ cần `Alt+Tab` sang chạy trực tiếp.
-
-### 1.2 Thời gian Live Demo đã đo thực tế trên RTX 4080 Laptop
-
-| Clip tải lên Gradio | Đường dẫn tệp | Độ phân giải & Khung hình | HSV Flow OFF | HSV Flow ON | Peak VRAM | Khuyến nghị lúc bảo vệ |
-| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Clip 1 (Chính): Xe bán tải** | `results/capstone_demo/inputs/demo1_truck_rigid_30fps.mp4` | `1280×720`, `45 → 177` khung (`1.5s → 5.9s`) | **19.9 s** | **40.8 s** | `2.74 GB` | **Ưu tiên chạy chính!** Nếu còn dư giờ bật Flow ON (~41s); nếu sát giờ tắt Flow OFF (~20s). |
-| **Clip 2 (Phụ): Giải Rubik OOD** | `results/capstone_demo/demo5_rubiks120_input_30fps.mp4` | `960×540`, `136 → 541` khung (`4.5s → 18.0s`) | **28.4 s** | **61.1 s** | `1.58 GB` | Chạy nếu Thầy hỏi thêm về video tự quay OOD (nhớ **tắt** HSV Flow để chỉ tốn ~28s). |
 
 ---
 
@@ -40,10 +29,10 @@
 | **Phần 2** | Cơ sở lý thuyết (Flow, Backward Warping, Coarse-to-Fine, $K=4$) | 6 → 8 | **1:35** | `2:05 – 3:40` |
 | **Phần 3** | Ba kiến trúc ngang tầm tham số (~10–11.35M) | 9 → 12 | **2:05** | `3:40 – 5:45` |
 | **Phần 4** | Dữ liệu Adobe240, Multi-Stride Training & Inference Pipeline | 13 → 15 | **1:35** | `5:45 – 7:20` |
-| **Phần 5** | Benchmark 20 clip, Pareto 720p, 3 Video nhúng, 2 Ablation & Live Demo | 16 → 23 | **3:05** | `7:20 – 10:25` |
+| **Phần 5** | Benchmark 20 clip, Pareto 720p, 2 Ablation & 5 Video nhúng (gồm Gốc vs 4×) | 16 → 23 | **3:05** | `7:20 – 10:25` |
 | **Phần 6** | Kết luận, Hạn chế trung thực, Hướng phát triển & Q&A | 24 → 25 | **0:35** | `10:25 – 11:00` |
 
-> **Mẹo nhịp kể chuyện**: Các slide Mục lục chuyển phần (Slide 3, 6, 9, 13, 16) có hiệu ứng **Push từ phải sang** — chỉ dừng đúng **3–5 giây** để chuyển chương tự nhiên rồi bấm qua ngay, không đọc lại cả 6 dòng mục lục!
+> **Mẹo nhịp kể chuyện**: Slide thiết kế tối giản hoàn toàn — không chuyển cảnh, không animation rườm rà, bấm là hiện ngay. Ở các slide Mục lục chuyển phần (Slide 3, 6, 9, 13, 16) chỉ dừng 2–3 giây để dẫn sang chương mới rồi bấm qua ngay.
 
 ---
 
@@ -55,7 +44,7 @@
   > "Bài trình bày đi qua 6 phần theo mạch câu chuyện: từ bài toán thực tế và cơ sở lý thuyết, đến 3 kiến trúc ngang tầm tham số, quy trình huấn luyện và pipeline thực tế, trọng tâm là các kết quả benchmark cùng 3 ablation study, Live Demo và kết luận."
 - **Slide 3 — Chuyển Phần 1 (`0:45 – 0:50`)**: *"Đầu tiên, vì sao bài toán này lại khó?"*
 - **Slide 4 — Vì sao không thể chỉ lấy trung bình khung hình? (`0:50 – 1:25`)**:
-  > *(Bấm 3 nhịp fade-in theo sơ đồ bên phải)* "Điện thoại phổ thông quay 30 FPS, còn quay 240 FPS gốc rất kén sáng và nặng bộ nhớ. Nếu chỉ lấy trung bình $(I_0 + I_1)/2$, phép cộng không hề mô hình hóa chuyển động mà chỉ tạo hai bóng ma (**ghosting**) chồng lên nhau. **Video Frame Interpolation (VFI)** dùng mạng học sâu ước lượng quỹ đạo để sinh ra khung hình trung gian sắc nét."
+  > "Điện thoại phổ thông quay 30 FPS, còn quay 240 FPS gốc rất kén sáng và nặng bộ nhớ. Nếu chỉ lấy trung bình $(I_0 + I_1)/2$, phép cộng không hề mô hình hóa chuyển động mà chỉ tạo hai bóng ma (**ghosting**) chồng lên nhau. **Video Frame Interpolation (VFI)** dùng mạng học sâu ước lượng quỹ đạo để sinh ra khung hình trung gian sắc nét."
 - **Slide 5 — Mục tiêu 4× Slow-Motion & 4 Thách thức (`1:25 – 2:05`)**:
   > "Mọi mô hình đều tuân thủ chung một contract: nhận $K$ khung hình neo ($K=2$ hoặc $K=4$) và sinh đúng 3 khung tại $t = 0.25, 0.50, 0.75$, nâng số khung từ $N$ lên $4N - 3$. Bốn thách thức xuyên suốt đề tài là: chuyển động nhanh 40–80 px có gia tốc và rẽ cong; vùng che khuất (**occlusion / disocclusion**); nghịch lý PSNR cao nhưng ảnh vẫn mờ do hàm loss $L_1$/Charbonnier; và giới hạn **12 GB VRAM** trên laptop kèm lỗi cắt cảnh, rung nền tĩnh ở video thật."
 
@@ -63,9 +52,9 @@
 
 - **Slide 6 — Chuyển Phần 2 (`2:05 – 2:10`)**: *"Các kiến trúc VFI hiện đại giải quyết bài toán này bằng ba trụ cột."*
 - **Slide 7 — Optical Flow, Backward Warping & Occlusion Mask (`2:10 – 2:55`)**:
-  > *(Bấm 3 nhịp fade-in)* "Thay vì vẽ lại toàn bộ ảnh từ đầu, mạng dự đoán **Optical Flow** để kéo trực tiếp pixel sắc nét từ $I_0$ và $I_1$. Ta dùng **Backward Warping** chứ không dùng Forward Splatting vì kéo ngược điền kín 100% ảnh đích không để lại lỗ trống và khả vi mượt qua bilinear interpolation. Sau đó **Occlusion Mask** $M_t \in [0, 1]$ tự học chọn pixel từ khung nào ở những vùng bị che khuất."
+  > "Thay vì vẽ lại toàn bộ ảnh từ đầu, mạng dự đoán **Optical Flow** để kéo trực tiếp pixel sắc nét từ $I_0$ và $I_1$. Ta dùng **Backward Warping** chứ không dùng Forward Splatting vì kéo ngược điền kín 100% ảnh đích không để lại lỗ trống và khả vi mượt qua bilinear interpolation. Sau đó **Occlusion Mask** $M_t \in [0, 1]$ tự học chọn pixel từ khung nào ở những vùng bị che khuất."
 - **Slide 8 — Coarse-to-Fine Pyramid & Context Window $K = 4$ (`2:55 – 3:40`)**:
-  > "Phía trên: bộ lọc $3 \times 3$ ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ về tỷ lệ $1/8$ thì 64 pixel chỉ còn 8 pixel — mạng bắt hướng tổng thể rồi phóng đôi ×2 qua từng tầng và chỉ sửa phần residual. *(Bấm fade-in nửa dưới)* Phía dưới: nếu chỉ nhìn $K=2$, mô hình buộc phải nối thẳng; bổ sung khung quá khứ $I_{-1}$ và tương lai $I_2$ giúp nắm bắt được độ cong và gia tốc chuyển động."
+  > "Phía trên: bộ lọc $3 \times 3$ ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ về tỷ lệ $1/8$ thì 64 pixel chỉ còn 8 pixel — mạng bắt hướng tổng thể rồi phóng đôi ×2 qua từng tầng và chỉ sửa phần residual. Phía dưới: nếu chỉ nhìn $K=2$, mô hình buộc phải nối thẳng; bổ sung khung quá khứ $I_{-1}$ và tương lai $I_2$ giúp nắm bắt được độ cong và gia tốc chuyển động."
 
 ### Phần 3 — Ba kiến trúc ngang tầm tham số (`3:40 – 5:45`)
 
@@ -73,9 +62,9 @@
 - **Slide 10 — Ma trận so sánh ngang tầm (~10–11.35M) (`3:45 – 4:20`)**:
   > "Cả ba mô hình tự huấn luyện từ đầu đều được cân chỉnh gọn trong dải **9.99–11.35 triệu tham số**, chung padding bội số 64, chung dữ liệu Adobe240 và ngân sách GPU 12 GB: **FLAVR** (3D CNN không dùng flow), **EMA-VFI** (lai Shifted-Window Transformer), và **IFNet** (Optical Flow 4 tỷ lệ). Đặt cạnh đó là **Google FILM** (34.44M tham số — lớn gấp 3 lần, pretrained trên 51K cảnh Vimeo-90K) làm mốc đối chiếu khách quan."
 - **Slide 11 — FLAVR (3D CNN) và EMA-VFI (Hybrid Transformer) (`4:20 – 5:05`)**:
-  > "Bên trái là **FLAVR (9.99M)**: dùng tích chập tách biệt $(2+1)$D, gọn nhất và 1 lượt forward sinh luôn cả 3 khung hình, nhưng không có warping nên vượt receptive field là sinh bóng ma, đồng thời tensor 5D ngốn VRAM và GMACs rất nặng. *(Bấm fade-in cột phải)* Bên phải là **EMA-VFI (10.96M)**: để tránh Attention toàn ảnh $O((HW)^2)$ tràn 12 GB VRAM, nhóm giới hạn Cross-Frame Attention trong cửa sổ $8 \times 8$ dịch 4 pixel ở $H/8$ và $H/4$; giữ cạnh tốt hơn FLAVR nhưng độ trễ 720p vẫn cao (640 ms)."
+  > "Bên trái là **FLAVR (9.99M)**: dùng tích chập tách biệt $(2+1)$D, gọn nhất và 1 lượt forward sinh luôn cả 3 khung hình, nhưng không có warping nên vượt receptive field là sinh bóng ma, đồng thời tensor 5D ngốn VRAM và GMACs rất nặng. Bên phải là **EMA-VFI (10.96M)**: để tránh Attention toàn ảnh $O((HW)^2)$ tràn 12 GB VRAM, nhóm giới hạn Cross-Frame Attention trong cửa sổ $8 \times 8$ dịch 4 pixel ở $H/8$ và $H/4$; giữ cạnh tốt hơn FLAVR nhưng độ trễ 720p vẫn cao (640 ms)."
 - **Slide 12 — IFNet · 11.35M: Multiscale Optical Flow + Refinement U-Net (`5:05 – 5:45`)**:
-  > "Kiến trúc thứ ba là **IFNet (11.35M)** gồm 4 khối ước lượng flow từ $1/8 \to 1/1$ ghép với Refinement U-Net 4 mức. Hai chi tiết thiết kế then chốt giúp IFNet vượt trội: *(click 1)* tách riêng Context Encoder khỏi nhánh ước lượng flow và cộng dồn flow ở `float32` để trường flow sạch nhiễu; *(click 2)* ngoại suy flow về $I_{-1}, I_2$ bằng công thức $F(t \to -1) = 2\cdot F(t \to 0) - F(t \to 1)$ không chứa phép chia cho $t$, an toàn tuyệt đối về số học."
+  > "Kiến trúc thứ ba là **IFNet (11.35M)** gồm 4 khối ước lượng flow từ $1/8 \to 1/1$ ghép với Refinement U-Net 4 mức. Hai chi tiết thiết kế then chốt giúp IFNet vượt trội: thứ nhất, tách riêng Context Encoder khỏi nhánh ước lượng flow và cộng dồn flow ở `float32` để trường flow sạch nhiễu; thứ hai, ngoại suy flow về $I_{-1}, I_2$ bằng công thức $F(t \to -1) = 2\cdot F(t \to 0) - F(t \to 1)$ không chứa phép chia cho $t$, an toàn tuyệt đối về số học."
 
 ### Phần 4 — Huấn luyện & Pipeline thực tế (`5:45 – 7:20`)
 
@@ -100,8 +89,8 @@
   > "Đối chứng IFNet $K=2$ cho thấy chỉ tăng **+3.6% tham số** lên $K=4$ đã kéo PSNR tăng **+1.41 dB** ở Stride 8, và tăng **+2.6 đến +3.0 dB** trên các clip hành động khó nhất bên trái biểu đồ — chính $K=4$ là bước ngoặt đưa IFNet (30.04 dB) vượt mốc FILM (29.19 dB)."
 - **Slide 22 — Out-of-Domain 120 FPS & Video nhúng 3: Giải Rubik tự quay (`9:45 – 10:05`)**:
   > *(Bấm phát video 120 FPS GT vs IFNet ~6 giây)* "Để kiểm chứng công tâm ngoài miền Adobe240, nhóm tự quay clip giải Rubik 120 FPS gốc bằng iPhone, chủ động bỏ 75% khung xuống 30 FPS rồi nội suy ngược và chấm thẳng 405 khung Ground Truth thật. Bật **Anti-Bleed Gate** tăng thẳng **+0.57 dB** lên **33.09 dB** và đạt **SSIM 0.9083 cao nhất toàn bộ 7 cấu hình** (vượt cả FILM). Đồng thời nhóm ghi nhận trung thực FILM nhỉnh hơn +0.54 dB PSNR ngoài miền nhờ 51K cảnh Vimeo-90K."
-- **Slide 23 — Live Demo Checkpoint (`10:05 – 10:25`)**:
-  > *(Nếu còn đủ ~40 giây, `Alt+Tab` sang Gradio chạy `demo1_truck_rigid_30fps.mp4` tắt Flow ~20s và thuyết minh trực tiếp trong lúc GPU chạy; nếu sát mốc 11 phút thì giữ lại chạy lúc Q&A)* "Em xin demo trực tiếp Gradio Studio trên RTX 4080 với IFNet $K=4$: nạp clip xe bán tải 720p 45 khung hình, GPU nội suy ra đúng 177 khung trong ~20 giây với đỉnh 2.74 GB VRAM."
+- **Slide 23 — Demo Video: Đầu vào 30 FPS vs Kết quả 4× Slow-Motion (`10:05 – 10:25`)**:
+  > *(Bấm phát video bên trái 1.5 giây, sau đó bấm phát video bên phải 5.9 giây ngay trên slide)* "Để khép lại phần trực quan, bên trái là đoạn video đầu vào gốc 720p 30 FPS chỉ dài 1.5 giây với 45 khung hình. Bên phải là đầu ra 4× Slow-Motion do chính **IFNet ($K=4$)** nội suy sinh thêm 132 khung trung gian thành đúng **177 khung hình** ($4N - 3$, dài 5.9 giây), giữ chuyển động mượt mà và sắc nét từng chi tiết lưới tản nhiệt, đèn pha."
 
 ### Phần 6 — Kết luận & Q&A (`10:25 – 11:00`)
 

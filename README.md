@@ -132,7 +132,7 @@ uv run dfg compare --runs-dir runs --manifest data/adobe240/manifest.json --out-
 ## Capstone Deliverables & Presentation Deck
 
 - **Vietnamese Technical Report (XeLaTeX)**: [`docs/report/main.tex`](docs/report/main.tex) (`chap1.tex`–`chap6.tex`, `refs.tex`, high-DPI figures in `docs/report/images/`). Compile with `cd docs/report && latexmk -xelatex main.tex`.
-- **HUST-Branded PowerPoint Defense Deck (25 slides, transitions, animations & 3 embedded MP4 videos)**: Generated locally to `docs/slides/dfg_defense_slides.pptx` (gitignored because of embedded H.264 video size) via [`scripts/build_defense_slides.py`](scripts/build_defense_slides.py):
+- **HUST-Branded PowerPoint Defense Deck (25 slides, clean click-and-show & 5 embedded MP4 videos including Original 30 FPS vs 4× Slow-Mo)**: Generated locally to `docs/slides/dfg_defense_slides.pptx` (gitignored because of embedded H.264 video size) via [`scripts/build_defense_slides.py`](scripts/build_defense_slides.py):
   ```bash
   uv run --with python-pptx python scripts/build_defense_slides.py
   ```
