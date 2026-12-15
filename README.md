@@ -133,7 +133,7 @@ uv run dfg compare --runs-dir runs --manifest data/adobe240/manifest.json --out-
 
 - **Vietnamese Technical Report (XeLaTeX)**: [`docs/report/main.tex`](docs/report/main.tex) (`chap1.tex`–`chap6.tex`, `refs.tex`, high-DPI figures in `docs/report/images/`). Compile with `cd docs/report && latexmk -xelatex main.tex`.
 - **9 Reusable Real-Frame Method & Architecture Figures (300 DPI)**: Saved in `docs/report/images/method_01..09.png` via [`scripts/generate_method_figures.py`](scripts/generate_method_figures.py) (extracted directly from real self-filmed 120 FPS Rubik's / Adobe240 frames and intermediate `IFNet` / `VGG-16` tensors).
-- **HUST-Branded PowerPoint Defense Deck (30 slides, visual-first Beamer-style instant Appear click-to-show, zero transitions/fade & 5 embedded MP4 videos)**: Generated locally to `docs/slides/dfg_defense_slides.pptx` (gitignored because of embedded H.264 video size) via [`scripts/build_defense_slides.py`](scripts/build_defense_slides.py):
+- **HUST-Branded PowerPoint Defense Deck (38 slides: real-frame method visuals + 8 rigorous ML/math theory slides, Beamer-style instant Appear click-to-show, zero transitions/fade & 5 embedded MP4 videos)**: Generated locally to `docs/slides/dfg_defense_slides.pptx` (gitignored because of embedded H.264 video size) via [`scripts/build_defense_slides.py`](scripts/build_defense_slides.py):
   ```bash
   uv run python scripts/generate_method_figures.py
   uv run --with python-pptx python scripts/build_defense_slides.py
@@ -148,7 +148,7 @@ uv run dfg compare --runs-dir runs --manifest data/adobe240/manifest.json --out-
 configs/                 # Base YAML, smoke YAML, and 6 experiment configs (flavr/ifnet/emavfi x k2/k4)
 docs/
   report/                # XeLaTeX Vietnamese capstone report & high-DPI benchmark figures
-  slides/                # HUST slide backgrounds, Q&A speaker guide, and generated 30-slide PPTX deck
+  slides/                # HUST slide backgrounds, Q&A speaker guide, and generated 38-slide PPTX deck
 scripts/                 # Unified capstone benchmarking, figure plotting, and demo rendering scripts
 src/dfg/
   app.py                 # Gradio 6 interactive 4x slow-mo studio & 3-architecture race
