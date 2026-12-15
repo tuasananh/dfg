@@ -1,9 +1,10 @@
 """Build the HUST-themed 25-slide defense PowerPoint deck for Deep Frame Generation (dfg).
 
 Uses official HUST slide backgrounds (matching ~/repos/lingine visual identity),
-clean booktabs-style tables, crisp HUST-palette diagrams, pure click-and-show
-slides (no transitions or animations), and 5 embedded H.264 demo videos
-(including side-by-side Original 30 FPS vs 4x Slow-Motion).
+clean booktabs-style tables, native PowerPoint progressive architecture &
+algorithm diagrams, Beamer-style instant Appear click-to-show reveals (zero
+fade, zero slide transitions), and 5 embedded H.264 demo videos (including
+side-by-side Original 30 FPS vs 4x Slow-Motion).
 
 Run:
     uv run --with python-pptx python scripts/build_defense_slides.py
@@ -25,8 +26,9 @@ from lxml import etree
 from PIL import Image
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +53,9 @@ BLUE = RGBColor(0x1D, 0x5D, 0x9B)
 BLUE_SOFT = RGBColor(0xEF, 0xF6, 0xFF)
 GREEN = RGBColor(0x1B, 0x7F, 0x3A)
 GREEN_SOFT = RGBColor(0xEC, 0xFD, 0xF5)
+PURPLE = RGBColor(0x6D, 0x28, 0xD9)
+PURPLE_SOFT = RGBColor(0xF5, 0xF3, 0xFF)
+GRAY_SOFT = RGBColor(0xF7, 0xF7, 0xF7)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 SECTIONS = [
@@ -64,125 +69,213 @@ SECTIONS = [
 
 
 # ---------------------------------------------------------------------------
+# OOXML Helper: Beamer-Style Instant Click-to-Show (Appear, NO Fade!)
+# ---------------------------------------------------------------------------
+def add_click_appear_steps(slide, shape_groups: list[list[object]]) -> None:
+    """Reveal groups of shapes instantaneously on click (ECMA-376 Appear, presetID=1).
+
+    Exact PowerPoint equivalent of Beamer \\pause / \\onslide<k-> in ~/repos/lingine:
+    zero fade, zero motion, zero slide transitions — just instant click-to-show.
+    Never call on slides with embedded videos (preserves native media timing).
+    """
+    if not shape_groups:
+        return
+    sld = slide._element
+    if sld.find(qn("p:timing")) is not None:
+        return
+
+    p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    nid = [2]
+
+    def next_id() -> str:
+        val = str(nid[0])
+        nid[0] += 1
+        return val
+
+    timing = etree.Element(f"{{{p}}}timing")
+    tn_lst = etree.SubElement(timing, f"{{{p}}}tnLst")
+    root_par = etree.SubElement(tn_lst, f"{{{p}}}par")
+    root_ctn = etree.SubElement(
+        root_par, f"{{{p}}}cTn", id="1", dur="indefinite", restart="never", nodeType="tmRoot"
+    )
+    root_child = etree.SubElement(root_ctn, f"{{{p}}}childTnLst")
+
+    seq = etree.SubElement(root_child, f"{{{p}}}seq", concurrent="1", nextAc="seek")
+    seq_ctn = etree.SubElement(
+        seq, f"{{{p}}}cTn", id=next_id(), dur="indefinite", nodeType="mainSeq"
+    )
+    seq_child = etree.SubElement(seq_ctn, f"{{{p}}}childTnLst")
+
+    for group in shape_groups:
+        spids = [str(sh.shape_id) for sh in group if sh is not None]
+        if not spids:
+            continue
+        step_par = etree.SubElement(seq_child, f"{{{p}}}par")
+        step_ctn = etree.SubElement(step_par, f"{{{p}}}cTn", id=next_id(), fill="hold")
+        st_lst = etree.SubElement(step_ctn, f"{{{p}}}stCondLst")
+        etree.SubElement(st_lst, f"{{{p}}}cond", delay="indefinite")
+        step_child = etree.SubElement(step_ctn, f"{{{p}}}childTnLst")
+
+        inner_par = etree.SubElement(step_child, f"{{{p}}}par")
+        inner_ctn = etree.SubElement(inner_par, f"{{{p}}}cTn", id=next_id(), fill="hold")
+        ist_lst = etree.SubElement(inner_ctn, f"{{{p}}}stCondLst")
+        etree.SubElement(ist_lst, f"{{{p}}}cond", delay="0")
+        inner_child = etree.SubElement(inner_ctn, f"{{{p}}}childTnLst")
+
+        for idx, spid in enumerate(spids):
+            epar = etree.SubElement(inner_child, f"{{{p}}}par")
+            ectn = etree.SubElement(
+                epar,
+                f"{{{p}}}cTn",
+                id=next_id(),
+                presetID="1",
+                presetClass="entr",
+                presetSubtype="0",
+                fill="hold",
+                nodeType="clickEffect" if idx == 0 else "withEffect",
+            )
+            est = etree.SubElement(ectn, f"{{{p}}}stCondLst")
+            etree.SubElement(est, f"{{{p}}}cond", delay="0")
+            echild = etree.SubElement(ectn, f"{{{p}}}childTnLst")
+
+            set_el = etree.SubElement(echild, f"{{{p}}}set")
+            cbhvr = etree.SubElement(set_el, f"{{{p}}}cBhvr")
+            c_tn = etree.SubElement(cbhvr, f"{{{p}}}cTn", id=next_id(), dur="1", fill="hold")
+            c_st = etree.SubElement(c_tn, f"{{{p}}}stCondLst")
+            etree.SubElement(c_st, f"{{{p}}}cond", delay="0")
+            tgt = etree.SubElement(cbhvr, f"{{{p}}}tgtEl")
+            etree.SubElement(tgt, f"{{{p}}}spTgt", spid=spid)
+            attr_lst = etree.SubElement(cbhvr, f"{{{p}}}attrNameLst")
+            etree.SubElement(attr_lst, f"{{{p}}}attrName").text = "style.visibility"
+            to_el = etree.SubElement(set_el, f"{{{p}}}to")
+            etree.SubElement(to_el, f"{{{p}}}strVal", val="visible")
+
+    prev_lst = etree.SubElement(seq, f"{{{p}}}prevCondLst")
+    c_prev = etree.SubElement(prev_lst, f"{{{p}}}cond", evt="onPrev", delay="0")
+    etree.SubElement(etree.SubElement(c_prev, f"{{{p}}}tgtEl"), f"{{{p}}}sldTgt")
+
+    next_lst = etree.SubElement(seq, f"{{{p}}}nextCondLst")
+    c_next = etree.SubElement(next_lst, f"{{{p}}}cond", evt="onNext", delay="0")
+    etree.SubElement(etree.SubElement(c_next, f"{{{p}}}tgtEl"), f"{{{p}}}sldTgt")
+
+    sld.append(timing)
+
+
+# ---------------------------------------------------------------------------
+# Native Vector Diagram Primitives (Exact TikZ-in-PowerPoint Look)
+# ---------------------------------------------------------------------------
+def _add_node_box(
+    slide,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    title: str,
+    subtitle: str = "",
+    *,
+    border: RGBColor = BLUE,
+    bg: RGBColor = BLUE_SOFT,
+    title_color: RGBColor | None = None,
+    sub_color: RGBColor = INK,
+    title_size: float = 13.0,
+    sub_size: float = 11.2,
+    line_pt: float = 1.8,
+):
+    shp = slide.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h)
+    )
+    shp.adjustments[0] = 0.12
+    shp.shadow.inherit = False
+    shp.fill.solid()
+    shp.fill.fore_color.rgb = bg
+    shp.line.color.rgb = border
+    shp.line.width = Pt(line_pt)
+
+    tf = shp.text_frame
+    tf.word_wrap = True
+    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    tf.margin_left = Inches(0.08)
+    tf.margin_right = Inches(0.08)
+    tf.margin_top = Inches(0.04)
+    tf.margin_bottom = Inches(0.04)
+
+    t_col = title_color if title_color is not None else border
+    for idx, line in enumerate(title.split("\n")):
+        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+        p.alignment = PP_ALIGN.CENTER
+        p.line_spacing = 1.12
+        r = p.add_run()
+        r.text = line
+        r.font.name = FONT
+        r.font.size = Pt(title_size)
+        r.font.bold = True
+        r.font.color.rgb = t_col
+
+    if subtitle:
+        for line in subtitle.split("\n"):
+            p = tf.add_paragraph()
+            p.alignment = PP_ALIGN.CENTER
+            p.line_spacing = 1.12
+            p.space_before = Pt(2)
+            r = p.add_run()
+            r.text = line
+            r.font.name = FONT
+            r.font.size = Pt(sub_size)
+            r.font.bold = False
+            r.font.color.rgb = sub_color
+    return shp
+
+
+def _add_arrow(
+    slide,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    *,
+    color: RGBColor = INK,
+    width_pt: float = 1.9,
+):
+    conn = slide.shapes.add_connector(
+        MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2)
+    )
+    conn.shadow.inherit = False
+    conn.line.color.rgb = color
+    conn.line.width = Pt(width_pt)
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    ln = conn._element.spPr.find(f"{{{a}}}ln")
+    if ln is not None:
+        etree.SubElement(ln, f"{{{a}}}tailEnd", type="triangle", w="med", len="med")
+    return conn
+
+
+def _add_circle(
+    slide,
+    cx: float,
+    cy: float,
+    r: float,
+    *,
+    fill: RGBColor,
+    border: RGBColor,
+    line_pt: float = 1.5,
+):
+    shp = slide.shapes.add_shape(
+        MSO_SHAPE.OVAL, Inches(cx - r), Inches(cy - r), Inches(2 * r), Inches(2 * r)
+    )
+    shp.shadow.inherit = False
+    shp.fill.solid()
+    shp.fill.fore_color.rgb = fill
+    shp.line.color.rgb = border
+    shp.line.width = Pt(line_pt)
+    return shp
+
+
+# ---------------------------------------------------------------------------
 # Crisp HUST-Palette Matplotlib Diagrams
 # ---------------------------------------------------------------------------
 def _init_mpl() -> None:
     plt.rcParams["font.family"] = FONT
     plt.rcParams["mathtext.fontset"] = "dejavusans"
-
-
-def make_diag_ghosting(out_dir: Path) -> Path:
-    _init_mpl()
-    out = out_dir / "diag_ghosting.png"
-    fig, ax = plt.subplots(figsize=(6.4, 4.9), dpi=240)
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 7.6)
-    ax.axis("off")
-    fig.patch.set_facecolor("#FFFFFF")
-
-    def panel(x, y, w, h, fc, ec, lw=1.8):
-        r = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.05,rounding_size=0.18",
-            facecolor=fc,
-            edgecolor=ec,
-            linewidth=lw,
-        )
-        ax.add_patch(r)
-
-    # Top: I_0 and I_1
-    panel(0.3, 4.55, 4.3, 2.35, "#FAFAFA", "#7A7879")
-    ax.add_patch(
-        patches.Circle((1.35, 5.72), 0.62, facecolor="#1D5D9B", edgecolor="#143D66", lw=1.8)
-    )
-    ax.text(
-        2.45,
-        4.22,
-        r"$I_0$: vật thể bên trái",
-        ha="center",
-        va="top",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#231F20",
-    )
-
-    panel(5.4, 4.55, 4.3, 2.35, "#FAFAFA", "#7A7879")
-    ax.add_patch(
-        patches.Circle((8.65, 5.72), 0.62, facecolor="#1D5D9B", edgecolor="#143D66", lw=1.8)
-    )
-    ax.text(
-        7.55,
-        4.22,
-        r"$I_1$: vật thể bên phải",
-        ha="center",
-        va="top",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#231F20",
-    )
-
-    # Bottom: Averaging vs True VFI
-    panel(0.3, 1.05, 4.3, 2.35, "#FAE7E9", "#CE1628", lw=2.2)
-    ax.add_patch(
-        patches.Circle(
-            (1.35, 2.22),
-            0.62,
-            facecolor="#1D5D9B",
-            alpha=0.28,
-            edgecolor="#1D5D9B",
-            lw=1.2,
-            ls="--",
-        )
-    )
-    ax.add_patch(
-        patches.Circle(
-            (3.55, 2.22),
-            0.62,
-            facecolor="#1D5D9B",
-            alpha=0.28,
-            edgecolor="#1D5D9B",
-            lw=1.2,
-            ls="--",
-        )
-    )
-    ax.text(
-        2.45,
-        0.72,
-        r"Trung bình $(I_0+I_1)/2$: bóng ma",
-        ha="center",
-        va="top",
-        fontsize=12.0,
-        fontweight="bold",
-        color="#CE1628",
-    )
-
-    panel(5.4, 1.05, 4.3, 2.35, "#ECFDF5", "#1B7F3A", lw=2.2)
-    ax.annotate(
-        "",
-        xy=(8.75, 2.22),
-        xytext=(6.35, 2.22),
-        arrowprops=dict(arrowstyle="->", color="#1B7F3A", lw=2.4, alpha=0.45),
-    )
-    ax.add_patch(
-        patches.Circle((7.55, 2.22), 0.62, facecolor="#1B7F3A", edgecolor="#125527", lw=1.8)
-    )
-    ax.text(
-        7.55,
-        0.72,
-        r"Nội suy VFI ($t=0.5$): sắc nét",
-        ha="center",
-        va="top",
-        fontsize=12.0,
-        fontweight="bold",
-        color="#1B7F3A",
-    )
-
-    plt.tight_layout(pad=0.15)
-    fig.savefig(out, dpi=240, facecolor="#FFFFFF")
-    plt.close(fig)
-    return out
 
 
 def make_diag_timeline_4x(out_dir: Path) -> Path:
@@ -258,242 +351,6 @@ def make_diag_timeline_4x(out_dir: Path) -> Path:
         fontweight="bold",
         color="#CE1628",
     )
-
-    plt.tight_layout(pad=0.1)
-    fig.savefig(out, dpi=240, facecolor="#FFFFFF")
-    plt.close(fig)
-    return out
-
-
-def make_diag_backward_warp(out_dir: Path) -> Path:
-    _init_mpl()
-    out = out_dir / "diag_backward_warp.png"
-    fig, ax = plt.subplots(figsize=(6.4, 4.9), dpi=240)
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 7.6)
-    ax.axis("off")
-    fig.patch.set_facecolor("#FFFFFF")
-
-    # Top part: 5-pixel backward warping intuition
-    ax.text(
-        5.0,
-        7.25,
-        r"Backward Warping ($dx = +1$, border clamping)",
-        ha="center",
-        va="center",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#231F20",
-    )
-    vals_src = ["10", "20", "30", "40", "50"]
-    vals_dst = ["20", "30", "40", "50", "50"]
-    xs = [1.3, 2.8, 4.3, 5.8, 7.3]
-    for i, x in enumerate(xs):
-        ax.add_patch(
-            patches.Rectangle(
-                (x, 5.95), 1.35, 0.72, facecolor="#F5F5F5", edgecolor="#646262", lw=1.4
-            )
-        )
-        ax.text(
-            x + 0.675,
-            6.31,
-            vals_src[i],
-            ha="center",
-            va="center",
-            fontsize=12,
-            fontweight="bold",
-            color="#231F20",
-        )
-        ax.add_patch(
-            patches.Rectangle(
-                (x, 4.35), 1.35, 0.72, facecolor="#EFF6FF", edgecolor="#1D5D9B", lw=1.6
-            )
-        )
-        ax.text(
-            x + 0.675,
-            4.71,
-            vals_dst[i],
-            ha="center",
-            va="center",
-            fontsize=12,
-            fontweight="bold",
-            color="#1D5D9B",
-        )
-    ax.text(
-        1.12,
-        6.31,
-        r"$I_0$",
-        ha="right",
-        va="center",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#231F20",
-    )
-    ax.text(
-        1.12,
-        4.71,
-        r"$\tilde{I}_{0\to t}$",
-        ha="right",
-        va="center",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#1D5D9B",
-    )
-
-    for i in range(4):
-        ax.annotate(
-            "",
-            xy=(xs[i + 1] + 0.675, 5.93),
-            xytext=(xs[i] + 0.675, 5.09),
-            arrowprops=dict(
-                arrowstyle="->", color="#1D5D9B", lw=1.8, connectionstyle="arc3,rad=-0.12"
-            ),
-        )
-    ax.annotate(
-        "",
-        xy=(xs[4] + 0.675, 5.93),
-        xytext=(xs[4] + 0.675, 5.09),
-        arrowprops=dict(arrowstyle="->", color="#CE1628", lw=1.8),
-    )
-
-    # Divider
-    ax.plot([0.6, 9.4], [3.85, 3.85], color="#D2D2D2", lw=1.2, ls="--")
-
-    # Bottom part: 2-frame warp + Occlusion Mask
-    def rbox(x, y, w, h, text, fc, ec, tc="#231F20", fs=11.5):
-        r = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.05,rounding_size=0.16",
-            facecolor=fc,
-            edgecolor=ec,
-            lw=1.8,
-        )
-        ax.add_patch(r)
-        ax.text(
-            x + w / 2,
-            y + h / 2,
-            text,
-            ha="center",
-            va="center",
-            fontsize=fs,
-            fontweight="bold",
-            color=tc,
-        )
-
-    rbox(1.5, 2.95, 2.3, 0.62, r"$I_0$", "#231F20", "#231F20", "#FFFFFF", 13)
-    rbox(6.2, 2.95, 2.3, 0.62, r"$I_1$", "#231F20", "#231F20", "#FFFFFF", 13)
-    rbox(
-        1.3, 1.72, 2.7, 0.78, "Warp theo\n" + r"$F_{t\to 0}$", "#EFF6FF", "#1D5D9B", "#1D5D9B", 11.2
-    )
-    rbox(
-        6.0, 1.72, 2.7, 0.78, "Warp theo\n" + r"$F_{t\to 1}$", "#EFF6FF", "#1D5D9B", "#1D5D9B", 11.2
-    )
-    rbox(
-        1.3,
-        0.25,
-        7.4,
-        0.92,
-        "Hòa trộn theo Occlusion Mask $M_t$:\n"
-        + r"$\hat{I}_t^{\mathrm{merged}} = M_t \odot W_0 + (1 - M_t) \odot W_1$",
-        "#FAE7E9",
-        "#CE1628",
-        "#CE1628",
-        11.5,
-    )
-
-    ax.annotate(
-        "",
-        xy=(2.65, 2.54),
-        xytext=(2.65, 2.92),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(7.35, 2.54),
-        xytext=(7.35, 2.92),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(2.65, 1.22),
-        xytext=(2.65, 1.69),
-        arrowprops=dict(arrowstyle="->", color="#CE1628", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(7.35, 1.22),
-        xytext=(7.35, 1.69),
-        arrowprops=dict(arrowstyle="->", color="#CE1628", lw=1.8),
-    )
-
-    plt.tight_layout(pad=0.12)
-    fig.savefig(out, dpi=240, facecolor="#FFFFFF")
-    plt.close(fig)
-    return out
-
-
-def make_diag_c2f(out_dir: Path) -> Path:
-    _init_mpl()
-    out = out_dir / "diag_c2f.png"
-    fig, ax = plt.subplots(figsize=(11.6, 2.25), dpi=240)
-    ax.set_xlim(0, 12)
-    ax.set_ylim(0, 2.7)
-    ax.axis("off")
-    fig.patch.set_facecolor("#FFFFFF")
-
-    levels = [
-        (0.5, 0.90, 1.15, 0.95, "1/8\n(8 px)"),
-        (2.85, 0.72, 1.60, 1.32, "1/4\n(16 px)"),
-        (5.70, 0.52, 2.05, 1.70, "1/2\n(32 px)"),
-        (9.05, 0.34, 2.50, 2.06, "1/1 gốc\n(64 px)"),
-    ]
-    for i, (x, y, w, h, lbl) in enumerate(levels):
-        r = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.04,rounding_size=0.14",
-            facecolor="#EFF6FF",
-            edgecolor="#1D5D9B",
-            lw=2.0,
-        )
-        ax.add_patch(r)
-        ax.annotate(
-            "",
-            xy=(x + w * 0.80, y + h * 0.72),
-            xytext=(x + w * 0.20, y + h * 0.32),
-            arrowprops=dict(arrowstyle="->", color="#CE1628", lw=2.6),
-        )
-        ax.text(
-            x + w / 2,
-            y - 0.08,
-            lbl,
-            ha="center",
-            va="top",
-            fontsize=10.5,
-            fontweight="bold",
-            color="#231F20",
-        )
-        if i < len(levels) - 1:
-            nx = levels[i + 1][0]
-            ax.annotate(
-                "",
-                xy=(nx - 0.08, 1.38),
-                xytext=(x + w + 0.08, 1.38),
-                arrowprops=dict(arrowstyle="->", color="#E59C0A", lw=2.4),
-            )
-            ax.text(
-                (x + w + nx) / 2,
-                1.56,
-                r"$\times 2 + \Delta$",
-                ha="center",
-                va="bottom",
-                fontsize=10.5,
-                fontweight="bold",
-                color="#B45309",
-            )
 
     plt.tight_layout(pad=0.1)
     fig.savefig(out, dpi=240, facecolor="#FFFFFF")
@@ -599,212 +456,6 @@ def make_diag_shifted_window(out_dir: Path) -> Path:
         ax.set_title(title, fontsize=11.0, fontweight="bold", color="#231F20", pad=6)
 
     plt.tight_layout(pad=0.35)
-    fig.savefig(out, dpi=240, facecolor="#FFFFFF")
-    plt.close(fig)
-    return out
-
-
-def make_diag_ifnet(out_dir: Path) -> Path:
-    _init_mpl()
-    out = out_dir / "diag_ifnet.png"
-    fig, ax = plt.subplots(figsize=(11.8, 3.05), dpi=240)
-    ax.set_xlim(0, 13.6)
-    ax.set_ylim(0, 3.65)
-    ax.axis("off")
-    fig.patch.set_facecolor("#FFFFFF")
-
-    def box(x, y, w, h, txt, fc, ec, tc="#231F20", fs=10.5):
-        r = patches.FancyBboxPatch(
-            (x, y),
-            w,
-            h,
-            boxstyle="round,pad=0.04,rounding_size=0.14",
-            facecolor=fc,
-            edgecolor=ec,
-            lw=1.9,
-        )
-        ax.add_patch(r)
-        ax.text(
-            x + w / 2,
-            y + h / 2,
-            txt,
-            ha="center",
-            va="center",
-            fontsize=fs,
-            fontweight="bold",
-            color=tc,
-        )
-
-    box(
-        0.2,
-        1.35,
-        2.0,
-        1.05,
-        "Anchors K = 4\n" + r"$[I_{-1}, I_0, I_1, I_2],\, t$",
-        "#F3F4F6",
-        "#4E4B4C",
-        "#231F20",
-        10.5,
-    )
-
-    # Top branch: 4 Flow blocks
-    scales = ["Flow 1/8", "Flow 1/4", "Flow 1/2", "Flow 1/1"]
-    fx = [2.85, 4.55, 6.25, 7.95]
-    for i, x in enumerate(fx):
-        box(x, 2.30, 1.38, 0.90, scales[i] + "\n(float32)", "#ECFDF5", "#1B7F3A", "#1B7F3A", 10.0)
-        if i > 0:
-            ax.annotate(
-                "",
-                xy=(x - 0.04, 2.75),
-                xytext=(fx[i - 1] + 1.42, 2.75),
-                arrowprops=dict(arrowstyle="->", color="#1B7F3A", lw=2.0),
-            )
-
-    # Bottom branch: Context Encoder -> Backward Warping
-    box(
-        2.85,
-        0.62,
-        3.15,
-        0.95,
-        "Context Encoder (tách riêng)\nFeature 4 mức [H .. H/8]",
-        "#EFF6FF",
-        "#1D5D9B",
-        "#1D5D9B",
-        10.2,
-    )
-    box(
-        6.55,
-        0.62,
-        2.78,
-        0.95,
-        "Backward Warping\nẢnh + Feature K = 4",
-        "#FDF8E6",
-        "#B45309",
-        "#B45309",
-        10.2,
-    )
-
-    # Refinement U-Net & Output
-    box(
-        10.05,
-        1.15,
-        3.30,
-        1.55,
-        "Refinement U-Net (4 mức)\n"
-        + r"$\Delta M,\; \Delta\mathrm{RGB},\; \mathrm{gate}$"
-        + "\n"
-        + r"$\Rightarrow \hat{I}_t$",
-        "#FAE7E9",
-        "#CE1628",
-        "#CE1628",
-        11.0,
-    )
-
-    # Connectors
-    ax.annotate(
-        "",
-        xy=(2.82, 2.75),
-        xytext=(2.24, 2.05),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(2.82, 1.10),
-        xytext=(2.24, 1.65),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(6.50, 1.10),
-        xytext=(6.04, 1.10),
-        arrowprops=dict(arrowstyle="->", color="#1D5D9B", lw=2.0),
-    )
-    ax.annotate(
-        "",
-        xy=(8.64, 1.62),
-        xytext=(8.64, 2.26),
-        arrowprops=dict(arrowstyle="->", color="#1B7F3A", lw=2.0),
-    )
-    ax.annotate(
-        "",
-        xy=(10.00, 2.25),
-        xytext=(9.37, 2.75),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-    ax.annotate(
-        "",
-        xy=(10.00, 1.55),
-        xytext=(9.37, 1.10),
-        arrowprops=dict(arrowstyle="->", color="#231F20", lw=1.8),
-    )
-
-    ax.text(
-        6.8,
-        0.14,
-        r"Đầu ra: $\hat{I}_t = M \odot W_0 + (1 - M) \odot W_1 + \sigma(\mathrm{gate}) \odot \Delta\mathrm{RGB}$",
-        ha="center",
-        va="center",
-        fontsize=11.5,
-        fontweight="bold",
-        color="#231F20",
-    )
-
-    plt.tight_layout(pad=0.1)
-    fig.savefig(out, dpi=240, facecolor="#FFFFFF")
-    plt.close(fig)
-    return out
-
-
-def make_diag_pipeline(out_dir: Path) -> Path:
-    _init_mpl()
-    out = out_dir / "diag_pipeline.png"
-    fig, ax = plt.subplots(figsize=(12.0, 2.25), dpi=240)
-    ax.set_xlim(0, 12.6)
-    ax.set_ylim(0, 2.3)
-    ax.axis("off")
-    fig.patch.set_facecolor("#FFFFFF")
-
-    stages = [
-        ("1. FFmpeg Stream", "Sliding buffer\nRAM hằng số", "#EFF6FF", "#1D5D9B"),
-        ("2. Scene-Cut Guard", "0.5 MAD + 0.5 EMD\nChặn ghost cắt cảnh", "#FAE7E9", "#CE1628"),
-        ("3. Spatial Tiling", "Raised-Cosine 768 px\nPadding bội 64", "#ECFDF5", "#1B7F3A"),
-        ("4. Anti-Bleed Gate", "Shadow-aware\nKhóa nền tĩnh", "#FAE7E9", "#CE1628"),
-        ("5. H.264 + Audio", "yuv420p\nAudio chậm 0.25×", "#F5F3FF", "#6D28D9"),
-    ]
-    w = 2.15
-    gap = 0.42
-    for i, (top, bot, fc, ec) in enumerate(stages):
-        x = 0.12 + i * (w + gap)
-        r = patches.FancyBboxPatch(
-            (x, 0.35),
-            w,
-            1.55,
-            boxstyle="round,pad=0.05,rounding_size=0.16",
-            facecolor=fc,
-            edgecolor=ec,
-            lw=2.2,
-        )
-        ax.add_patch(r)
-        ax.text(
-            x + w / 2,
-            1.48,
-            top,
-            ha="center",
-            va="center",
-            fontsize=10.8,
-            fontweight="bold",
-            color=ec,
-        )
-        ax.text(x + w / 2, 0.78, bot, ha="center", va="center", fontsize=9.8, color="#231F20")
-        if i < len(stages) - 1:
-            ax.annotate(
-                "",
-                xy=(x + w + gap - 0.04, 1.12),
-                xytext=(x + w + 0.04, 1.12),
-                arrowprops=dict(arrowstyle="->", color="#4E4B4C", lw=2.2),
-            )
-
-    plt.tight_layout(pad=0.1)
     fig.savefig(out, dpi=240, facecolor="#FFFFFF")
     plt.close(fig)
     return out
@@ -1205,15 +856,10 @@ def build_deck() -> None:
     with tempfile.TemporaryDirectory(prefix="dfg_hust_slides_") as tmp:
         tmp_dir = Path(tmp)
 
-        # Generate crisp diagrams
-        d_ghost = make_diag_ghosting(tmp_dir)
+        # Generate Matplotlib diagrams (timelines / smooth curves / attention grids)
         d_time = make_diag_timeline_4x(tmp_dir)
-        d_warp = make_diag_backward_warp(tmp_dir)
-        d_c2f = make_diag_c2f(tmp_dir)
         d_k2k4 = make_diag_k2_vs_k4(tmp_dir)
         d_win = make_diag_shifted_window(tmp_dir)
-        d_ifnet = make_diag_ifnet(tmp_dir)
-        d_pipe = make_diag_pipeline(tmp_dir)
 
         # Extract crisp video poster frames
         posters: dict[str, Path] = {}
@@ -1313,41 +959,121 @@ Bài trình bày đi qua 6 phần: bắt đầu từ bài toán và cơ sở lý
         )
 
         # ===================================================================
-        # SLIDE 4 — Why Frame Averaging Fails (Visual Story Hook)
+        # SLIDE 4 — Why Frame Averaging Fails (Native Progressive Diagram)
         # ===================================================================
         s4 = new_hust_slide(prs, "Vì sao không thể chỉ lấy trung bình khung hình?", 3)
         _add_bullet_item(
             s4,
             0.68,
-            1.55,
+            1.45,
             5.2,
-            1.05,
+            1.10,
             "Thực tế quay phim: ",
             "Điện thoại phổ thông quay 30 FPS; quay 240 FPS gốc rất kén sáng và nặng bộ nhớ.",
         )
-        _add_bullet_item(
+        s4_b2 = _add_bullet_item(
             s4,
             0.68,
-            2.85,
+            2.80,
             5.2,
-            1.15,
+            1.20,
             "Lấy trung bình (I₀ + I₁)/2: ",
             "Không mô hình hóa chuyển động — chỉ tạo 2 bóng ma (ghosting) chồng lên nhau.",
         )
-        _add_bullet_item(
+        s4_b3 = _add_bullet_item(
             s4,
             0.68,
             4.25,
             5.2,
-            1.20,
+            1.25,
             "Video Frame Interpolation (VFI): ",
             "Dùng mạng học sâu ước lượng quỹ đạo để sinh khung hình trung gian sắc nét.",
         )
-        _add_picture_fit(s4, d_ghost, 6.15, 1.25, 6.55, 5.35, tmp_dir)
+
+        # Native right-side 2x2 visual diagram (reveals progressively with clicks!)
+        # Top row (visible immediately): I_0 and I_1
+        _add_node_box(s4, 6.25, 1.35, 3.05, 1.85, "", border=INK_MUTED, bg=GRAY_SOFT, line_pt=1.5)
+        _add_circle(s4, 7.05, 2.28, 0.42, fill=BLUE, border=INK)
+        _add_textbox(
+            s4,
+            6.25,
+            3.25,
+            3.05,
+            0.38,
+            "I₀: vật thể bên trái",
+            size=13.0,
+            bold=True,
+            color=INK,
+            align=PP_ALIGN.CENTER,
+        )
+
+        _add_node_box(s4, 9.65, 1.35, 3.05, 1.85, "", border=INK_MUTED, bg=GRAY_SOFT, line_pt=1.5)
+        _add_circle(s4, 11.90, 2.28, 0.42, fill=BLUE, border=INK)
+        _add_textbox(
+            s4,
+            9.65,
+            3.25,
+            3.05,
+            0.38,
+            "I₁: vật thể bên phải",
+            size=13.0,
+            bold=True,
+            color=INK,
+            align=PP_ALIGN.CENTER,
+        )
+
+        # Click 1: Naive averaging ghosting box + bullet 2
+        s4_g_box = _add_node_box(
+            s4, 6.25, 3.92, 3.05, 1.85, "", border=HUST_RED, bg=HUST_RED_SOFT, line_pt=2.0
+        )
+        s4_g_c1 = _add_circle(s4, 7.05, 4.85, 0.42, fill=RGBColor(0xB8, 0xCE, 0xE6), border=BLUE)
+        s4_g_c2 = _add_circle(s4, 8.50, 4.85, 0.42, fill=RGBColor(0xB8, 0xCE, 0xE6), border=BLUE)
+        s4_g_lbl = _add_textbox(
+            s4,
+            6.25,
+            5.82,
+            3.05,
+            0.68,
+            "(I₀ + I₁)/2: 2 bóng ma mờ\n(Ghosting)",
+            size=12.8,
+            bold=True,
+            color=HUST_RED,
+            align=PP_ALIGN.CENTER,
+        )
+
+        # Click 2: True VFI sharp box + bullet 3
+        s4_v_box = _add_node_box(
+            s4, 9.65, 3.92, 3.05, 1.85, "", border=GREEN, bg=GREEN_SOFT, line_pt=2.0
+        )
+        s4_v_arr1 = _add_arrow(s4, 10.05, 4.85, 10.65, 4.85, color=GREEN, width_pt=2.0)
+        s4_v_c = _add_circle(s4, 11.18, 4.85, 0.42, fill=BLUE, border=INK)
+        s4_v_arr2 = _add_arrow(s4, 11.72, 4.85, 12.32, 4.85, color=GREEN, width_pt=2.0)
+        s4_v_lbl = _add_textbox(
+            s4,
+            9.65,
+            5.82,
+            3.05,
+            0.68,
+            "VFI (t = 0.5): 1 vật thể\nsắc nét đúng quỹ đạo",
+            size=12.8,
+            bold=True,
+            color=GREEN,
+            align=PP_ALIGN.CENTER,
+        )
+
+        add_click_appear_steps(
+            s4,
+            [
+                [s4_b2, s4_g_box, s4_g_c1, s4_g_c2, s4_g_lbl],
+                [s4_b3, s4_v_box, s4_v_arr1, s4_v_c, s4_v_arr2, s4_v_lbl],
+            ],
+        )
         _set_notes(
             s4,
             """[0:50 – 1:30]
-Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều người từng nghĩ chỉ cần lấy trung bình hai khung hình kề nhau. Như hình bên phải, phép cộng trung bình không tạo ra chuyển động mà chỉ sinh 2 bóng ma mờ. VFI dùng mạng học sâu để hiểu vật thể đang ở đâu và đi hướng nào nhằm sinh lại khung hình trung gian sắc nét.""",
+Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều người từng nghĩ chỉ cần lấy trung bình hai khung hình kề nhau.
+[Click 1] Phép cộng trung bình không tạo ra chuyển động mà chỉ sinh 2 bóng ma mờ (ghosting).
+[Click 2] VFI dùng mạng học sâu ước lượng quỹ đạo để sinh lại đúng 1 vật thể sắc nét ở giữa.""",
         )
 
         # ===================================================================
@@ -1356,7 +1082,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
         s5 = new_hust_slide(prs, "Mục tiêu 4× Slow-Motion & Bốn thách thức kỹ thuật", 4)
         _add_picture_fit(s5, d_time, 0.72, 1.12, 11.9, 2.25, tmp_dir)
 
-        _add_bullet_item(
+        s5_c1 = _add_bullet_item(
             s5,
             0.75,
             3.65,
@@ -1366,7 +1092,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Dịch chuyển 40–80 px/frame kèm tăng tốc và rẽ cong.",
             size=15.5,
         )
-        _add_bullet_item(
+        s5_c2 = _add_bullet_item(
             s5,
             6.85,
             3.65,
@@ -1376,7 +1102,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Vùng nền bị che khuất / mới lộ ra dễ gây bóng ma nếu trộn thô.",
             size=15.5,
         )
-        _add_bullet_item(
+        s5_c3 = _add_bullet_item(
             s5,
             0.75,
             5.15,
@@ -1386,7 +1112,7 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Hàm loss thiên về L1/Charbonnier làm mềm chi tiết chuyển động nhanh.",
             size=15.5,
         )
-        _add_bullet_item(
+        s5_c4 = _add_bullet_item(
             s5,
             6.85,
             5.15,
@@ -1396,11 +1122,12 @@ Muốn quay chậm 4× mượt mà từ video điện thoại 30 FPS, nhiều ng
             "Attention toàn ảnh tràn bộ nhớ; video thật gặp cắt cảnh và rung nền tĩnh.",
             size=15.5,
         )
+        add_click_appear_steps(s5, [[s5_c1, s5_c2], [s5_c3, s5_c4]])
         _set_notes(
             s5,
             """[1:30 – 2:10]
 Toàn bộ các mô hình đều tuân thủ chung một hợp đồng: nhận K khung hình neo (K=2 hoặc K=4) và sinh 3 khung hình tại t = 0.25, 0.50, 0.75, nâng số khung hình từ N lên 4N − 3.
-Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–80 px, vùng che khuất, nghịch lý PSNR cao nhưng mờ chi tiết, và giới hạn phần cứng RTX 4080 12 GB VRAM khi xử lý video quay thật.""",
+[Click 1–2] Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–80 px, vùng che khuất, nghịch lý PSNR cao nhưng mờ chi tiết, và giới hạn phần cứng RTX 4080 12 GB VRAM khi xử lý video quay thật.""",
         )
 
         # ===================================================================
@@ -1414,51 +1141,154 @@ Bốn thách thức lớn xuyên suốt đề tài: chuyển động nhanh 40–
         )
 
         # ===================================================================
-        # SLIDE 7 — Optical Flow & Backward Warping
+        # SLIDE 7 — Optical Flow & Backward Warping (Native Progressive Algo)
         # ===================================================================
         s7 = new_hust_slide(prs, "Optical Flow, Backward Warping & Occlusion Mask", 6)
         _add_bullet_item(
             s7,
             0.68,
             1.48,
-            5.35,
+            5.25,
             1.25,
             "Tái sử dụng pixel gốc: ",
             "Thay vì vẽ lại toàn bộ ảnh, mạng dự đoán Optical Flow để kéo trực tiếp pixel sắc nét từ I₀, I₁.",
         )
-        _add_bullet_item(
+        s7_b2 = _add_bullet_item(
             s7,
             0.68,
             3.00,
-            5.35,
+            5.25,
             1.45,
             "Vì sao dùng Backward Warping? ",
             "Không tạo lỗ trống như Forward Splatting và khả vi hoàn toàn qua bilinear interpolation.",
         )
-        _add_bullet_item(
+        s7_b3 = _add_bullet_item(
             s7,
             0.68,
             4.72,
-            5.35,
+            5.25,
             1.35,
             "Occlusion Mask Mₜ ∈ [0, 1]: ",
             "Tự học chọn pixel từ I₀ (Mₜ ≈ 1) hay I₁ (Mₜ ≈ 0) tại các vùng bị che khuất.",
         )
-        _add_picture_fit(s7, d_warp, 6.25, 1.15, 6.45, 5.55, tmp_dir)
+
+        # Right native step-by-step algorithm flowchart (exact lingine TikZ feel!)
+        # Step 0 (visible on open): Input I_0, I_1, t
+        _add_node_box(
+            s7,
+            6.35,
+            1.25,
+            2.80,
+            0.82,
+            "Khung đầu vào I₀",
+            "Ảnh gốc sắc nét tại t = 0",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=13.0,
+            sub_size=10.5,
+        )
+        _add_node_box(
+            s7,
+            9.75,
+            1.25,
+            2.80,
+            0.82,
+            "Khung đầu vào I₁",
+            "Ảnh gốc sắc nét tại t = 1",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=13.0,
+            sub_size=10.5,
+        )
+
+        # Click 1: Optical Flow + Backward Warping -> W_0, W_1
+        s7_a1 = _add_arrow(s7, 7.75, 2.09, 8.75, 2.52, color=BLUE)
+        s7_a2 = _add_arrow(s7, 11.15, 2.09, 10.15, 2.52, color=BLUE)
+        s7_flow = _add_node_box(
+            s7,
+            6.95,
+            2.54,
+            5.00,
+            0.86,
+            "Optical Flow & Backward Warping",
+            "Kéo ngược F(t→0), F(t→1) qua bilinear grid (không lỗ trống)",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=13.0,
+            sub_size=10.5,
+        )
+        s7_a3 = _add_arrow(s7, 8.35, 3.42, 7.75, 3.88, color=GREEN)
+        s7_a4 = _add_arrow(s7, 10.55, 3.42, 11.15, 3.88, color=GREEN)
+        s7_w0 = _add_node_box(
+            s7,
+            6.35,
+            3.90,
+            2.80,
+            0.78,
+            "W₀ = Warp(I₀, F(t→0))",
+            "Khung I₀ đã dời về t",
+            border=HUST_GOLD,
+            bg=HUST_GOLD_SOFT,
+            title_color=INK,
+            title_size=12.0,
+            sub_size=10.2,
+        )
+        s7_w1 = _add_node_box(
+            s7,
+            9.75,
+            3.90,
+            2.80,
+            0.78,
+            "W₁ = Warp(I₁, F(t→1))",
+            "Khung I₁ đã dời về t",
+            border=HUST_GOLD,
+            bg=HUST_GOLD_SOFT,
+            title_color=INK,
+            title_size=12.0,
+            sub_size=10.2,
+        )
+
+        # Click 2: Occlusion Mask M_t -> Output Î_t
+        s7_a5 = _add_arrow(s7, 7.75, 4.70, 8.85, 5.28, color=HUST_RED)
+        s7_a6 = _add_arrow(s7, 11.15, 4.70, 10.05, 5.28, color=HUST_RED)
+        s7_out = _add_node_box(
+            s7,
+            6.65,
+            5.30,
+            5.60,
+            1.10,
+            "Trộn bằng Occlusion Mask Mₜ ∈ [0, 1]",
+            "Îₜ = Mₜ ⊙ W₀ + (1 − Mₜ) ⊙ W₁",
+            border=HUST_RED,
+            bg=HUST_RED_SOFT,
+            title_size=13.5,
+            sub_size=12.5,
+            line_pt=2.2,
+        )
+
+        add_click_appear_steps(
+            s7,
+            [
+                [s7_b2, s7_a1, s7_a2, s7_flow, s7_a3, s7_a4, s7_w0, s7_w1],
+                [s7_b3, s7_a5, s7_a6, s7_out],
+            ],
+        )
         _set_notes(
             s7,
             """[2:15 – 3:00]
-Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping. Sở dĩ không dùng Forward Splatting vì đẩy pixel xuôi dễ để lại lỗ trống (holes) khi vật thể tách nhau ra; ngược lại Backward Warping điền kín 100% ảnh đích và khả vi mượt theo tọa độ. Sau khi warp cả I_0 và I_1 về thời điểm t, Occlusion Mask M_t quyết định lấy màu từ khung nào ở vùng bị che khuất.""",
+Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping.
+[Click 1] Sở dĩ không dùng Forward Splatting vì đẩy pixel xuôi dễ để lại lỗ trống (holes) khi vật thể tách nhau ra; ngược lại Backward Warping điền kín 100% ảnh đích và khả vi mượt theo tọa độ, sinh hai ảnh đã căn chỉnh W_0 và W_1.
+[Click 2] Cuối cùng Occlusion Mask M_t quyết định chọn pixel từ khung nào tại các vùng bị che khuất.""",
         )
 
         # ===================================================================
-        # SLIDE 8 — Coarse-to-Fine Pyramid & Context K=4
+        # SLIDE 8 — Coarse-to-Fine Pyramid (Native Progressive) & Context K=4
         # ===================================================================
         s8 = new_hust_slide(prs, "Coarse-to-Fine Pyramid & Context Window K = 4", 7)
         _add_textbox(
             s8,
             0.72,
-            1.08,
+            1.05,
             11.8,
             0.42,
             "1. Bắt chuyển động lớn 64 px nhờ ước lượng Coarse-to-Fine (thu nhỏ 1/8 → chỉ còn 8 px)",
@@ -1466,12 +1296,88 @@ Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping. Sở dĩ
             bold=True,
             color=BLUE,
         )
-        _add_picture_fit(s8, d_c2f, 0.72, 1.50, 11.85, 2.25, tmp_dir)
 
-        _add_textbox(
+        # Native 4-stage pyramid (Stage 1 visible; Click 1 -> 1/4 & 1/2; Click 2 -> 1/1!)
+        _add_node_box(
+            s8,
+            0.75,
+            1.65,
+            2.45,
+            1.55,
+            "Tầng 1/8",
+            "64 px → 8 px\nBắt hướng tổng thể",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=15.0,
+            sub_size=12.0,
+        )
+        s8_ar1 = _add_arrow(s8, 3.24, 2.42, 3.82, 2.42, color=INK, width_pt=2.0)
+        s8_lb1 = _add_textbox(
+            s8, 3.20, 2.02, 0.65, 0.34, "×2", size=11.5, bold=True, color=INK, align=PP_ALIGN.CENTER
+        )
+        s8_st2 = _add_node_box(
+            s8,
+            3.86,
+            1.65,
+            2.45,
+            1.55,
+            "Tầng 1/4",
+            "64 px → 16 px\nCộng residual ΔF",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=15.0,
+            sub_size=12.0,
+        )
+        s8_ar2 = _add_arrow(s8, 6.35, 2.42, 6.93, 2.42, color=INK, width_pt=2.0)
+        s8_lb2 = _add_textbox(
+            s8, 6.31, 2.02, 0.65, 0.34, "×2", size=11.5, bold=True, color=INK, align=PP_ALIGN.CENTER
+        )
+        s8_st3 = _add_node_box(
+            s8,
+            6.97,
+            1.65,
+            2.45,
+            1.55,
+            "Tầng 1/2",
+            "64 px → 32 px\nSửa biên vật thể",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=15.0,
+            sub_size=12.0,
+        )
+        s8_ar3 = _add_arrow(s8, 9.46, 2.42, 10.04, 2.42, color=HUST_RED, width_pt=2.2)
+        s8_lb3 = _add_textbox(
+            s8,
+            9.42,
+            2.02,
+            0.65,
+            0.34,
+            "×2",
+            size=11.5,
+            bold=True,
+            color=HUST_RED,
+            align=PP_ALIGN.CENTER,
+        )
+        s8_st4 = _add_node_box(
+            s8,
+            10.08,
+            1.65,
+            2.50,
+            1.55,
+            "Tầng 1/1 (Gốc)",
+            "64 px · float32\nĐầy đủ chi tiết biên",
+            border=HUST_RED,
+            bg=HUST_RED_SOFT,
+            title_size=15.0,
+            sub_size=12.0,
+            line_pt=2.2,
+        )
+
+        # Click 3: Context Window K=4
+        s8_t2 = _add_textbox(
             s8,
             0.72,
-            3.92,
+            3.72,
             11.8,
             0.42,
             "2. Bổ sung I₋₁, I₂ (K = 4) để nắm bắt gia tốc & quỹ đạo cong thay vì nối thẳng",
@@ -1479,13 +1385,22 @@ Trụ cột thứ nhất là Optical Flow kết hợp Backward Warping. Sở dĩ
             bold=True,
             color=GREEN,
         )
-        _add_picture_fit(s8, d_k2k4, 0.72, 4.35, 11.85, 2.35, tmp_dir)
+        s8_fig = _add_picture_fit(s8, d_k2k4, 0.72, 4.18, 11.85, 2.52, tmp_dir)
+
+        add_click_appear_steps(
+            s8,
+            [
+                [s8_ar1, s8_lb1, s8_st2, s8_ar2, s8_lb2, s8_st3],
+                [s8_ar3, s8_lb3, s8_st4],
+                [s8_t2, s8_fig],
+            ],
+        )
         _set_notes(
             s8,
             """[3:00 – 3:45]
 Hai cơ chế tiếp theo giải quyết chuyển động lớn và phi tuyến.
-Phía trên: một bộ lọc 3×3 ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ xuống tỷ lệ 1/8 thì 64 pixel chỉ còn 8 pixel — sau đó phóng đôi ×2 qua từng tầng và chỉ sửa phần residual còn dư.
-Phía dưới: với K=2 mô hình buộc phải giả định chuyển động thẳng đều; thêm khung quá khứ I_{-1} và tương lai I_2 giúp suy ra độ cong và gia tốc thực tế.""",
+[Click 1–2] Ở tỷ lệ 1/8, dịch chuyển 64 pixel chỉ còn 8 pixel — sau đó phóng đôi ×2 qua tầng 1/4, 1/2 lên 1/1 và chỉ sửa phần residual còn dư.
+[Click 3] Phía dưới: với K=2 mô hình buộc phải giả định chuyển động thẳng đều; thêm khung quá khứ I_{-1} và tương lai I_2 giúp suy ra độ cong và gia tốc thực tế.""",
         )
 
         # ===================================================================
@@ -1548,7 +1463,7 @@ Phía dưới: với K=2 mô hình buộc phải giả định chuyển động 
             italic_row=3,
             font_size=13.8,
         )
-        _add_callout(
+        s10_co = _add_callout(
             s10,
             0.72,
             5.48,
@@ -1559,6 +1474,7 @@ Phía dưới: với K=2 mô hình buộc phải giả định chuyển động 
             bg=HUST_RED_SOFT,
             size=15.2,
         )
+        add_click_appear_steps(s10, [[s10_co]])
         _set_notes(
             s10,
             """[3:50 – 4:25]
@@ -1624,8 +1540,8 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             bullet_color=HUST_RED,
         )
 
-        # Right column: EMA-VFI + Shifted-window diagram
-        _add_textbox(
+        # Right column: EMA-VFI + Shifted-window diagram (appears on click 1!)
+        s11_eh = _add_textbox(
             s11,
             6.95,
             1.22,
@@ -1636,7 +1552,7 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             bold=True,
             color=HUST_RED,
         )
-        _add_bullet_item(
+        s11_e1 = _add_bullet_item(
             s11,
             6.95,
             1.85,
@@ -1647,7 +1563,7 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             size=15.0,
             bullet_color=HUST_RED,
         )
-        _add_bullet_item(
+        s11_e2 = _add_bullet_item(
             s11,
             6.95,
             3.05,
@@ -1658,48 +1574,194 @@ Nhóm tự xây dựng và huấn luyện từ đầu ba đại diện cho ba tr
             size=15.0,
             bullet_color=HUST_RED,
         )
-        _add_picture_fit(s11, d_win, 6.95, 4.12, 5.75, 2.50, tmp_dir)
+        s11_efig = _add_picture_fit(s11, d_win, 6.95, 4.12, 5.75, 2.50, tmp_dir)
+        add_click_appear_steps(s11, [[vdiv, s11_eh, s11_e1, s11_e2, s11_efig]])
 
         _set_notes(
             s11,
             """[4:25 – 5:10]
 Bên trái là FLAVR: gọn nhất về kiến trúc và 1 lượt forward ra luôn 3 khung hình, nhưng không có bước warp pixel nên chuyển động vượt receptive field sẽ sinh bóng ma, đồng thời tensor 5D ngốn bộ nhớ nhất.
-Bên phải là EMA-VFI: dùng Cross-Frame Attention kết hợp 3 tầng flow. Để không tràn 12 GB VRAM, Attention chỉ tính trong cửa sổ 8×8 dịch 4 pixel ở H/8 và H/4, đổi lại chi phí điều phối cửa sổ đẩy latency lên 640 ms.""",
+[Click 1] Bên phải là EMA-VFI: dùng Cross-Frame Attention kết hợp 3 tầng flow. Để không tràn 12 GB VRAM, Attention chỉ tính trong cửa sổ 8×8 dịch 4 pixel ở H/8 và H/4, đổi lại chi phí điều phối cửa sổ đẩy latency lên 640 ms.""",
         )
 
         # ===================================================================
-        # SLIDE 12 — IFNet Architecture
+        # SLIDE 12 — IFNet Architecture (Native Progressive Model Build!)
         # ===================================================================
         s12 = new_hust_slide(prs, "IFNet · 11.35M: Multiscale Optical Flow + Refinement U-Net", 11)
-        _add_picture_fit(s12, d_ifnet, 0.68, 1.15, 11.95, 3.25, tmp_dir)
 
-        _add_bullet_item(
+        # Step 0 (visible on open): Input Anchors K = 4
+        _add_node_box(
             s12,
-            0.75,
-            4.65,
+            0.68,
+            1.95,
+            1.85,
+            1.28,
+            "Anchors K = 4",
+            "[I₋₁, I₀, I₁, I₂], t",
+            border=INK_MUTED,
+            bg=GRAY_SOFT,
+            title_color=INK,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+
+        # Click 1: 4-Scale Coarse-to-Fine Flow Branch + Bullet 1
+        s12_ar_in1 = _add_arrow(s12, 2.55, 2.35, 3.05, 1.80, color=GREEN, width_pt=2.0)
+        s12_f1 = _add_node_box(
+            s12,
+            3.08,
+            1.28,
+            1.35,
+            1.02,
+            "Flow 1/8",
+            "(float32)",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=12.5,
+            sub_size=10.2,
+        )
+        s12_af1 = _add_arrow(s12, 4.45, 1.79, 4.74, 1.79, color=GREEN, width_pt=1.8)
+        s12_f2 = _add_node_box(
+            s12,
+            4.77,
+            1.28,
+            1.35,
+            1.02,
+            "Flow 1/4",
+            "(float32)",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=12.5,
+            sub_size=10.2,
+        )
+        s12_af2 = _add_arrow(s12, 6.14, 1.79, 6.43, 1.79, color=GREEN, width_pt=1.8)
+        s12_f3 = _add_node_box(
+            s12,
+            6.46,
+            1.28,
+            1.35,
+            1.02,
+            "Flow 1/2",
+            "(float32)",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=12.5,
+            sub_size=10.2,
+        )
+        s12_af3 = _add_arrow(s12, 7.83, 1.79, 8.12, 1.79, color=GREEN, width_pt=1.8)
+        s12_f4 = _add_node_box(
+            s12,
+            8.15,
+            1.28,
+            1.35,
+            1.02,
+            "Flow 1/1",
+            "(float32)",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=12.5,
+            sub_size=10.2,
+        )
+        s12_b1 = _add_bullet_item(
+            s12,
+            0.72,
+            4.82,
             5.65,
-            1.65,
+            1.55,
             "Tách biệt Context Encoder & Flow: ",
             "Nhánh flow chỉ nhận RGB và cộng dồn ở float32 qua 4 tỷ lệ (1/8 → 1/1), tránh nhiễu đặc trưng CNN thô.",
-            size=15.0,
+            size=14.8,
             bullet_color=GREEN,
         )
-        _add_bullet_item(
+
+        # Click 2: Context Encoder + Backward Warping + Bullet 2
+        s12_ar_in2 = _add_arrow(s12, 2.55, 2.82, 3.05, 3.25, color=BLUE, width_pt=2.0)
+        s12_ctx = _add_node_box(
             s12,
-            6.80,
-            4.65,
-            5.85,
-            1.65,
+            3.08,
+            2.76,
+            2.95,
+            1.06,
+            "Context Encoder (tách riêng)",
+            "Trích feature 4 mức [H .. H/8]",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=12.5,
+            sub_size=10.5,
+        )
+        s12_acw = _add_arrow(s12, 6.05, 3.29, 6.50, 3.29, color=BLUE, width_pt=2.0)
+        s12_afw = _add_arrow(s12, 8.82, 2.32, 8.82, 2.74, color=GREEN, width_pt=2.0)
+        s12_warp = _add_node_box(
+            s12,
+            6.53,
+            2.76,
+            2.97,
+            1.06,
+            "Backward Warping",
+            "Warp ảnh + feature K = 4 về t",
+            border=HUST_GOLD,
+            bg=HUST_GOLD_SOFT,
+            title_color=INK,
+            title_size=12.5,
+            sub_size=10.5,
+        )
+        s12_b2 = _add_bullet_item(
+            s12,
+            6.78,
+            4.82,
+            5.88,
+            1.55,
             "Ngoại suy K = 4 an toàn số học: ",
             "F(t→−1) = 2·F(t→0) − F(t→1) và F(t→2) = 2·F(t→1) − F(t→0) — không chia cho t, tránh bùng nổ gần biên.",
-            size=15.0,
+            size=14.8,
             bullet_color=HUST_RED,
+        )
+
+        # Click 3: Refinement U-Net + Output Equation
+        s12_ar_fref = _add_arrow(s12, 9.52, 1.79, 10.08, 2.28, color=INK, width_pt=2.0)
+        s12_ar_wref = _add_arrow(s12, 9.52, 3.29, 10.08, 2.86, color=INK, width_pt=2.0)
+        s12_ref = _add_node_box(
+            s12,
+            10.10,
+            1.72,
+            2.52,
+            1.68,
+            "Refinement U-Net\n(4 mức)",
+            "ΔM, ΔRGB, gate\n⇒ Îₜ",
+            border=HUST_RED,
+            bg=HUST_RED_SOFT,
+            title_size=13.5,
+            sub_size=11.5,
+            line_pt=2.2,
+        )
+        s12_eq = _add_textbox(
+            s12,
+            0.72,
+            4.08,
+            11.90,
+            0.46,
+            "Đầu ra:  Îₜ = M ⊙ W₀ + (1 − M) ⊙ W₁ + σ(gate) ⊙ ΔRGB",
+            size=15.0,
+            bold=True,
+            color=HUST_RED,
+            align=PP_ALIGN.CENTER,
+        )
+
+        add_click_appear_steps(
+            s12,
+            [
+                [s12_ar_in1, s12_f1, s12_af1, s12_f2, s12_af2, s12_f3, s12_af3, s12_f4, s12_b1],
+                [s12_ar_in2, s12_ctx, s12_acw, s12_afw, s12_warp, s12_b2],
+                [s12_ar_fref, s12_ar_wref, s12_ref, s12_eq],
+            ],
         )
         _set_notes(
             s12,
             """[5:10 – 5:55]
-IFNet kết hợp 4 khối ước lượng Optical Flow từ 1/8 lên 1/1 với một mạng Refinement U-Net 4 mức.
-Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất là tách riêng Context Encoder khỏi nhánh ước lượng flow (khắc phục lỗi trường flow nhiễu ở bản thử nghiệm đầu); thứ hai là công thức ngoại suy tuyến tính F_{t→-1} = 2F_{t→0} − F_{t→1} không hề chia cho t nên tuyệt đối an toàn về số học khi khai thác khung biên I_{-1}, I_2.""",
+IFNet nhận 4 khung neo K=4 và thời điểm t.
+[Click 1] Nhánh trên là 4 khối ước lượng Optical Flow từ 1/8 lên 1/1 ở float32, tách riêng khỏi Context Encoder để tránh nhiễu đặc trưng CNN thô.
+[Click 2] Nhánh dưới trích đặc trưng 4 mức rồi kéo ngược ảnh và feature về t, dùng công thức ngoại suy K=4 an toàn số học không chia cho t.
+[Click 3] Cuối cùng Refinement U-Net 4 mức dự đoán mặt nạ M và phần dư ΔRGB để tổng hợp khung hình Î_t sắc nét.""",
         )
 
         # ===================================================================
@@ -1726,7 +1788,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             "133 clip Adobe240 tách độc lập theo thư mục clip (93 train / 20 val / 20 test).",
             size=14.8,
         )
-        _add_bullet_item(
+        s14_t2 = _add_bullet_item(
             s14,
             0.65,
             2.38,
@@ -1737,7 +1799,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             size=14.8,
             bullet_color=HUST_RED,
         )
-        _add_bullet_item(
+        s14_t3 = _add_bullet_item(
             s14,
             0.65,
             3.65,
@@ -1748,7 +1810,7 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             size=14.8,
             bullet_color=BLUE,
         )
-        _add_bullet_item(
+        s14_t4 = _add_bullet_item(
             s14,
             0.65,
             4.98,
@@ -1772,57 +1834,161 @@ Hai chi tiết thiết kế quan trọng giúp IFNet ổn định: thứ nhất 
             color=GREEN,
             align=PP_ALIGN.CENTER,
         )
+        add_click_appear_steps(s14, [[s14_t2], [s14_t3, s14_t4]])
         _set_notes(
             s14,
             """[6:00 – 6:50]
 Bộ dữ liệu 133 clip Adobe240 được tách rạch ròi theo từng clip (93/20/20) để không lọt khung hình kề nhau sang tập test.
-Đợt chạy đầu nhóm từng vấp một lỗi rất thực tế: giải nén nhầm nhánh 30 FPS khiến PSNR kẹt quanh 23 dB; sau khi kiểm tra từng khung hình và chuyển sang luồng 240 FPS gốc, chất lượng tăng hơn 12 dB.
-Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mixed precision bfloat16. Đồ thị bên phải cho thấy cả 4 mô hình hội tụ êm sau 15 epoch, dẫn đầu là IFNet K=4 ở 36.42 dB.""",
+[Click 1] Đợt chạy đầu nhóm từng vấp một lỗi rất thực tế: giải nén nhầm nhánh 30 FPS khiến PSNR kẹt quanh 23 dB; sửa sang luồng 240 FPS gốc bật lên 36 dB.
+[Click 2] Multi-Stride Training (4, 8, 12, 16), crop 384×384, mixed precision bfloat16 và Composite Loss; đồ thị bên phải cho thấy cả 4 mô hình hội tụ êm sau 15 epoch, dẫn đầu là IFNet K=4 ở 36.42 dB.""",
         )
 
         # ===================================================================
-        # SLIDE 15 — Real-World Inference Pipeline
+        # SLIDE 15 — Real-World Inference Pipeline (Native 5-Stage Progressive)
         # ===================================================================
         s15 = new_hust_slide(prs, "Pipeline Inference cho Video Thực tế (1080p / 4K)", 14)
-        _add_picture_fit(s15, d_pipe, 0.65, 1.25, 12.0, 2.35, tmp_dir)
 
-        _add_bullet_item(
+        # Native 5-stage horizontal pipeline (Stage 1 visible; Click 1 -> 2&3; Click 2 -> 4&5)
+        bw, bh, gap, py = 2.08, 1.72, 0.39, 1.48
+        px0 = 0.68
+        _add_node_box(
+            s15,
+            px0,
+            py,
+            bw,
+            bh,
+            "1. FFmpeg Stream",
+            "Sliding buffer\nRAM hằng số",
+            border=BLUE,
+            bg=BLUE_SOFT,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+
+        # Click 1: Stages 2 & 3 + top 2 bullets
+        s15_a1 = _add_arrow(s15, px0 + bw + 0.04, py + bh / 2, px0 + bw + gap - 0.04, py + bh / 2)
+        s15_s2 = _add_node_box(
+            s15,
+            px0 + (bw + gap),
+            py,
+            bw,
+            bh,
+            "2. Scene-Cut Guard",
+            "0.5 MAD + 0.5 EMD\nChặn ghost cắt cảnh",
+            border=HUST_RED,
+            bg=HUST_RED_SOFT,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+        s15_a2 = _add_arrow(
+            s15,
+            px0 + 2 * bw + gap + 0.04,
+            py + bh / 2,
+            px0 + 2 * bw + 2 * gap - 0.04,
+            py + bh / 2,
+        )
+        s15_s3 = _add_node_box(
+            s15,
+            px0 + 2 * (bw + gap),
+            py,
+            bw,
+            bh,
+            "3. Spatial Tiling",
+            "Raised-Cosine 768 px\nPadding bội 64",
+            border=GREEN,
+            bg=GREEN_SOFT,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+        s15_p1 = _add_bullet_item(
             s15,
             0.72,
-            3.92,
+            3.72,
             5.75,
-            1.25,
+            1.30,
             "Streaming I/O & Spatial Tiling: ",
             "Sliding buffer RAM hằng số + chia tile 768 px bằng trọng số raised-cosine không lộ đường nối.",
             size=15.0,
             bullet_color=BLUE,
         )
-        _add_bullet_item(
+        s15_p2 = _add_bullet_item(
             s15,
             6.78,
-            3.92,
+            3.72,
             5.85,
-            1.25,
+            1.30,
             "Scene-Cut Guard: ",
             "0.5·MAD + 0.5·EMD phát hiện cắt cảnh đột ngột (0.274 vs nền 0.02–0.05) để chặn bóng ma.",
             size=15.0,
             bullet_color=HUST_RED,
         )
-        _add_bullet_item(
+
+        # Click 2: Stages 4 & 5 + bottom bullet
+        s15_a3 = _add_arrow(
+            s15,
+            px0 + 3 * bw + 2 * gap + 0.04,
+            py + bh / 2,
+            px0 + 3 * bw + 3 * gap - 0.04,
+            py + bh / 2,
+        )
+        s15_s4 = _add_node_box(
+            s15,
+            px0 + 3 * (bw + gap),
+            py,
+            bw,
+            bh,
+            "4. Anti-Bleed Gate",
+            "Shadow-aware\nKhóa nền tĩnh",
+            border=HUST_RED,
+            bg=HUST_RED_SOFT,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+        s15_a4 = _add_arrow(
+            s15,
+            px0 + 4 * bw + 3 * gap + 0.04,
+            py + bh / 2,
+            px0 + 4 * bw + 4 * gap - 0.04,
+            py + bh / 2,
+        )
+        s15_s5 = _add_node_box(
+            s15,
+            px0 + 4 * (bw + gap),
+            py,
+            bw,
+            bh,
+            "5. H.264 + Audio",
+            "yuv420p\nAudio chậm 0.25×",
+            border=PURPLE,
+            bg=PURPLE_SOFT,
+            title_size=13.0,
+            sub_size=11.0,
+        )
+        s15_p3 = _add_bullet_item(
             s15,
             0.72,
-            5.32,
+            5.22,
             11.9,
-            1.15,
+            1.20,
             "Shadow-Aware Static-Background Anti-Bleed Gate: ",
             "Khóa sắc nét vùng nền tĩnh (như bàn phím cơ) chịu được bóng đổ bàn tay mà không làm giật vật thể chuyển động.",
             size=15.0,
             bullet_color=GREEN,
         )
+
+        add_click_appear_steps(
+            s15,
+            [
+                [s15_a1, s15_s2, s15_a2, s15_s3, s15_p1, s15_p2],
+                [s15_a3, s15_s4, s15_a4, s15_s5, s15_p3],
+            ],
+        )
         _set_notes(
             s15,
             """[6:50 – 7:30]
-Để chạy được video thực tế dài nhiều phút ở độ phân giải cao trên 12 GB VRAM, nhóm hoàn thiện pipeline 5 bước: đọc ghi dạng streaming bằng FFmpeg, Scene-Cut Guard kết hợp MAD và EMD để bỏ qua nội suy tại vết cắt cảnh, Raised-Cosine Spatial Tiling cho video trên 1080p, và đặc biệt là bộ lọc Anti-Bleed Gate khóa nền tĩnh mà lát nữa ta sẽ thấy bằng chứng định lượng trên video tự quay 120 FPS.""",
+Để chạy video thực tế độ phân giải cao trong 12 GB VRAM, pipeline bắt đầu bằng đọc streaming FFmpeg với RAM hằng số.
+[Click 1] Tiếp theo là Scene-Cut Guard chặn bóng ma tại vết cắt cảnh và Spatial Tiling 768 px bằng trọng số raised-cosine.
+[Click 2] Cuối cùng là Anti-Bleed Gate khóa sắc nét nền tĩnh trước khi xuất H.264 kèm audio chậm 0.25×.""",
         )
 
         # ===================================================================
@@ -1873,7 +2039,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
         _add_picture_fit(
             s17, REPORT_IMG / "motion_stride_degradation.png", 0.72, 3.56, 7.65, 3.20, tmp_dir
         )
-        _add_callout(
+        s17_co = _add_callout(
             s17,
             8.55,
             3.95,
@@ -1885,6 +2051,7 @@ Nhóm áp dụng Multi-Stride Training (4, 8, 12, 16) với crop 384×384 và mi
             size=13.5,
             align=PP_ALIGN.LEFT,
         )
+        add_click_appear_steps(s17, [[s17_co]])
         _set_notes(
             s17,
             """[7:35 – 8:25]
@@ -1900,7 +2067,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             s18, REPORT_IMG / "quality_vs_latency_720p.png", 0.75, 1.05, 11.85, 4.45, tmp_dir
         )
 
-        _add_callout(
+        s18_k1 = _add_callout(
             s18,
             0.72,
             5.62,
@@ -1911,7 +2078,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=HUST_RED_SOFT,
             size=13.2,
         )
-        _add_callout(
+        s18_k2 = _add_callout(
             s18,
             4.78,
             5.62,
@@ -1922,7 +2089,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=GREEN_SOFT,
             size=13.2,
         )
-        _add_callout(
+        s18_k3 = _add_callout(
             s18,
             8.84,
             5.62,
@@ -1933,6 +2100,7 @@ IFNet K=4 dẫn đầu tuyệt đối nhóm tự huấn luyện (30.04 dB ở St
             bg=BLUE_SOFT,
             size=13.2,
         )
+        add_click_appear_steps(s18, [[s18_k1], [s18_k2, s18_k3]])
         _set_notes(
             s18,
             """[8:25 – 9:05]
@@ -2031,7 +2199,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
         # SLIDE 21 — Ablation 2: Context Window K=2 vs K=4
         # ===================================================================
         s21 = new_hust_slide(prs, "Ablation 2: Context Window K = 2 vs K = 4 trên IFNet", 20)
-        _add_callout(
+        s21_a1 = _add_callout(
             s21,
             0.70,
             1.15,
@@ -2042,7 +2210,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
             bg=BLUE_SOFT,
             size=14.0,
         )
-        _add_callout(
+        s21_a2 = _add_callout(
             s21,
             4.78,
             1.15,
@@ -2053,7 +2221,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
             bg=GREEN_SOFT,
             size=14.0,
         )
-        _add_callout(
+        s21_a3 = _add_callout(
             s21,
             8.86,
             1.15,
@@ -2068,6 +2236,7 @@ Như thấy trên video, độ nét bật lên gần sát FILM, LPIPS cải thi�
         _add_picture_fit(
             s21, REPORT_IMG / "per_clip_psnr_20clips.png", 0.70, 2.55, 11.95, 4.18, tmp_dir
         )
+        add_click_appear_steps(s21, [[s21_a1], [s21_a2], [s21_a3]])
         _set_notes(
             s21,
             """[10:20 – 10:55]
@@ -2267,10 +2436,10 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             bullet_color=GREEN,
         )
 
-        _add_textbox(
+        s24_h1 = _add_textbox(
             s24, 6.95, 1.20, 5.7, 0.45, "Hạn chế trung thực", size=19.0, bold=True, color=HUST_RED
         )
-        _add_bullet_item(
+        s24_l1 = _add_bullet_item(
             s24,
             6.95,
             1.78,
@@ -2281,7 +2450,7 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             size=14.5,
             bullet_color=HUST_RED,
         )
-        _add_bullet_item(
+        s24_l2 = _add_bullet_item(
             s24,
             6.95,
             2.78,
@@ -2293,10 +2462,10 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             bullet_color=HUST_RED,
         )
 
-        _add_textbox(
+        s24_h2 = _add_textbox(
             s24, 6.95, 4.02, 5.7, 0.45, "Hướng phát triển", size=19.0, bold=True, color=BLUE
         )
-        _add_bullet_item(
+        s24_f1 = _add_bullet_item(
             s24,
             6.95,
             4.58,
@@ -2307,7 +2476,7 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             size=14.5,
             bullet_color=BLUE,
         )
-        _add_bullet_item(
+        s24_f2 = _add_bullet_item(
             s24,
             6.95,
             5.30,
@@ -2318,7 +2487,7 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             size=14.5,
             bullet_color=BLUE,
         )
-        _add_bullet_item(
+        s24_f3 = _add_bullet_item(
             s24,
             6.95,
             6.02,
@@ -2329,6 +2498,7 @@ Bên phải là kết quả 4× Slow-Motion do chính mô hình IFNet (K=4) nộ
             size=14.5,
             bullet_color=BLUE,
         )
+        add_click_appear_steps(s24, [[s24_h1, s24_l1, s24_l2], [s24_h2, s24_f1, s24_f2, s24_f3]])
 
         _set_notes(
             s24,

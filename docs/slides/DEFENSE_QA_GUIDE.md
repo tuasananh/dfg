@@ -10,7 +10,7 @@
 
 ## 1. Checklist Chuẩn bị Trước Giờ Bảo vệ (2 phút trước khi lên bảng)
 
-Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_slides.pptx` (25 slide mẫu HUST chính thức, không hiệu ứng chuyển cảnh/animation phức tạp — chỉ bấm là hiện, đã nhúng sẵn **5 video MP4 H.264** trực tiếp trong slide, không cần chạy live demo hay chuyển cửa sổ):
+Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_slides.pptx` (25 slide mẫu HUST chính thức, **không chuyển cảnh slide và không hiệu ứng fade** — bấm là hiện tức thì theo từng bước giống `\pause` / `\onslide` của Beamer, kể cả các khối kiến trúc/thuật toán như Backward Warping, Coarse-to-Fine, IFNet và Pipeline 5 bước; nhúng sẵn **5 video MP4 H.264**, không cần chạy live demo):
 
 1. Mở bằng **Microsoft PowerPoint** (hoặc LibreOffice Impress) ở chế độ **Presenter View** để vừa chiếu toàn màn hình cho Hội đồng, vừa đọc sẵn **Speaker Notes** và xem đồng hồ đếm giờ.
 2. Bấm chạy thử nhanh các video nhúng tại **Slide 19** (Truck + HSV Flow), **Slide 20** (Cyclist Style Ablation), **Slide 22** (Rubik 120 FPS GT vs IFNet), và **Slide 23** (Video gốc 30 FPS 1.5s vs Kết quả IFNet 4× Slow-Motion 5.9s).
@@ -32,7 +32,7 @@ Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_sli
 | **Phần 5** | Benchmark 20 clip, Pareto 720p, 2 Ablation & 5 Video nhúng (gồm Gốc vs 4×) | 16 → 23 | **3:05** | `7:20 – 10:25` |
 | **Phần 6** | Kết luận, Hạn chế trung thực, Hướng phát triển & Q&A | 24 → 25 | **0:35** | `10:25 – 11:00` |
 
-> **Mẹo nhịp kể chuyện**: Slide thiết kế tối giản hoàn toàn — không chuyển cảnh, không animation rườm rà, bấm là hiện ngay. Ở các slide Mục lục chuyển phần (Slide 3, 6, 9, 13, 16) chỉ dừng 2–3 giây để dẫn sang chương mới rồi bấm qua ngay.
+> **Mẹo nhịp kể chuyện**: Slide dùng cơ chế **Appear tức thì** (không chuyển cảnh, không fade — bấm là hiện từng bước y hệt Beamer trong `lingine`, đặc biệt trên các sơ đồ thuật toán & kiến trúc ở Slide 4, 7, 8, 12, 15). Ở các slide Mục lục chuyển phần (Slide 3, 6, 9, 13, 16) chỉ dừng 2–3 giây để dẫn sang chương mới rồi bấm qua ngay.
 
 ---
 
