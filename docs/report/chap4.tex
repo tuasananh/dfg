@@ -106,3 +106,29 @@ Năm thành phần kỹ thuật trong pipeline này giải quyết từng vấn 
     \item Shadow-Aware Static-Background Anti-Bleed Gate: Khi thử nghiệm trên video 1080p quay bằng điện thoại (cảnh hai tay xoay khối Rubik phía trên bàn phím cơ đứng yên), các ký tự trên phím sát bàn tay xuất hiện hiện tượng rung và nhòe nhẹ do trường flow ở tầng thô ($1/8$ và $1/4$) lan từ vùng bàn tay sang phần nền tĩnh lân cận khoảng 1 đến 3 pixel. Bước hậu xử lý phát hiện vùng cấu trúc tĩnh có tính đến bóng đổ mềm của bàn tay kết hợp morphological closing trên motion mask, giúp khóa phần nền tĩnh về ảnh tham chiếu mà không ảnh hưởng tới chuyển động của bàn tay và khối Rubik.
     \item Giao diện web demo tương tác: Ứng dụng web xây dựng bằng Gradio cho phép tải video đầu vào để xuất 4$\times$ slow-motion kèm bản đồ chuyển động HSV Optical Flow hoặc chạy đối sánh song song nhiều kiến trúc trực tiếp trên trình duyệt.
 \end{enumerate}
+
+\section{Cấu trúc mã nguồn và các thành phần chính}
+
+Để bảo đảm tính mô-đun, dễ tái lập thí nghiệm và loại bỏ trùng lặp logic giữa các kiến trúc, toàn bộ mã nguồn được tổ chức thành gói Python \texttt{src/dfg/} kết hợp với các tệp cấu hình YAML trong \texttt{configs/} và tập lệnh đánh giá trong \texttt{scripts/}. Bảng~\ref{tab:code_components} tóm tắt vai trò của từng thành phần chính trong hệ thống.
+
+\begin{table}[H]
+    \centering
+    \caption{Các thành phần chính trong cấu trúc mã nguồn của hệ thống Deep Frame Generation}
+    \label{tab:code_components}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}p{7.1cm}@{}}
+        \toprule
+        Thành phần / Thư mục & Các tệp tiêu biểu & Vai trò và trách nhiệm chính \\
+        \midrule
+        \texttt{src/dfg/models/} & \texttt{base.py}, \texttt{flavr.py}, \texttt{ifnet.py}, \texttt{emavfi.py}, \texttt{film.py} & Giao diện mô hình chuẩn hóa \texttt{predict\_interval} / \texttt{predict\_at\_t}, các hàm dùng chung (\texttt{backward\_warp}, \texttt{pad\_to\_multiple(64)}, \texttt{TimestepEmbedding}), 3 kiến trúc tự cài đặt và bộ chuyển đổi mốc đối chiếu pretrained FILM. \\
+        \texttt{src/dfg/losses/} & \texttt{composite.py} & Cài đặt hàm loss tổng hợp ở \texttt{float32}: Charbonnier, Laplacian Pyramid 4 mức (5 tầng), VGG LPIPS và VGG-16 Gram-Matrix Style Loss. \\
+        \texttt{src/dfg/data/} & \texttt{datasets.py}, \texttt{prepare.py} & Tiền xử lý Adobe240 240\,FPS, phân tách \texttt{manifest.json} nghiêm ngặt theo \texttt{clip\_id}, lấy mẫu Multi-Stride (4/8/12/16) và data augmentation. \\
+        \texttt{src/dfg/engine/} & \texttt{trainer.py}, \texttt{inferencer.py} & Vòng lặp huấn luyện \texttt{AMP bfloat16} (gradient accumulation, cosine LR, atomic checkpoint/auto-resume) và pipeline suy luận video thực tế (Raised-Cosine Tiling, Scene-Cut Guard, Shadow-Aware Anti-Bleed Gate). \\
+        \texttt{src/dfg/video/} & \texttt{ffmpeg\_io.py} & Đọc và ghi video dạng streaming qua ống dẫn FFmpeg/\texttt{ffprobe} với bộ nhớ RAM hằng số, xuất H.264 (\texttt{yuv420p}) và kéo giãn âm thanh $0.25\times$. \\
+        \texttt{src/dfg/eval/} & \texttt{metrics.py}, \texttt{benchmark.py}, \texttt{visualize.py} & Tính 4 độ đo chuẩn (PSNR, SSIM, LPIPS, Temporal Flicker), đo GMACs/latency/peak VRAM tại 720p và trực quan hóa trường HSV Optical Flow cùng biểu đồ Pareto. \\
+        \texttt{src/dfg/} (Giao diện) & \texttt{config.py}, \texttt{cli.py}, \texttt{app.py} & Nạp và kiểm tra cấu hình YAML, giao diện dòng lệnh thống nhất (\texttt{dfg train/eval/slowmo/demo}) và ứng dụng web tương tác Gradio. \\
+        \texttt{configs/} \& \texttt{tests/} & \texttt{experiments/*.yaml}, \texttt{tests/test\_*.py} & 6 cấu hình thí nghiệm chuẩn (\texttt{flavr}/\texttt{ifnet}/\texttt{emavfi} $\times$ $K\in\{2,4\}$) và bộ kiểm thử tự động kiểm tra hình dạng tensor, công thức $4N-3$, tiling và pipeline video. \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}

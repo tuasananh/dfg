@@ -13,15 +13,59 @@ Trong quá trình triển khai thực nghiệm, bốn sự cố kỹ thuật ch�
     \item Hiện tượng mờ tiền cảnh chuyển động nhanh và rung nền tĩnh trên video thực tế: Hai lỗi trực quan phổ biến là vật thể chạy nhanh bị làm mềm do hàm loss thiên về $L_1$ và ký tự trên nền tĩnh bị rung nhẹ theo chuyển động lân cận. Hai vấn đề này được cải thiện tương ứng bằng fine-tuning 3 epoch với VGG-16 Gram Style Loss và Shadow-Aware Static-Background Anti-Bleed Gate.
 \end{enumerate}
 
-\section{Công cụ và công nghệ đã sử dụng}
+\section{Khai báo thư viện, công cụ và mã nguồn sử dụng}
+
+Nhằm bảo đảm tính minh bạch khoa học, nhóm phân tách rõ giữa phần mã nguồn tự thiết kế, tự cài đặt từ đầu với các thư viện phần mềm và trọng số pretrained bên ngoài được sử dụng trong đề tài (Bảng~\ref{tab:libraries_declaration}):
 
 \begin{itemize}
     \setlength{\itemsep}{1pt}
     \setlength{\parskip}{0pt}
-    \item Nền tảng học sâu và phần cứng: PyTorch [12] trên Python 3.12, tăng tốc CUDA với mixed precision bfloat16 trên GPU NVIDIA GeForce RTX 4080 Laptop (12\,GB VRAM).
-    \item Xử lý video và trực quan hóa: FFmpeg [13] đọc ghi video dạng streaming và làm chậm audio, OpenCV xử lý ảnh và Matplotlib tạo biểu đồ đánh giá độ phân giải cao.
-    \item Giao diện và kiểm thử: Ứng dụng web tương tác bằng Gradio, theo dõi đường cong huấn luyện qua TensorBoard, và test suite tự động kiểm tra hình dạng tensor, công thức số khung hình $4N - 3$ cùng pipeline inference video.
+    \item \textbf{Phần tự cài đặt và huấn luyện từ đầu (Python / PyTorch):} Toàn bộ ba kiến trúc \texttt{FLAVRNet}, \texttt{IFNet} và \texttt{EMAVFINet} được cài đặt lại hoàn toàn bằng PyTorch dựa trên nguyên lý của các bài báo gốc [1, 2, 3], đi kèm các mô-đun dùng chung (\texttt{backward\_warp}, \texttt{TimestepEmbedding}, \texttt{pad\_to\_multiple}), hàm loss Charbonnier / Laplacian / VGG Gram Style, bộ nạp dữ liệu Multi-Stride tách theo clip, vòng lặp huấn luyện \texttt{AMP bfloat16}, pipeline suy luận video streaming (Raised-Cosine Spatial Tiling, Scene-Cut Guard, Shadow-Aware Anti-Bleed Gate), bộ công cụ đánh giá và giao diện CLI/Gradio.
+    \item \textbf{Thư viện, công cụ và trọng số pretrained bên ngoài:} Được khai báo đầy đủ trong Bảng~\ref{tab:libraries_declaration}, trong đó mô hình \textbf{Google FILM} [4] sử dụng trọng số TorchScript pretrained chính thức tải qua HuggingFace Hub chỉ với vai trò \textit{mốc đối chiếu bên ngoài} (không chỉnh sửa hay huấn luyện lại).
 \end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{Khai báo các thư viện, công cụ và trọng số pretrained bên ngoài sử dụng trong đề tài}
+    \label{tab:libraries_declaration}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{8.6cm}@{}}
+        \toprule
+        Thư viện / Công cụ & Phân loại & Mục đích sử dụng cụ thể trong hệ thống \\
+        \midrule
+        PyTorch (\texttt{torch}) [12] & Framework học sâu & Xây dựng các mô-đun mạng, phép \texttt{grid\_sample} cho Backward Warping, huấn luyện CUDA với \texttt{AMP bfloat16} trên RTX 4080 Laptop 12\,GB. \\
+        \texttt{torchvision} & Thư viện & Nạp mạng trích đặc trưng VGG-16 pretrained trên ImageNet (đóng băng trọng số) để tính VGG-16 Gram-Matrix Style Loss. \\
+        \texttt{lpips} [7] & Gói độ đo & Tính khoảng cách thị giác LPIPS (trên nền VGG pretrained) dùng cho cả hàm loss huấn luyện lẫn đánh giá chất lượng ảnh. \\
+        Google FILM [4] (\texttt{huggingface-hub}) & Trọng số pretrained ngoài & Tải checkpoint TorchScript pretrained (\texttt{film-fp16}/\texttt{film-fp32}) làm mốc đối chiếu chuẩn ngoài miền (external benchmark), không huấn luyện lại. \\
+        FFmpeg / \texttt{ffprobe} [13] & Công cụ video & Giải nén Adobe240 240\,FPS, đọc/ghi luồng video H.264 (\texttt{yuv420p}) dạng streaming và kéo giãn âm thanh $0.25\times$ (\texttt{atempo}). \\
+        OpenCV, NumPy, Pillow, Matplotlib & Xử lý ảnh \& biểu đồ & Biến đổi màu HSV trực quan hóa Optical Flow, tính toán mảng số học, xử lý khung hình và vẽ biểu đồ đánh giá độ phân giải cao. \\
+        Gradio, TensorBoard, Typer, Rich, PyYAML & Giao diện \& vận hành & Xây dựng ứng dụng web demo tương tác, theo dõi đường cong huấn luyện, giao diện dòng lệnh \texttt{dfg} và quản lý cấu hình YAML. \\
+        \texttt{pytest}, \texttt{ruff} & Kiểm thử \& chất lượng & Chạy bộ kiểm thử tự động (shape, công thức $4N-3$, tiling, E2E) và kiểm tra chuẩn mã nguồn Python. \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\section{Phân công công việc và đóng góp của các thành viên}
+
+Cả ba thành viên cùng tham gia thảo luận thiết kế hệ thống, thống nhất giao thức đánh giá công bằng, hoàn thiện báo cáo kỹ thuật và chuẩn bị bài trình bày bảo vệ. Phần triển khai kỹ thuật chính được phân công cân bằng như Bảng~\ref{tab:member_contributions}.
+
+\begin{table}[H]
+    \centering
+    \caption{Phân công nhiệm vụ và đóng góp của các thành viên trong nhóm}
+    \label{tab:member_contributions}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.4cm}l>{\raggedright\arraybackslash}p{9.6cm}@{}}
+        \toprule
+        Thành viên & MSSV & Hạng mục kỹ thuật phụ trách chính \\
+        \midrule
+        Trần Tuấn Anh & 202416124 & Thiết kế và cài đặt kiến trúc \texttt{IFNet} ($K=2, 4$), xây dựng vòng lặp huấn luyện Multi-Stride (\texttt{AMP bfloat16}, gradient accumulation, auto-resume), hiệu chỉnh và chạy thí nghiệm VGG-16 Gram Style fine-tuning ($\lambda_{\text{style}}=40$). \\
+        Lê Thành Trung & 202400076 & Thiết kế và cài đặt kiến trúc \texttt{FLAVRNet}, tiền xử lý và kiểm chứng dữ liệu Adobe240 240\,FPS (phát hiện lỗi 30\,FPS và phân tách theo \texttt{clip\_id}), xây dựng bộ đánh giá cân bằng 20 clip, đo biên Pareto 720p (GMACs/FPS/VRAM) và tích hợp mốc đối chiếu FILM. \\
+        Nguyễn Tuấn Long & 202416269 & Thiết kế và cài đặt kiến trúc \texttt{EMAVFINet} (Shifted-Window $8\times 8$ Attention), xây dựng pipeline suy luận video thực tế (FFmpeg streaming, Raised-Cosine Tiling, Scene-Cut Guard, Shadow-Aware Anti-Bleed Gate), quay và kiểm thử OOD 120\,FPS, xây dựng giao diện web demo Gradio. \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
 
 \section{Kết luận}
 
