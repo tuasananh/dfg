@@ -58,55 +58,64 @@ Chỉ cần mở **duy nhất 1 tệp PowerPoint**: `docs/slides/dfg_defense_sli
 - **Slide 5 — Mục tiêu 4× Slow-Motion & 4 Thách thức (`1:25 – 2:05`)**:
   > "Mọi mô hình đều tuân thủ chung một contract: nhận $K$ khung hình neo ($K=2$ hoặc $K=4$) và sinh đúng 3 khung tại $t = 0.25, 0.50, 0.75$, nâng số khung từ $N$ lên $4N - 3$. Bốn thách thức xuyên suốt đề tài là: chuyển động nhanh 40–80 px có gia tốc và rẽ cong; vùng che khuất (**occlusion / disocclusion**); nghịch lý PSNR cao nhưng ảnh vẫn mờ do hàm loss $L_1$/Charbonnier; và giới hạn **12 GB VRAM** trên laptop kèm lỗi cắt cảnh, rung nền tĩnh ở video thật."
 
-### Phần 2 — Cơ sở lý thuyết (`2:05 – 3:40`)
+### Phần 2 — Cơ sở lý thuyết (`1:50 – 3:35`)
 
-- **Slide 6 — Chuyển Phần 2 (`2:05 – 2:10`)**: *"Các kiến trúc VFI hiện đại giải quyết bài toán này bằng ba trụ cột."*
-- **Slide 7 — Optical Flow, Backward Warping & Occlusion Mask (`2:10 – 2:55`)**:
+- **Slide 6 — Chuyển Phần 2 (`1:50 – 1:55`)**: *"Các kiến trúc VFI hiện đại giải quyết bài toán này bằng ba trụ cột."*
+- **Slide 7 — Optical Flow, Backward Warping & Occlusion Mask (`1:55 – 2:30`)**:
   > "Thay vì vẽ lại toàn bộ ảnh từ đầu, mạng dự đoán **Optical Flow** để kéo trực tiếp pixel sắc nét từ $I_0$ và $I_1$. Ta dùng **Backward Warping** chứ không dùng Forward Splatting vì kéo ngược điền kín 100% ảnh đích không để lại lỗ trống và khả vi mượt qua bilinear interpolation. Sau đó **Occlusion Mask** $M_t \in [0, 1]$ tự học chọn pixel từ khung nào ở những vùng bị che khuất."
-- **Slide 8 — Coarse-to-Fine Pyramid & Context Window $K = 4$ (`2:55 – 3:40`)**:
-  > "Phía trên: bộ lọc $3 \times 3$ ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ về tỷ lệ $1/8$ thì 64 pixel chỉ còn 8 pixel — mạng bắt hướng tổng thể rồi phóng đôi ×2 qua từng tầng và chỉ sửa phần residual. Phía dưới: nếu chỉ nhìn $K=2$, mô hình buộc phải nối thẳng; bổ sung khung quá khứ $I_{-1}$ và tương lai $I_2$ giúp nắm bắt được độ cong và gia tốc chuyển động."
+- **Slide 8 — Coarse-to-Fine Optical Flow Pyramid (`2:30 – 3:05`)**:
+  > "Bộ lọc $3 \times 3$ ở ảnh gốc không nhìn xa tới 64 pixel, nhưng khi thu nhỏ về tỷ lệ $1/8$ thì 64 pixel chỉ còn 8 pixel — mạng bắt hướng tổng thể ở tầng $1/8$, phóng đôi ×2 qua từng tầng $1/4 \to 1/2 \to 1/1$ và chỉ cộng thêm phần residual $\Delta F$ để sắc nét dần."
+- **Slide 9 — Context Window: Vì sao mở rộng từ $K = 2$ lên $K = 4$? (`3:05 – 3:35`)**:
+  > "Nếu chỉ nhìn $K=2$ ($I_0, I_1$), mô hình buộc phải giả định chuyển động thẳng đều; bổ sung khung quá khứ $I_{-1}$ và tương lai $I_2$ giúp mô hình nắm bắt được gia tốc và quỹ đạo cong của vật thể chuyển động nhanh."
 
-### Phần 3 — Ba kiến trúc ngang tầm tham số (`3:40 – 5:45`)
+### Phần 3 — Ba kiến trúc ngang tầm tham số (`3:35 – 5:55`)
 
-- **Slide 9 — Chuyển Phần 3 (`3:40 – 3:45`)**: *"Nhóm đưa ba trường phái kiến trúc vào một cuộc đua công bằng."*
-- **Slide 10 — Ma trận so sánh ngang tầm (~10–11.35M) (`3:45 – 4:20`)**:
+- **Slide 10 — Chuyển Phần 3 (`3:35 – 3:40`)**: *"Nhóm đưa ba trường phái kiến trúc vào một cuộc đua công bằng."*
+- **Slide 11 — Cuộc đua công bằng (~10–11.35M) & Mốc Google FILM (`3:40 – 4:10`)**:
   > "Cả ba mô hình tự huấn luyện từ đầu đều được cân chỉnh gọn trong dải **9.99–11.35 triệu tham số**, chung padding bội số 64, chung dữ liệu Adobe240 và ngân sách GPU 12 GB: **FLAVR** (3D CNN không dùng flow), **EMA-VFI** (lai Shifted-Window Transformer), và **IFNet** (Optical Flow 4 tỷ lệ). Đặt cạnh đó là **Google FILM** (34.44M tham số — lớn gấp 3 lần, pretrained trên 51K cảnh Vimeo-90K) làm mốc đối chiếu khách quan."
-- **Slide 11 — FLAVR (3D CNN) và EMA-VFI (Hybrid Transformer) (`4:20 – 5:05`)**:
-  > "Bên trái là **FLAVR (9.99M)**: dùng tích chập tách biệt $(2+1)$D, gọn nhất và 1 lượt forward sinh luôn cả 3 khung hình, nhưng không có warping nên vượt receptive field là sinh bóng ma, đồng thời tensor 5D ngốn VRAM và GMACs rất nặng. Bên phải là **EMA-VFI (10.96M)**: để tránh Attention toàn ảnh $O((HW)^2)$ tràn 12 GB VRAM, nhóm giới hạn Cross-Frame Attention trong cửa sổ $8 \times 8$ dịch 4 pixel ở $H/8$ và $H/4$; giữ cạnh tốt hơn FLAVR nhưng độ trễ 720p vẫn cao (640 ms)."
-- **Slide 12 — IFNet · 11.35M: Multiscale Optical Flow + Refinement U-Net (`5:05 – 5:45`)**:
-  > "Kiến trúc thứ ba là **IFNet (11.35M)** gồm 4 khối ước lượng flow từ $1/8 \to 1/1$ ghép với Refinement U-Net 4 mức. Hai chi tiết thiết kế then chốt giúp IFNet vượt trội: thứ nhất, tách riêng Context Encoder khỏi nhánh ước lượng flow và cộng dồn flow ở `float32` để trường flow sạch nhiễu; thứ hai, ngoại suy flow về $I_{-1}, I_2$ bằng công thức $F(t \to -1) = 2\cdot F(t \to 0) - F(t \to 1)$ không chứa phép chia cho $t$, an toàn tuyệt đối về số học."
+- **Slide 12 — Kiến trúc 1 · FLAVR (9.99M): Flow-Free (2+1)D 3D U-Net (`4:10 – 4:35`)**:
+  > "**[20s trực giác]** FLAVR coi 4 khung hình như một khối lập phương 3D (không gian × thời gian), hoàn toàn không đo Optical Flow. Mạng tách 3D Conv thành $(2+1)$D (không gian $1\times 3\times 3$ rồi thời gian $3\times 1\times 1$) qua bottleneck $H/8$ (2 khối, 360 kênh) mà giữ nguyên trục $K=4$. Ưu điểm là 1 lượt forward cộng residual vào cross-fade ra luôn cả 3 khung; nhược điểm là giữ khối 5D ở $H, H/2$ ngốn **2,979 GMACs & 5.89 GB VRAM** và dễ tạo bóng ma khi chuyển động vượt receptive field."
+- **Slide 13 — Kiến trúc 2 · EMA-VFI (10.96M): Hybrid Shifted-Window Transformer (`4:35 – 5:00`)**:
+  > "**[20s trực giác]** Thay vì chỉ trượt bộ lọc $3\times 3$, EMA-VFI dùng Transformer Attention để tự so khớp vật thể giữa $I_0$ và $I_1$. Để tránh Attention toàn ảnh $O((HW)^2)$ tràn 12 GB VRAM, mạng nén về $H/4, H/8$ rồi chia lưới ô $8\times 8$, sang khối lẻ dịch lưới $+4$ px nối thông vách ô kèm AdaLN báo mốc $t$. Kết quả giữ cạnh tốt hơn FLAVR nhưng 6 khối Attention đẩy độ trễ 720p lên **640 ms (6.2 FPS)**."
+- **Slide 14 — Kiến trúc 3 · IFNet (11.35M): Multiscale Optical Flow + Refinement U-Net (`5:00 – 5:35`)**:
+  > "**[20s trực giác]** IFNet là ngôi sao dẫn đầu biên Pareto nhờ chia việc rõ ràng thành 3 bước: (1) Nhánh trên chỉ nhận ảnh RGB đo hướng chuyển động từ thô đến mịn ($1/8 \to 1/1$) ở `float32`, tách khỏi Context Encoder nên trường flow sạch nhiễu; (2) Nhánh dưới trích đặc trưng 4 mức 1 lần dùng chung cả 3 mốc $t$ và ngoại suy $K=4$ an toàn $F(t\to -1) = 2F(t\to 0) - F(t\to 1)$ không chia cho $t$; (3) Refinement U-Net vá phần dư $|\Delta\text{RGB}|$ ở vùng che khuất, đạt **30.04 dB · 13.0 FPS · 2.69 GB VRAM**."
+- **Slide 15 — Mốc đối chiếu ngoài · Google FILM (34.44M, Pretrained) (`5:35 – 5:55`)**:
+  > "Mốc đối chiếu ngoài là **Google FILM** (34.44M, pretrained trên 51,312 cảnh Vimeo-90K với VGG Style Loss), dùng trọng số TorchScript chính thức không huấn luyện lại và nội suy 4× bằng đệ quy chia đôi $t = 0.5$."
 
-### Phần 4 — Huấn luyện & Pipeline thực tế (`5:45 – 7:20`)
+### Phần 4 — Huấn luyện & Pipeline thực tế (`5:55 – 7:40`)
 
-- **Slide 13 — Chuyển Phần 4 (`5:45 – 5:50`)**: *"Tiếp theo là quy trình huấn luyện và pipeline xử lý video thực tế."*
-- **Slide 14 — Dữ liệu Adobe240, Multi-Stride Training & Hội tụ (`5:50 – 6:40`)**:
-  > "133 clip Adobe240 được tách độc lập theo thư mục clip (93 train / 20 val / 20 test) để tuyệt đối chống **data leakage**. Một bài học thực tế nhớ đời là đợt đầu nhóm giải nén nhầm nhánh 30 FPS khiến cả 3 mạng kẹt ở 23 dB; sửa sang luồng 240 FPS gốc lập tức bật lên 36 dB. Nhóm dùng **Multi-Stride Training** (stride 4, 8, 12, 16), crop $384 \times 384$, mixed precision `bfloat16`, effective batch = 8, composite loss ở `float32` (Charbonnier + Laplacian + VGG LPIPS). Đồ thị bên phải cho thấy cả 4 mô hình hội tụ êm sau 15 epoch, dẫn đầu là IFNet $K=4$ đạt Val **36.42 dB** sau 4 giờ trên RTX 4080."
-- **Slide 15 — Pipeline Inference cho Video Thực tế (`6:40 – 7:20`)**:
-  > "Để chạy ổn định video 1080p/4K dài nhiều phút trong 12 GB VRAM, nhóm xây dựng pipeline 5 bước: đọc ghi streaming FFmpeg với RAM hằng số, **Scene-Cut Guard** ($0.5\text{ MAD} + 0.5\text{ EMD}$) phát hiện cắt cảnh đột ngột để chặn bóng ma, chia ô **Raised-Cosine Spatial Tiling** 768 px không lộ đường nối, và **Shadow-Aware Static-Background Anti-Bleed Gate** khóa sắc nét vùng nền tĩnh chịu được bóng đổ."
+- **Slide 16 — Chuyển Phần 4 (`5:55 – 6:00`)**: *"Tiếp theo là quy trình huấn luyện, trực giác hàm loss và pipeline video thực tế."*
+- **Slide 17 — Dữ liệu Adobe240, Multi-Stride Training & Hội tụ (`6:00 – 6:35`)**:
+  > "133 clip Adobe240 được tách độc lập theo thư mục clip (93 train / 20 val / 20 test) để tuyệt đối chống **data leakage**. Đợt đầu nhóm giải nén nhầm nhánh 30 FPS khiến cả 3 mạng kẹt ở 23 dB; sửa sang luồng 240 FPS gốc lập tức bật lên 36 dB. Nhóm dùng **Multi-Stride Training** (stride 4, 8, 12, 16), crop $384 \times 384$, mixed precision `bfloat16`, effective batch = 8, composite loss ở `float32` (Charbonnier + Laplacian 5 tầng đều + VGG LPIPS). Cả 4 mô hình hội tụ êm sau 15 epoch, dẫn đầu là IFNet $K=4$ đạt Val **36.42 dB** sau 4 giờ trên RTX 4080."
+- **Slide 18 — Trực giác VGG-16 Gram Style Loss & Perception–Distortion (`6:35 – 7:05`)**:
+  > "Trên ảnh người đi xe đạp chạy nhanh, IFNet Base đúng vị trí nhưng tay lái hơi mềm do $L_1$/Charbonnier trung bình hóa các khả năng. Giữ nguyên 93 clip Adobe240, chỉ fine-tune thêm 3 epoch với VGG-16 Gram Style Loss ($\lambda=40$), sai lệch Ma trận Gram trên tầng `relu2_2` giảm hơn 3.3× (từ 23.4 xuống $7.0 \times 10^{-4}$), kéo độ sắc nét về sát Ground Truth."
+- **Slide 19 — Pipeline Inference cho Video Thực tế & Khai báo Thư viện (`7:05 – 7:40`)**:
+  > "Để chạy ổn định video 1080p/4K dài nhiều phút trong 12 GB VRAM, nhóm xây dựng 3 cơ chế: (1) Streaming FFmpeg RAM hằng số + **Raised-Cosine Spatial Tiling** 768 px không lộ đường nối; (2) **Scene-Cut Guard** ($0.5\text{ MAD} + 0.5\text{ EMD}$ vọt lên `0.274`) chặn bóng ma tại vết cắt cảnh; (3) **Shadow-Aware Anti-Bleed Gate** khóa nền bàn phím tĩnh chịu được bóng đổ (`+0.57 dB`). **Khai báo minh bạch ở chân slide**: nhóm tự cài đặt 3 mô hình, hàm loss và pipeline trên PyTorch; sử dụng các thư viện chuẩn `torchvision` (VGG-16), `lpips`, `FFmpeg`, `OpenCV`, `Gradio` và checkpoint pretrained Google FILM làm mốc đối chiếu ngoài."
 
-### Phần 5 — Thực nghiệm, Ablation Study & Live Demo (`7:20 – 10:25`)
+### Phần 5 — Thực nghiệm, Ablation Study & Video Demo (`7:40 – 10:25`)
 
-- **Slide 16 — Chuyển Phần 5 (`7:20 – 7:25`)**: *"Bây giờ là kết quả thực nghiệm trên 20 clip chưa từng thấy và 3 kiểm chứng quan trọng."*
-- **Slide 17 — Kết quả chính trên 20 Unseen Clips (`7:25 – 8:05`)**:
+- **Slide 20 — Chuyển Phần 5 (`7:40 – 7:45`)**: *"Bây giờ là kết quả thực nghiệm trên 20 clip chưa từng thấy và 3 kiểm chứng quan trọng."*
+- **Slide 21 — Kết quả chính trên 20 Unseen Clips (`7:45 – 8:15`)**:
   > "Giao thức đánh giá lấy đều 10 cửa sổ trên từng clip trong đủ 20 clip test (600 khung/stride). **IFNet ($K=4$)** dẫn đầu PSNR ở cả 3 mức chuyển động: đạt **30.04 dB** ở Stride 8, hơn FLAVR và EMA-VFI trên **2.2 dB** và vượt cả Google FILM 34.4M (**+0.85 dB**). Ở chiều ngược lại, FLAVR tăng LPIPS vọt lên 0.2340 ở Stride 12 vì không warp pixel, còn FILM vẫn giữ LPIPS tốt nhất (`0.1142`)."
-- **Slide 18 — Biên Pareto 720p HD (`8:05 – 8:35`)**:
+- **Slide 22 — Biên Pareto 720p HD (`8:15 – 8:40`)**:
   > "Đo phần cứng 720p trên RTX 4080 lộ ra nghịch lý thú vị: **FLAVR** nhẹ tham số nhất (9.99M) nhưng tensor 5D đẩy lên gần **2,979 GMACs** và **5.89 GB VRAM**! Ngược lại, họ **IFNet** thống trị biên Pareto: bản $K=4$ đạt **13.0 FPS** (nhanh **2.4× FILM** và **1.7× FLAVR**) chỉ tốn **2.69 GB VRAM**, còn bản $K=2$ đạt **16.4 FPS**."
-- **Slide 19 — Video nhúng 1: Xe bán tải 720p & HSV Optical Flow (`8:35 – 8:55`)**:
+- **Slide 23 — Video nhúng 1: Xe bán tải 720p & HSV Optical Flow (`8:40 – 9:00`)**:
   > *(Bấm phát video ngay trên slide ~6 giây)* "Đây là video trực tiếp IFNet 4× đặt cạnh bản đồ HSV Optical Flow. Trường flow bám chặt thân xe bán tải, giữ sắc nét lưới tản nhiệt và đèn pha — đạt **22.88 dB** trên vùng phóng đại so với FILM **16.35 dB**."
-- **Slide 20 — Ablation 1 & Video nhúng 2: VGG-16 Gram Style Loss (`8:55 – 9:25`)**:
+- **Slide 24 — Ablation 1 & Video nhúng 2: VGG-16 Gram Style Loss (`9:00 – 9:25`)**:
   > *(Bấm phát video 3 khung cạnh nhau ~6 giây)* "Ở cảnh xe đạp chạy nhanh, IFNet Base đúng vị trí nhưng tay lái hơi mềm so với FILM. Giữ nguyên 93 clip Adobe240 và chỉ fine-tune thêm **3 epoch (44 phút)** với **VGG-16 Gram Style Loss ($\lambda = 40$)**, độ nét tay lái và nếp áo bật lên gần sát FILM, LPIPS cải thiện ở cả Stride 8 và 12, đổi lại PSNR giảm 0.52 dB (còn 29.52 dB, vẫn hơn FILM 29.19 dB) — minh chứng rõ ràng cho **Perception–Distortion Tradeoff**."
-- **Slide 21 — Ablation 2: Context Window $K = 2$ vs $K = 4$ (`9:25 – 9:45`)**:
+- **Slide 25 — Ablation 2: Context Window $K = 2$ vs $K = 4$ (`9:25 – 9:45`)**:
   > "Đối chứng IFNet $K=2$ cho thấy chỉ tăng **+3.6% tham số** lên $K=4$ đã kéo PSNR tăng **+1.41 dB** ở Stride 8, và tăng **+2.6 đến +3.0 dB** trên các clip hành động khó nhất bên trái biểu đồ — chính $K=4$ là bước ngoặt đưa IFNet (30.04 dB) vượt mốc FILM (29.19 dB)."
-- **Slide 22 — Out-of-Domain 120 FPS & Video nhúng 3: Giải Rubik tự quay (`9:45 – 10:05`)**:
+- **Slide 26 — Out-of-Domain 120 FPS & Video nhúng 3: Giải Rubik tự quay (`9:45 – 10:05`)**:
   > *(Bấm phát video 120 FPS GT vs IFNet ~6 giây)* "Để kiểm chứng công tâm ngoài miền Adobe240, nhóm tự quay clip giải Rubik 120 FPS gốc bằng iPhone, chủ động bỏ 75% khung xuống 30 FPS rồi nội suy ngược và chấm thẳng 405 khung Ground Truth thật. Bật **Anti-Bleed Gate** tăng thẳng **+0.57 dB** lên **33.09 dB** và đạt **SSIM 0.9083 cao nhất toàn bộ 7 cấu hình** (vượt cả FILM). Đồng thời nhóm ghi nhận trung thực FILM nhỉnh hơn +0.54 dB PSNR ngoài miền nhờ 51K cảnh Vimeo-90K."
-- **Slide 23 — Demo Video: Đầu vào 30 FPS vs Kết quả 4× Slow-Motion (`10:05 – 10:25`)**:
+- **Slide 27 — Demo Video: Đầu vào 30 FPS vs Kết quả 4× Slow-Motion (`10:05 – 10:25`)**:
   > *(Bấm phát video bên trái 1.5 giây, sau đó bấm phát video bên phải 5.9 giây ngay trên slide)* "Để khép lại phần trực quan, bên trái là đoạn video đầu vào gốc 720p 30 FPS chỉ dài 1.5 giây với 45 khung hình. Bên phải là đầu ra 4× Slow-Motion do chính **IFNet ($K=4$)** nội suy sinh thêm 132 khung trung gian thành đúng **177 khung hình** ($4N - 3$, dài 5.9 giây), giữ chuyển động mượt mà và sắc nét từng chi tiết lưới tản nhiệt, đèn pha."
 
 ### Phần 6 — Kết luận & Q&A (`10:25 – 11:00`)
 
-- **Slide 24 — Kết luận, Hạn chế trung thực & Hướng phát triển (`10:25 – 10:55`)**:
+- **Slide 28 — Chuyển Phần 6 (`10:25 – 10:30`)**: *"Sau cùng là kết luận, hạn chế trung thực và hướng phát triển."*
+- **Slide 29 — Kết luận, Hạn chế trung thực & Hướng phát triển (`10:30 – 10:55`)**:
   > "Khép lại bài trình bày, nhóm đúc kết 3 đóng góp cốt lõi: IFNet ($K=4$) dẫn đầu biên Pareto (30.04 dB, 13.0 FPS, 2.69 GB VRAM), 3 thí nghiệm ablation định lượng rõ ràng, và pipeline xử lý video thực tế hoàn chỉnh. Nhóm thẳng thắn nhìn nhận 2 hạn chế về quy mô 93 clip Adobe240 và ca biên Stride 12 / ngưỡng Scene-Cut cố định, từ đó đề xuất hướng phát triển pretrain Vimeo-90K + Style Loss, mở rộng flow pyramid 5 mức cùng TensorRT FP16 đạt >30 FPS real-time."
-- **Slide 25 — Cảm ơn & Q&A (`10:55 – 11:00`)**:
+- **Slide 30 — Cảm ơn & Q&A (`10:55 – 11:00`)**:
   > "Em xin cảm ơn Thầy Thân Quang Khoát và Hội đồng đã lắng nghe! Nhóm rất mong nhận được câu hỏi và góp ý của Thầy ạ."
 
 ---

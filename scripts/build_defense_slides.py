@@ -1802,7 +1802,7 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             prs,
             "Kiến trúc 1 · FLAVR (9.99M): Flow-Free (2+1)D 3D U-Net",
             11,
-            subtitle="Không dùng Optical Flow — xử lý thẳng khối tensor 5D và sinh đồng thời cả 3 khung hình trong 1 lượt",
+            subtitle="Trực giác: Xếp 4 khung thành khối 3D (không gian × thời gian) — tự trộn pixel qua (2+1)D Conv mà không đo Optical Flow",
         )
 
         # Open: 5D Stacked Rubik's Input Tensor
@@ -1892,70 +1892,70 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
 
         s12_e = _add_node_box(
             s12,
-            4.02,
+            3.94,
             3.72,
-            1.20,
+            1.22,
             1.15,
             "3D Enc",
-            "H → H/8",
+            "H → H/8\n(giữ K=4)",
             border=BLUE,
             bg=BLUE_SOFT,
-            title_size=11.8,
-            sub_size=10.2,
+            title_size=11.6,
+            sub_size=9.8,
         )
-        s12_ae1 = _add_arrow(s12, 5.25, 4.30, 5.52, 4.30, color=INK, width_pt=1.8)
+        s12_ae1 = _add_arrow(s12, 5.19, 4.30, 5.42, 4.30, color=INK, width_pt=1.8)
         s12_b = _add_node_box(
             s12,
-            5.55,
-            3.88,
-            1.15,
-            0.85,
-            "H/16",
-            "Bottleneck",
+            5.45,
+            3.80,
+            1.28,
+            0.98,
+            "H/8",
+            "Bottleneck\n2 khối · 360 ch",
             border=PURPLE,
             bg=PURPLE_SOFT,
             title_size=11.5,
-            sub_size=9.8,
+            sub_size=9.4,
         )
-        s12_ae2 = _add_arrow(s12, 6.73, 4.30, 7.00, 4.30, color=INK, width_pt=1.8)
+        s12_ae2 = _add_arrow(s12, 6.76, 4.30, 6.99, 4.30, color=INK, width_pt=1.8)
         s12_d = _add_node_box(
             s12,
-            7.03,
+            7.02,
             3.72,
             1.20,
             1.15,
             "3D Dec",
-            "Skip + Up",
+            "H/8 → H\n(Skip + Up)",
             border=GREEN,
             bg=GREEN_SOFT,
-            title_size=11.8,
-            sub_size=10.2,
+            title_size=11.6,
+            sub_size=9.8,
         )
-        s12_ae3 = _add_arrow(s12, 8.26, 4.30, 8.48, 4.30, color=INK, width_pt=1.8)
+        s12_ae3 = _add_arrow(s12, 8.25, 4.30, 8.46, 4.30, color=INK, width_pt=1.8)
         s12_h = _add_node_box(
             s12,
-            8.51,
+            8.49,
             3.72,
-            0.78,
+            0.84,
             1.15,
             "Head",
-            "3×3",
+            "+Cross\nfade",
             border=HUST_RED,
             bg=HUST_RED_SOFT,
-            title_size=11.5,
-            sub_size=10.0,
+            title_size=11.2,
+            sub_size=9.4,
         )
 
         s12_warn = _add_callout(
             s12,
-            4.00,
-            5.22,
-            5.25,
-            0.96,
-            "Điểm yếu: Giữ khối 5D ở H, H/2 → 2,979 GMACs & 5.89 GB VRAM!\nVượt receptive field → dễ sinh bóng ma vì không warp pixel.",
+            3.94,
+            5.20,
+            5.38,
+            1.00,
+            "Ưu / Nhược: 1 lượt ra cả 3 khung, nhưng giữ tensor 5D ở H, H/2 → 2,979 GMACs & 5.89 GB VRAM!\nChuyển động vượt vùng nhìn (receptive field) → dễ sinh bóng ma vì không warp pixel.",
             accent=HUST_RED,
             bg=HUST_RED_SOFT,
-            size=11.2,
+            size=10.8,
         )
 
         # Click 2: Simultaneous 3-Frame Output!
@@ -2015,9 +2015,9 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
         _set_notes(
             s12,
-            """Kiến trúc đầu tiên là FLAVR (9.99M): xếp thẳng 4 khung hình thành khối tensor 5D (B, 3, 4, H, W).
-[Click 1] Mạng dùng tích chập tách biệt (2+1)D — không gian 1×3×3 rồi thời gian 3×1×1 — trong khung 3D U-Net hoàn toàn không dùng Optical Flow.
-[Click 2] Ưu điểm là 1 lượt forward ra đồng thời cả 3 khung hình, nhưng giữ tensor 5D ở độ phân giải cao khiến VRAM vọt lên 5.89 GB và dễ tạo bóng ma khi chuyển động vượt receptive field.""",
+            """[20s trực giác] Kiến trúc 1 — FLAVR (9.99M): coi 4 khung hình như một khối lập phương 3D (không gian × thời gian), hoàn toàn không đo Optical Flow.
+[Click 1] Mạng tách 3D Conv thành (2+1)D (học cạnh 1×3×3 rồi học dịch chuyển 3×1×1) trong 3D U-Net nén xuống bottleneck H/8 (2 khối, 360 kênh) mà vẫn giữ nguyên trục thời gian K=4.
+[Click 2] Ưu điểm là 1 lượt forward cộng residual vào cross-fade ra đồng thời cả 3 khung; nhược điểm là giữ khối 5D ở H, H/2 tốn 2,979 GMACs & 5.89 GB VRAM, dễ bóng ma khi chuyển động lớn vượt receptive field.""",
         )
 
         # ===================================================================
@@ -2027,7 +2027,7 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             prs,
             "Kiến trúc 2 · EMA-VFI (10.96M): Hybrid Shifted-Window Transformer",
             12,
-            subtitle="Giới hạn Cross-Frame Attention trong cửa sổ 8×8 dịch 4 px ở H/8, H/4 để không tràn 12 GB VRAM",
+            subtitle="Trực giác: Chia ảnh thành lưới ô 8×8 để so khớp vật thể giữa các khung hình, rồi dịch lưới +4 px nối thông vách ô",
         )
 
         # Open: CNN Stem on real Rubik's frame
@@ -2047,16 +2047,16 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         _add_picture_fit(s13, _tile("rubik_i0"), 0.74, 2.15, 2.00, 1.45, tmp_dir, border_color=BLUE)
         _add_textbox(
             s13,
-            0.68,
-            3.85,
-            2.10,
-            2.15,
-            "Trích feature đa mức\nH/4 và H/8\n\nTránh O((HW)²)\ntràn 12 GB VRAM",
-            size=12.5,
+            0.64,
+            3.80,
+            2.18,
+            2.30,
+            "Nén ảnh về H/4, H/8\ntrước khi chạy Attention\n\nTránh O((HW)²) làm\ntràn 12 GB VRAM",
+            size=12.0,
             bold=True,
             color=INK,
             align=PP_ALIGN.CENTER,
-            line_spacing=1.25,
+            line_spacing=1.22,
         )
 
         # Click 1: Regular 8x8 -> Shifted +4 px Cross-Frame Attention on REAL Rubik's frame!
@@ -2163,14 +2163,14 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
 
         s13_note = _add_callout(
             s13,
-            3.62,
-            5.10,
-            5.86,
-            1.02,
-            "Inter-Frame Attention khớp vùng ngón tay giữa I₀ & I₁\nkèm điều biến thời gian AdaLN theo t",
+            3.56,
+            5.08,
+            5.98,
+            1.06,
+            "Cơ chế: Attention tự khớp ngón tay giữa I₀ & I₁ trong từng ô 8×8;\nkhối lẻ dịch lưới +4 px nối thông vách ô + AdaLN báo mốc thời gian t",
             accent=INK,
             bg=WHITE,
-            size=12.2,
+            size=11.6,
         )
 
         # Click 2: Flow-Guided Synthesis & Hardware Tradeoff
@@ -2203,15 +2203,15 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
         s13_stat = _add_textbox(
             s13,
-            10.28,
-            3.98,
-            2.42,
-            2.15,
-            "• Giữ cạnh tốt hơn FLAVR\n\n• 1,812 GMACs\n• 640 ms / khoảng\n  (6.2 FPS ở 720p)",
-            size=12.2,
+            10.26,
+            3.90,
+            2.46,
+            2.35,
+            "• So khớp đặc trưng tốt\n  → giữ cạnh tốt hơn FLAVR\n\n• 6 khối Attention nặng:\n  1,812 GMACs · 640 ms\n  (6.2 FPS ở 720p)",
+            size=11.8,
             bold=True,
             color=INK,
-            line_spacing=1.24,
+            line_spacing=1.22,
         )
 
         add_click_appear_steps(
@@ -2236,9 +2236,9 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
         _set_notes(
             s13,
-            """Kiến trúc thứ hai là EMA-VFI (10.96M) theo hướng lai CNN và Transformer.
-[Click 1] Thay vì Attention toàn ảnh làm tràn 12 GB VRAM, mạng chia lưới 8×8 rồi dịch 4 pixel ở các khối xen kẽ để ngón tay di chuyển qua vách ô vẫn trao đổi thông tin được giữa I₀ và I₁.
-[Click 2] EMA-VFI giữ cạnh tốt hơn FLAVR nhưng chi phí chia/ghép 6 khối Transformer đẩy độ trễ 720p lên 640 ms (6.2 FPS).""",
+            """[20s trực giác] Kiến trúc 2 — EMA-VFI (10.96M): thay vì chỉ trượt bộ lọc 3×3 như CNN, mạng dùng Transformer Attention để tự so khớp vật thể giữa các khung hình.
+[Click 1] Nếu so khớp mọi cặp pixel trên ảnh HD sẽ tràn ngay 12 GB VRAM, nên mạng nén về H/4, H/8 rồi chia lưới ô 8×8; sang khối lẻ dịch lưới +4 px để vật thể đi ngang vách ô vẫn nối thông được, kèm AdaLN báo mốc t.
+[Click 2] Kết quả là giữ cạnh sắc hơn FLAVR, nhưng chi phí chia/ghép 6 khối Attention đẩy độ trễ lên 640 ms (6.2 FPS ở 720p).""",
         )
 
         # ===================================================================
@@ -2248,7 +2248,7 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             prs,
             "Kiến trúc 3 · IFNet (11.35M): Multiscale Optical Flow + Refinement U-Net",
             13,
-            subtitle="Kiến trúc dẫn đầu Pareto: 30.04 dB (Stride 8) · 13.0 FPS ở 720p · 2.69 GB VRAM",
+            subtitle="Trực giác: Đo hướng chuyển động từ thô đến mịn (1/8 → 1/1), kéo pixel từ 4 khung về t, rồi U-Net vá lỗi che khuất",
         )
 
         # Open: Input Anchors K=4 with real Rubik's frame
@@ -2290,8 +2290,8 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             1.54,
             6.58,
             0.34,
-            "Nhánh 1: Tháp Optical Flow 4 tỷ lệ (chỉ nhận RGB · cộng dồn ở float32)",
-            size=12.6,
+            "Nhánh 1: Đo hướng chuyển động 4 tầng (1/8 → 1/1 · chỉ nhận RGB · float32)",
+            size=12.4,
             bold=True,
             color=GREEN,
             align=PP_ALIGN.CENTER,
@@ -2454,8 +2454,8 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             6.24,
             12.30,
             0.44,
-            "Đầu ra:  Îₜ = M ⊙ W₀ + (1 − M) ⊙ W₁ + σ(gate) ⊙ ΔRGB",
-            size=15.0,
+            "Îₜ = M ⊙ W₀ + (1 − M) ⊙ W₁ + σ(gate) ⊙ ΔRGB   |   Dẫn đầu Pareto: 30.04 dB · 13.0 FPS · 2.69 GB VRAM",
+            size=13.4,
             bold=True,
             color=HUST_RED,
             align=PP_ALIGN.CENTER,
@@ -2481,10 +2481,10 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
         _set_notes(
             s14,
-            """IFNet (11.35M) là kiến trúc dẫn đầu toàn diện biên Pareto:
-[Click 1] Nhánh trên ước lượng 4 mức Optical Flow thuần RGB ở float32, tách riêng khỏi Context Encoder nên trường flow sạch nhiễu.
-[Click 2] Nhánh dưới trích đặc trưng 4 mức 1 lần dùng chung cho cả 3 mốc t và ngoại suy K=4 an toàn không chia cho t.
-[Click 3] Refinement U-Net học phần dư |ΔRGB| (ảnh nhiệt tím sáng dọc rìa tay và khối Rubik) để tổng hợp khung Îₜ sắc nét.""",
+            """[20s trực giác] Kiến trúc 3 — IFNet (11.35M) là ngôi sao dẫn đầu biên Pareto nhờ chia việc rõ ràng thành 3 bước trực quan:
+[Click 1] Bước 1: Nhánh trên chỉ nhận ảnh RGB để ước lượng hướng chuyển động từ thô (1/8) đến mịn (1/1) ở float32 — tách riêng khỏi Context Encoder nên trường flow cực sạch nhiễu.
+[Click 2] Bước 2: Nhánh dưới trích đặc trưng 4 mức 1 lần dùng chung cả 3 mốc t, rồi dùng Backward Warping kéo pixel từ đủ 4 khung (ngoại suy K=4 an toàn không chia t) về đúng vị trí t.
+[Click 3] Bước 3: Refinement U-Net vá phần dư |ΔRGB| dọc vùng che khuất (ảnh nhiệt tím sáng quanh tay & Rubik), đạt 30.04 dB và 13.0 FPS ở 720p chỉ với 2.69 GB VRAM.""",
         )
 
         # ===================================================================
@@ -3020,79 +3020,79 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
         )
 
         # Open: Panel 1 — Raised-Cosine Spatial Tiling on real Rubik's frame
-        _add_panel_bg(s19, 0.56, 1.52, 3.88, 5.05, border=BLUE, bg=BLUE_SOFT, line_pt=1.8)
+        _add_panel_bg(s19, 0.56, 1.48, 3.88, 4.54, border=BLUE, bg=BLUE_SOFT, line_pt=1.8)
         _add_textbox(
             s19,
             0.56,
-            1.62,
+            1.56,
             3.88,
-            0.42,
+            0.38,
             "1. Spatial Tiling (768 px)",
-            size=14.8,
+            size=14.4,
             bold=True,
             color=BLUE,
             align=PP_ALIGN.CENTER,
         )
         _add_picture_fit(
-            s19, _tile("pipe_tile_grid"), 0.74, 2.16, 3.52, 2.55, tmp_dir, border_color=BLUE
+            s19, _tile("pipe_tile_grid"), 0.74, 2.02, 3.52, 2.38, tmp_dir, border_color=BLUE
         )
         _add_textbox(
             s19,
             0.72,
-            4.86,
+            4.50,
             3.56,
-            1.45,
+            1.40,
             "• Streaming FFmpeg RAM hằng số\n• Chia tile 768 px + padding bội 64\n• Trộn Raised-Cosine không lộ vết nối",
-            size=12.5,
+            size=12.0,
             bold=True,
             color=INK,
-            line_spacing=1.28,
+            line_spacing=1.24,
         )
 
         # Click 1: Panel 2 — Real Scene-Cut MAD + EMD Jump Plot
         s19_p2 = _add_panel_bg(
-            s19, 4.72, 1.52, 3.88, 5.05, border=HUST_RED, bg=HUST_RED_SOFT, line_pt=1.8
+            s19, 4.72, 1.48, 3.88, 4.54, border=HUST_RED, bg=HUST_RED_SOFT, line_pt=1.8
         )
         s19_t2 = _add_textbox(
             s19,
             4.72,
-            1.62,
+            1.56,
             3.88,
-            0.42,
+            0.38,
             "2. Scene-Cut Guard",
-            size=14.8,
+            size=14.4,
             bold=True,
             color=HUST_RED,
             align=PP_ALIGN.CENTER,
         )
         s19_i2 = _add_picture_fit(
-            s19, _tile("pipe_scenecut_plot"), 4.90, 2.16, 3.52, 2.55, tmp_dir, border_color=HUST_RED
+            s19, _tile("pipe_scenecut_plot"), 4.90, 2.02, 3.52, 2.38, tmp_dir, border_color=HUST_RED
         )
         s19_c2 = _add_textbox(
             s19,
             4.88,
-            4.86,
+            4.50,
             3.56,
-            1.45,
+            1.40,
             "• Điểm cắt cảnh: 0.5·MAD + 0.5·EMD\n• Vọt lên 0.274 so với nền 0.02–0.05\n• Bỏ nội suy tại vết cắt → 0 bóng ma",
-            size=12.5,
+            size=12.0,
             bold=True,
             color=INK,
-            line_spacing=1.28,
+            line_spacing=1.24,
         )
 
         # Click 2: Panel 3 — Real Shadow-Aware Anti-Bleed Gate Mask on Rubik's!
         s19_p3 = _add_panel_bg(
-            s19, 8.88, 1.52, 3.88, 5.05, border=GREEN, bg=GREEN_SOFT, line_pt=2.0
+            s19, 8.88, 1.48, 3.88, 4.54, border=GREEN, bg=GREEN_SOFT, line_pt=2.0
         )
         s19_t3 = _add_textbox(
             s19,
             8.88,
-            1.62,
+            1.56,
             3.88,
-            0.42,
+            0.38,
             "3. Anti-Bleed Gate (+0.57 dB)",
-            size=14.8,
+            size=14.4,
             bold=True,
             color=GREEN,
             align=PP_ALIGN.CENTER,
@@ -3101,23 +3101,37 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             s19,
             _tile("rubik_static_gate_overlay"),
             9.06,
-            2.16,
+            2.02,
             3.52,
-            2.55,
+            2.38,
             tmp_dir,
             border_color=GREEN,
         )
         s19_c3 = _add_textbox(
             s19,
             9.04,
-            4.86,
+            4.50,
             3.56,
-            1.45,
+            1.40,
             "• Khóa sắc nét bàn phím tĩnh (vùng xanh)\n• Chịu được bóng đổ bàn tay\n• Giữ nguyên VFI trên tay & Rubik",
-            size=12.5,
+            size=12.0,
             bold=True,
             color=INK,
-            line_spacing=1.28,
+            line_spacing=1.24,
+        )
+
+        # Compact external libraries & code declaration (satisfies syllabus requirement cleanly)
+        _add_callout(
+            s19,
+            0.56,
+            6.12,
+            12.20,
+            0.56,
+            "Khai báo thư viện & mã nguồn: Tự cài đặt 3 mô hình, hàm loss & pipeline từ đầu trên PyTorch; "
+            "dùng sẵn torchvision (VGG-16 Style), lpips, FFmpeg, OpenCV, Gradio; đối chiếu pretrained Google FILM (HF Hub).",
+            accent=INK,
+            bg=GRAY_SOFT,
+            size=10.6,
         )
 
         add_click_appear_steps(
@@ -3132,7 +3146,8 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             """Để chạy thực tế video 1080p/4K trên 12 GB VRAM:
 (1) Streaming FFmpeg + chia tile 768 px bằng trọng số Raised-Cosine không lộ đường nối.
 [Click 1] (2) Scene-Cut Guard đo 0.5·MAD + 0.5·EMD vọt lên 0.274 tại vết cắt cảnh thật để chặn bóng ma.
-[Click 2] (3) Anti-Bleed Gate tự tách nền tĩnh (bàn phím màu xanh) khỏi vùng bàn tay chuyển động, tăng +0.57 dB trên 120 FPS thật.""",
+[Click 2] (3) Anti-Bleed Gate tự tách nền tĩnh (bàn phím màu xanh) khỏi vùng bàn tay chuyển động, tăng +0.57 dB trên 120 FPS thật.
+[Ghi chú minh bạch thư viện ở chân slide] Nhóm tự cài đặt từ đầu cả 3 mô hình, hàm loss và pipeline trên PyTorch; sử dụng các thư viện chuẩn (torchvision VGG-16, lpips, FFmpeg, OpenCV, Gradio) và checkpoint pretrained Google FILM làm mốc đối chiếu ngoài.""",
         )
 
         # ===================================================================
@@ -3968,13 +3983,13 @@ Hôm nay em xin đại diện nhóm trình bày đề tài Deep Frame Generation
             2.64,
             5.96,
             1.92,
-            "2. 4-Level Laplacian Pyramid Loss",
+            "2. 4-Level Laplacian Pyramid Loss (5 tầng)",
             [
-                r"$\mathcal{L}_{\mathrm{Lap}} = \sum_{l=1}^{4} 2^{l-1}\,\| L_l(\hat{I}) - L_l(I) \|_1$"
+                r"$\mathcal{L}_{\mathrm{Lap}} = \frac{1}{L+1}\sum_{\ell=0}^{L} \| \mathrm{Lap}_\ell(\hat{I}) - \mathrm{Lap}_\ell(I) \|_1 \;\; (L = 4)$"
             ],
             [
-                "• Tách ảnh thành 4 dải tần số không gian (thô → mịn).",
-                "• Trọng số 2^(l−1) phạt mạnh sai lệch cấu trúc ở tầng thô.",
+                "• Tách ảnh bằng lọc Gaussian 5×5 thành 4 tầng chi tiết + 1 tầng nền G₄.",
+                "• Lấy trung bình đều 5 tầng (L+1) giữ sắc nét từ cấu trúc thô đến viền mảnh.",
             ],
             border_hex="#1B7F3A",
             bg_hex="#ECFDF5",
