@@ -63,3 +63,7 @@ docs/report/main.pdf
 # Large generated PowerPoint deck with embedded MP4 videos (rebuild via scripts/build_defense_slides.py)
 docs/slides/*.pptx
 .~lock.*#
+
+# Submission staging package (generated locally for Teams/Drive upload)
+/submission/
+docs/report/main_compressed.pdf
